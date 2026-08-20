@@ -70,7 +70,7 @@
 
 - `accounts.name` 不再唯一；新增全局唯一的四位 `tag`，身份以 `name + tag` 核验。
 - `activation_codes.account_id` 改为可空，发码时不预建账号；激活成功时再写入账号。
-- CLI 改为 `code-create --quota-gb 100`，不再要求账号名；配额跟随激活码写入新账号。
+- CLI 改为 `code-create --quota-gb 2048`，不再要求账号名；默认每个账号每个 UTC 自然月 2 TB，配额跟随激活码写入新账号。
 - 既有 `account-add` 仅保留给旧凭据迁移，不参与新客户端激活流程。
 
 `POST /v1/activate`

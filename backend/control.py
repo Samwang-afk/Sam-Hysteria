@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import datetime
 import hashlib
 import hmac
 import http.server
@@ -18,16 +19,19 @@ import urllib.request
 from contextlib import closing
 
 
-ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 PLATFORMS = {"windows", "android"}
 MAX_BODY = 4096
+DEFAULT_QUOTA_BYTES = 2 * 1024 ** 4
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
+  quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at INTEGER NOT NULL
 );
@@ -42,7 +46,8 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 CREATE TABLE IF NOT EXISTS activation_codes (
   code_hash BLOB PRIMARY KEY,
-  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  account_id INTEGER REFERENCES accounts(id),
+  quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
   device_id TEXT REFERENCES devices(id)
@@ -54,6 +59,13 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
   rx INTEGER NOT NULL DEFAULT 0,
   online_seconds INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (device_id, hour)
+);
+CREATE TABLE IF NOT EXISTS usage_monthly (
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  period_start INTEGER NOT NULL,
+  tx INTEGER NOT NULL DEFAULT 0,
+  rx INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, period_start)
 );
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -82,10 +94,79 @@ def db_connect(path):
     return db
 
 
+def table_columns(db, table):
+    return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def migrate_db(path):
+    db = db_connect(path)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
+            db.executescript(SCHEMA)
+            return
+        account_columns = table_columns(db, "accounts")
+        code_columns = table_columns(db, "activation_codes")
+        if {"tag", "quota_bytes"}.issubset(account_columns) and "quota_bytes" in code_columns:
+            db.executescript(SCHEMA)
+            return
+        accounts = list(db.execute("SELECT id, name, enabled, created_at FROM accounts ORDER BY id"))
+        codes = list(db.execute(
+            "SELECT code_hash, account_id, expires_at, used_at, device_id FROM activation_codes"
+        ))
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            """CREATE TABLE accounts_new (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
+                 quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+                 enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                 created_at INTEGER NOT NULL
+               )"""
+        )
+        for index, row in enumerate(accounts):
+            db.execute(
+                "INSERT INTO accounts_new VALUES (?, ?, ?, ?, ?, ?)",
+                (row["id"], row["name"], f"{index:04d}", DEFAULT_QUOTA_BYTES,
+                 row["enabled"], row["created_at"]),
+            )
+        db.execute("DROP TABLE accounts")
+        db.execute("ALTER TABLE accounts_new RENAME TO accounts")
+        db.execute(
+            """CREATE TABLE activation_codes_new (
+                 code_hash BLOB PRIMARY KEY,
+                 account_id INTEGER REFERENCES accounts(id),
+                 quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+                 expires_at INTEGER NOT NULL,
+                 used_at INTEGER,
+                 device_id TEXT REFERENCES devices(id)
+               )"""
+        )
+        for row in codes:
+            db.execute(
+                "INSERT INTO activation_codes_new VALUES (?, ?, ?, ?, ?, ?)",
+                (row["code_hash"], row["account_id"], DEFAULT_QUOTA_BYTES,
+                 row["expires_at"], row["used_at"], row["device_id"]),
+            )
+        db.execute("DROP TABLE activation_codes")
+        db.execute("ALTER TABLE activation_codes_new RENAME TO activation_codes")
+        db.commit()
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(SCHEMA)
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise sqlite3.IntegrityError("migration produced invalid foreign keys")
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def init_db(path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with closing(db_connect(path)) as db:
-        db.executescript(SCHEMA)
+    migrate_db(path)
 
 
 def load_config(path):
@@ -118,8 +199,8 @@ def read_master_key(path):
     return key
 
 
-def derive_credential(master_key, account, code, device_id):
-    message = "\0".join((account, code, device_id)).encode("utf-8")
+def derive_credential(master_key, account_name, code, device_id, platform):
+    message = "\0".join((account_name, code, device_id, platform)).encode("utf-8")
     digest = hmac.new(master_key, message, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
@@ -127,11 +208,11 @@ def derive_credential(master_key, account, code, device_id):
 def validate_activation(data):
     if not isinstance(data, dict):
         raise ActivationError
-    account = data.get("account")
+    account_name = data.get("account_name")
     code = data.get("code")
     device_id = data.get("device_id")
     platform = data.get("platform")
-    if not isinstance(account, str) or not ACCOUNT_RE.fullmatch(account):
+    if not isinstance(account_name, str) or not ACCOUNT_RE.fullmatch(account_name):
         raise ActivationError
     if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
         raise ActivationError
@@ -139,68 +220,130 @@ def validate_activation(data):
         raise ActivationError
     if platform not in PLATFORMS:
         raise ActivationError
-    return account, code, device_id, platform
+    return account_name, code, device_id, platform
+
+
+def allocate_tag(db):
+    for _ in range(100):
+        tag = f"{secrets.randbelow(10_000):04d}"
+        if not db.execute("SELECT 1 FROM accounts WHERE tag = ?", (tag,)).fetchone():
+            return tag
+    raise sqlite3.IntegrityError("unable to allocate account tag")
+
+
+def month_bounds(timestamp):
+    current = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc)
+    start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1)
+    else:
+        end = start.replace(month=start.month + 1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def account_payload(db, account_id, timestamp):
+    row = db.execute(
+        "SELECT name, tag, quota_bytes FROM accounts WHERE id = ? AND enabled = 1",
+        (account_id,),
+    ).fetchone()
+    if not row:
+        raise ActivationError
+    period_start, period_end = month_bounds(timestamp)
+    usage = db.execute(
+        "SELECT tx, rx FROM usage_monthly WHERE account_id = ? AND period_start = ?",
+        (account_id, period_start),
+    ).fetchone()
+    used = 0 if not usage else usage["tx"] + usage["rx"]
+    return {
+        "account": {
+            "name": row["name"],
+            "tag": row["tag"],
+            "display_name": f"{row['name']} #{row['tag']}",
+        },
+        "subscription": {
+            "used_bytes": used,
+            "quota_bytes": row["quota_bytes"],
+            "period_start": datetime.datetime.fromtimestamp(
+                period_start, datetime.timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+            "period_end": datetime.datetime.fromtimestamp(
+                period_end, datetime.timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+        },
+    }
 
 
 def activate(db_path, master_key, cfg, data, timestamp=None):
-    account, code, device_id, platform = validate_activation(data)
+    account_name, code, device_id, platform = validate_activation(data)
     timestamp = now_ts() if timestamp is None else timestamp
     code_hash = secret_hash(code)
-    credential = derive_credential(master_key, account, code, device_id)
+    credential = derive_credential(master_key, account_name, code, device_id, platform)
     credential_hash = secret_hash(credential)
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            """SELECT c.expires_at, c.used_at, c.device_id, a.id AS account_id,
-                      a.enabled AS account_enabled
+            """SELECT c.expires_at, c.used_at, c.device_id, c.account_id,
+                      c.quota_bytes, a.name, a.enabled AS account_enabled
                  FROM activation_codes c
-                 JOIN accounts a ON a.id = c.account_id
-                WHERE c.code_hash = ? AND a.name = ?""",
-            (code_hash, account),
+            LEFT JOIN accounts a ON a.id = c.account_id
+                WHERE c.code_hash = ?""",
+            (code_hash,),
         ).fetchone()
-        if not row or not row["account_enabled"]:
+        if not row:
             raise ActivationError
         if row["used_at"] is not None:
             device = db.execute(
-                "SELECT credential_hash, enabled FROM devices WHERE id = ?",
+                "SELECT account_id, platform, credential_hash, enabled FROM devices WHERE id = ?",
                 (device_id,),
             ).fetchone()
-            if row["device_id"] != device_id or not device or not device["enabled"]:
+            if (row["device_id"] != device_id or row["name"] != account_name
+                    or not row["account_enabled"] or not device or not device["enabled"]
+                    or device["account_id"] != row["account_id"] or device["platform"] != platform):
                 raise ActivationError
             if not hmac.compare_digest(device["credential_hash"], credential_hash):
                 raise ActivationError
+            account_id = row["account_id"]
         else:
             if row["expires_at"] <= timestamp:
                 raise ActivationError
             if db.execute("SELECT 1 FROM devices WHERE id = ?", (device_id,)).fetchone():
                 raise ActivationError
+            tag = allocate_tag(db)
+            account_id = db.execute(
+                """INSERT INTO accounts
+                       (name, tag, quota_bytes, enabled, created_at)
+                     VALUES (?, ?, ?, 1, ?)""",
+                (account_name, tag, row["quota_bytes"], timestamp),
+            ).lastrowid
             db.execute(
                 """INSERT INTO devices
                        (id, account_id, platform, credential_hash, activated_at)
                      VALUES (?, ?, ?, ?, ?)""",
-                (device_id, row["account_id"], platform, credential_hash, timestamp),
+                (device_id, account_id, platform, credential_hash, timestamp),
             )
             changed = db.execute(
                 """UPDATE activation_codes
-                      SET used_at = ?, device_id = ?
+                      SET account_id = ?, used_at = ?, device_id = ?
                     WHERE code_hash = ? AND used_at IS NULL""",
-                (timestamp, device_id, code_hash),
+                (account_id, timestamp, device_id, code_hash),
             ).rowcount
             if changed != 1:
                 raise ActivationError
+        result = account_payload(db, account_id, timestamp)
         db.commit()
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
-    return {
+    result["connection"] = {
         "server": cfg["server"],
         "auth": credential,
         "tls": {"sni": cfg["sni"]},
         "config_version": 1,
     }
+    return result
 
 
 def authenticate(db_path, credential, timestamp=None):
@@ -208,14 +351,18 @@ def authenticate(db_path, credential, timestamp=None):
         return None
     timestamp = now_ts() if timestamp is None else timestamp
     digest = secret_hash(credential)
+    period_start, _ = month_bounds(timestamp)
     db = db_connect(db_path)
     try:
         row = db.execute(
             """SELECT d.id
                  FROM devices d
                  JOIN accounts a ON a.id = d.account_id
-                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1""",
-            (digest,),
+            LEFT JOIN usage_monthly u
+                   ON u.account_id = a.id AND u.period_start = ?
+                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1
+                  AND COALESCE(u.tx, 0) + COALESCE(u.rx, 0) < a.quota_bytes""",
+            (period_start, digest),
         ).fetchone()
         if not row:
             return None
@@ -225,36 +372,67 @@ def authenticate(db_path, credential, timestamp=None):
         db.close()
 
 
-def account_add(db_path, name, timestamp=None):
+def profile(db_path, credential, timestamp=None):
+    if not isinstance(credential, str) or not 1 <= len(credential) <= 512:
+        raise ActivationError
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        row = db.execute(
+            """SELECT d.account_id
+                 FROM devices d
+                 JOIN accounts a ON a.id = d.account_id
+                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1""",
+            (secret_hash(credential),),
+        ).fetchone()
+        if not row:
+            raise ActivationError
+        return account_payload(db, row["account_id"], timestamp)
+
+
+def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
     if not ACCOUNT_RE.fullmatch(name):
         raise ValueError("invalid account name")
     timestamp = now_ts() if timestamp is None else timestamp
-    with closing(db_connect(db_path)) as db:
-        db.execute(
-            """INSERT INTO accounts (name, enabled, created_at) VALUES (?, 1, ?)
-               ON CONFLICT(name) DO UPDATE SET enabled = 1""",
-            (name, timestamp),
-        )
+    db = db_connect(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT id FROM accounts WHERE name = ? ORDER BY id LIMIT 1", (name,)
+        ).fetchone()
+        if row:
+            db.execute("UPDATE accounts SET enabled = 1 WHERE id = ?", (row["id"],))
+        else:
+            db.execute(
+                """INSERT INTO accounts
+                       (name, tag, quota_bytes, enabled, created_at)
+                     VALUES (?, ?, ?, 1, ?)""",
+                (name, allocate_tag(db), quota_bytes, timestamp),
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def account_disable(db_path, name):
     with closing(db_connect(db_path)) as db:
-        if db.execute("UPDATE accounts SET enabled = 0 WHERE name = ?", (name,)).rowcount != 1:
+        rows = list(db.execute("SELECT id FROM accounts WHERE name = ? AND enabled = 1", (name,)))
+        if len(rows) != 1:
             raise ValueError("account not found")
+        db.execute("UPDATE accounts SET enabled = 0 WHERE id = ?", (rows[0]["id"],))
 
 
-def code_create(db_path, name, ttl_hours=24, timestamp=None):
+def code_create(db_path, ttl_hours=24, quota_bytes=DEFAULT_QUOTA_BYTES, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     code = secrets.token_urlsafe(18)
     with closing(db_connect(db_path)) as db:
-        row = db.execute(
-            "SELECT id FROM accounts WHERE name = ? AND enabled = 1", (name,)
-        ).fetchone()
-        if not row:
-            raise ValueError("enabled account not found")
         db.execute(
-            "INSERT INTO activation_codes (code_hash, account_id, expires_at) VALUES (?, ?, ?)",
-            (secret_hash(code), row["id"], timestamp + ttl_hours * 3600),
+            """INSERT INTO activation_codes
+                   (code_hash, account_id, quota_bytes, expires_at)
+                 VALUES (?, NULL, ?, ?)""",
+            (secret_hash(code), quota_bytes, timestamp + ttl_hours * 3600),
         )
     return code
 
@@ -267,11 +445,12 @@ def credential_import(db_path, account, device_id, platform, credential, timesta
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
+        rows = list(db.execute(
             "SELECT id FROM accounts WHERE name = ? AND enabled = 1", (account,)
-        ).fetchone()
-        if not row:
+        ))
+        if len(rows) != 1:
             raise ValueError("enabled account not found")
+        row = rows[0]
         existing = db.execute(
             "SELECT credential_hash FROM devices WHERE id = ?", (device_id,)
         ).fetchone()
@@ -303,10 +482,18 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
     timestamp = now_ts() if timestamp is None else timestamp
     hour = timestamp - timestamp % 3600
     cutoff = hour - 7 * 86400
+    period_start, _ = month_bounds(timestamp)
+    previous_month = datetime.datetime.fromtimestamp(
+        period_start, datetime.timezone.utc
+    ) - datetime.timedelta(days=1)
+    keep_from, _ = month_bounds(int(previous_month.timestamp()))
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
-        known = {row["id"] for row in db.execute("SELECT id FROM devices")}
+        known = {
+            row["id"]: row["account_id"]
+            for row in db.execute("SELECT id, account_id FROM devices")
+        }
         for device_id, values in traffic.items():
             if device_id not in known or not isinstance(values, dict):
                 continue
@@ -322,6 +509,14 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
                        rx = rx + excluded.rx""",
                 (device_id, hour, tx, rx),
             )
+            db.execute(
+                """INSERT INTO usage_monthly (account_id, period_start, tx, rx)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(account_id, period_start) DO UPDATE SET
+                       tx = tx + excluded.tx,
+                       rx = rx + excluded.rx""",
+                (known[device_id], period_start, tx, rx),
+            )
         for device_id, count in online.items():
             if device_id not in known or not isinstance(count, int) or count <= 0:
                 continue
@@ -334,17 +529,32 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
             )
             db.execute("UPDATE devices SET last_seen_at = ? WHERE id = ?", (timestamp, device_id))
         db.execute("DELETE FROM usage_hourly WHERE hour < ?", (cutoff,))
+        db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_from,))
         db.execute(
             """INSERT INTO meta (key, value) VALUES ('last_stats_at', ?)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (str(timestamp),),
         )
+        over_quota = [
+            row["id"]
+            for row in db.execute(
+                """SELECT d.id
+                     FROM devices d
+                     JOIN accounts a ON a.id = d.account_id
+                     JOIN usage_monthly u
+                       ON u.account_id = a.id AND u.period_start = ?
+                    WHERE u.tx + u.rx >= a.quota_bytes""",
+                (period_start,),
+            )
+            if row["id"] in online
+        ]
         db.commit()
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+    return over_quota
 
 
 def fetch_json(base_url, path, secret):
@@ -358,6 +568,18 @@ def fetch_json(base_url, path, secret):
         return json.load(response)
 
 
+def kick_clients(base_url, secret, device_ids):
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/kick",
+        data=json.dumps(device_ids).encode("utf-8"),
+        headers={"Authorization": secret, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        if response.status != 200:
+            raise OSError("stats API returned non-200")
+
+
 def stats_loop(cfg, stop_event):
     with open(cfg["stats_secret"], "r", encoding="utf-8") as f:
         secret = f.read().strip()
@@ -366,7 +588,9 @@ def stats_loop(cfg, stop_event):
             traffic = fetch_json(cfg["stats_url"], "/traffic?clear=1", secret)
             online = fetch_json(cfg["stats_url"], "/online", secret)
             if isinstance(traffic, dict) and isinstance(online, dict):
-                record_stats(cfg["db"], traffic, online)
+                over_quota = record_stats(cfg["db"], traffic, online)
+                if over_quota:
+                    kick_clients(cfg["stats_url"], secret, over_quota)
         except Exception:
             pass
         stop_event.wait(60)
@@ -452,7 +676,19 @@ def make_handler(cfg, master_key, public):
                 self.send_json(200, {"ok": False})
 
         def do_GET(self):
-            self.send_json(404, {"error": "not found"})
+            if not public or self.path != "/v1/profile":
+                self.send_json(404, {"error": "not found"})
+                return
+            authorization = self.headers.get("Authorization", "")
+            if not authorization.startswith("Bearer "):
+                self.send_json(401, {"error": "unauthorized"})
+                return
+            try:
+                self.send_json(200, profile(cfg["db"], authorization[7:]))
+            except ActivationError:
+                self.send_json(401, {"error": "unauthorized"})
+            except Exception:
+                self.send_json(503, {"error": "service unavailable"})
 
     return Handler
 
@@ -484,7 +720,7 @@ def serve(cfg):
 
 
 def list_devices(db_path, account=None):
-    sql = """SELECT a.name, d.id, d.platform, d.enabled, d.activated_at,
+    sql = """SELECT a.name, a.tag, d.id, d.platform, d.enabled, d.activated_at,
                     d.last_seen_at, COALESCE(SUM(u.tx), 0) AS tx,
                     COALESCE(SUM(u.rx), 0) AS rx,
                     COALESCE(SUM(u.online_seconds), 0) AS online_seconds
@@ -504,40 +740,78 @@ def print_devices(db_path, account=None):
     print("ACCOUNT\tDEVICE\tPLATFORM\tENABLED\tLAST_SEEN\tTX\tRX\tONLINE_SECONDS")
     for row in list_devices(db_path, account):
         print(
-            f"{row['name']}\t{row['id']}\t{row['platform']}\t{row['enabled']}\t"
+            f"{row['name']} #{row['tag']}\t{row['id']}\t{row['platform']}\t{row['enabled']}\t"
             f"{row['last_seen_at'] or '-'}\t{row['tx']}\t{row['rx']}\t{row['online_seconds']}"
         )
 
 
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
+        legacy_path = os.path.join(tmp, "legacy.db")
+        legacy = sqlite3.connect(legacy_path)
+        legacy.executescript(
+            """CREATE TABLE accounts (
+                 id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                 enabled INTEGER NOT NULL, created_at INTEGER NOT NULL);
+               CREATE TABLE devices (
+                 id TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+                 platform TEXT NOT NULL, credential_hash BLOB NOT NULL UNIQUE,
+                 enabled INTEGER NOT NULL, activated_at INTEGER NOT NULL, last_seen_at INTEGER);
+               CREATE TABLE activation_codes (
+                 code_hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+                 expires_at INTEGER NOT NULL, used_at INTEGER,
+                 device_id TEXT REFERENCES devices(id));
+               CREATE TABLE usage_hourly (
+                 device_id TEXT NOT NULL REFERENCES devices(id), hour INTEGER NOT NULL,
+                 tx INTEGER NOT NULL DEFAULT 0, rx INTEGER NOT NULL DEFAULT 0,
+                 online_seconds INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_id, hour));
+               CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
+        )
+        legacy_credential = "legacy:credential"
+        legacy.execute("INSERT INTO accounts VALUES (1, 'shared', 1, 1)")
+        legacy.execute(
+            "INSERT INTO devices VALUES ('legacy_device_01', 1, 'shadowrocket', ?, 1, 1, NULL)",
+            (secret_hash(legacy_credential),),
+        )
+        legacy.commit()
+        legacy.close()
+        init_db(legacy_path)
+        assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
+        with closing(db_connect(legacy_path)) as db:
+            account = db.execute("SELECT tag, quota_bytes FROM accounts").fetchone()
+            assert tuple(account) == ("0000", DEFAULT_QUOTA_BYTES)
+            assert "quota_bytes" in table_columns(db, "activation_codes")
+
         db_path = os.path.join(tmp, "control.db")
         init_db(db_path)
         master = secrets.token_bytes(32)
         cfg = {"db": db_path, "server": "example.com:10000-10010", "sni": "example.com"}
-        account_add(db_path, "alice", 1_000)
-        code = code_create(db_path, "alice", timestamp=1_000)
+        code = code_create(db_path, timestamp=1_000)
         request = {
-            "account": "alice",
+            "account_name": "alice",
             "code": code,
             "device_id": "device_1234567890",
             "platform": "windows",
         }
         first = activate(db_path, master, cfg, request, 1_001)
         assert first == activate(db_path, master, cfg, request, 1_002)
-        assert authenticate(db_path, first["auth"], 1_003) == request["device_id"]
+        credential = first["connection"]["auth"]
+        assert first["account"]["display_name"].startswith("alice #")
+        assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
+        assert authenticate(db_path, credential, 1_003) == request["device_id"]
+        assert profile(db_path, credential, 1_004)["account"] == first["account"]
         try:
             activate(db_path, master, {**cfg}, {**request, "device_id": "other_device_1234"}, 1_004)
             raise AssertionError("used code accepted for another device")
         except ActivationError:
             pass
-        expired = code_create(db_path, "alice", ttl_hours=1, timestamp=2_000)
+        expired = code_create(db_path, ttl_hours=1, timestamp=2_000)
         try:
             activate(db_path, master, cfg, {**request, "code": expired, "device_id": "expired_device_1"}, 5_600)
             raise AssertionError("expired code accepted")
         except ActivationError:
             pass
-        race_code = code_create(db_path, "alice", timestamp=6_000)
+        race_code = code_create(db_path, timestamp=6_000)
         barrier = threading.Barrier(2)
         results = []
 
@@ -548,7 +822,8 @@ def self_test():
                     db_path,
                     master,
                     cfg,
-                    {"account": "alice", "code": race_code, "device_id": device_id, "platform": "android"},
+                    {"account_name": "race", "code": race_code,
+                     "device_id": device_id, "platform": "android"},
                     6_001,
                 )
                 results.append(True)
@@ -573,17 +848,28 @@ def self_test():
             db_path,
             {request["device_id"]: {"tx": 10, "rx": 20}},
             {request["device_id"]: 1},
-            timestamp=700_000,
+            timestamp=1_800_000_000,
         )
         with closing(db_connect(db_path)) as db:
             usage = db.execute(
-                "SELECT tx, rx, online_seconds FROM usage_hourly WHERE device_id = ?",
+                """SELECT tx, rx, online_seconds FROM usage_hourly
+                    WHERE device_id = ? ORDER BY hour DESC LIMIT 1""",
                 (request["device_id"],),
             ).fetchone()
             assert tuple(usage) == (10, 20, 60)
             assert db.execute("SELECT 1 FROM usage_hourly WHERE hour = 0").fetchone() is None
+        refreshed = profile(db_path, credential, 1_800_000_001)
+        assert refreshed["subscription"]["used_bytes"] == 30
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "UPDATE accounts SET quota_bytes = 30 WHERE name = 'alice'"
+            )
+        assert authenticate(db_path, credential, 1_800_000_002) is None
+        assert record_stats(
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_003
+        ) == [request["device_id"]]
 
-        api_code = code_create(db_path, "alice")
+        api_code = code_create(db_path)
         public_server = LimitedHTTPServer(
             ("127.0.0.1", 0), make_handler(cfg, master, True)
         )
@@ -593,7 +879,7 @@ def self_test():
             f"http://127.0.0.1:{public_server.server_port}/v1/activate",
             data=json.dumps(
                 {
-                    "account": "alice",
+                    "account_name": "apiuser",
                     "code": api_code,
                     "device_id": "http_device_0001",
                     "platform": "android",
@@ -604,6 +890,12 @@ def self_test():
         )
         with urllib.request.urlopen(api_request, timeout=2) as response:
             api_result = json.load(response)
+        profile_request = urllib.request.Request(
+            f"http://127.0.0.1:{public_server.server_port}/v1/profile",
+            headers={"Authorization": f"Bearer {api_result['connection']['auth']}"},
+        )
+        with urllib.request.urlopen(profile_request, timeout=2) as response:
+            api_profile = json.load(response)
         public_server.shutdown()
         public_server.server_close()
         public_thread.join()
@@ -615,7 +907,9 @@ def self_test():
         auth_thread.start()
         auth_request = urllib.request.Request(
             f"http://127.0.0.1:{auth_server.server_port}/auth",
-            data=json.dumps({"addr": "ignored", "auth": api_result["auth"], "tx": 0}).encode("utf-8"),
+            data=json.dumps(
+                {"addr": "ignored", "auth": api_result["connection"]["auth"], "tx": 0}
+            ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -626,9 +920,15 @@ def self_test():
         auth_server.server_close()
         auth_thread.join()
         assert auth_result == {"ok": True, "id": "http_device_0001"}
+        assert api_profile["account"] == api_result["account"]
 
         device_revoke(db_path, request["device_id"])
-        assert authenticate(db_path, first["auth"], 700_001) is None
+        assert authenticate(db_path, credential, 1_800_000_004) is None
+        try:
+            profile(db_path, credential, 1_800_000_005)
+            raise AssertionError("revoked credential returned a profile")
+        except ActivationError:
+            pass
     print("self-test: OK")
 
 
@@ -643,8 +943,8 @@ def build_parser():
     disable = sub.add_parser("account-disable")
     disable.add_argument("name")
     code = sub.add_parser("code-create")
-    code.add_argument("name")
     code.add_argument("--ttl-hours", type=int, default=24, choices=range(1, 169))
+    code.add_argument("--quota-gb", type=int, default=2048)
     imported = sub.add_parser("credential-import")
     imported.add_argument("account")
     imported.add_argument("device_id")
@@ -673,7 +973,9 @@ def main():
     elif args.command == "account-disable":
         account_disable(cfg["db"], args.name)
     elif args.command == "code-create":
-        print(code_create(cfg["db"], args.name, args.ttl_hours))
+        if not 1 <= args.quota_gb <= 10240:
+            raise SystemExit("--quota-gb must be between 1 and 10240")
+        print(code_create(cfg["db"], args.ttl_hours, args.quota_gb * 1024 ** 3))
     elif args.command == "credential-import":
         credential = sys.stdin.read().strip()
         credential_import(cfg["db"], args.account, args.device_id, args.platform, credential)

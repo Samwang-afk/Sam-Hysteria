@@ -4,6 +4,7 @@ set -eu
 SERVICE_USER=hysteria-control
 CONFIG_DIR=/etc/hysteria-control
 STATE_DIR=/var/lib/hysteria-control
+BACKUP_DIR=/var/backups/hysteria-control
 APP_DIR=/usr/local/lib/hysteria-control
 DOMAIN=localhost.gs.cn
 SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -24,6 +25,18 @@ fi
 install -d -m 0755 -o root -g root "$APP_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
+install -d -m 0700 -o root -g root "$BACKUP_DIR"
+backup_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+if [ -s "$STATE_DIR/control.db" ]; then
+  backup_db="$BACKUP_DIR/control.db.$backup_stamp.bak"
+  /usr/bin/python3 -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' \
+    "$STATE_DIR/control.db" "$backup_db"
+  chmod 0600 "$backup_db"
+  chown root:root "$backup_db"
+fi
+if [ -s "$APP_DIR/control.py" ]; then
+  cp -p "$APP_DIR/control.py" "$BACKUP_DIR/control.py.$backup_stamp.bak"
+fi
 install -m 0755 -o root -g root "$SOURCE_DIR/control.py" "$APP_DIR/control.py"
 
 LE_DIR="/etc/letsencrypt/live/$DOMAIN"

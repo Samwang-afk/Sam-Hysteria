@@ -19,7 +19,7 @@ libbox 使用 GPL-3.0-or-later；本阶段不公开分发 APK。若以后向他�
 在部署前备份 SQLite 数据库和当前服务文件，再原地迁移：
 
 - `accounts` 允许重名，增加启用账号中唯一的四位 `tag` 和 `quota_bytes`。
-- `activation_codes.account_id` 允许为空，`code-create --quota-gb 100` 不再预建账号。
+- `activation_codes.account_id` 允许为空，`code-create --quota-gb 2048` 不再预建账号；默认每个账号每个 UTC 自然月 2 TB。
 - 新增 `usage_monthly`，按 UTC 自然月累计账号上下行并只保留当月和上月。
 - `POST /v1/activate` 原子完成激活码校验、账号和标签创建、设备绑定及激活码消费；相同请求可幂等重试。
 - `GET /v1/profile` 使用设备凭据返回账号与本月订阅数据。
