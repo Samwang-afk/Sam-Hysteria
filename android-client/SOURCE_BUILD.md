@@ -1,8 +1,9 @@
 # Source and build instructions
 
 The public source archive contains the application source in `android-client/`,
-sing-box v1.13.19 in `sing-box/`, and the matching Android submodule in
-`sing-box/clients/android/`.
+sing-box v1.13.19 in `sing-box/`, and the matching Android client source in the
+nested `sing-box-android-aed2b6e.zip` archive. The nested archive avoids changing
+upstream filenames when the corresponding source is packaged on Windows.
 
 Pinned revisions:
 
