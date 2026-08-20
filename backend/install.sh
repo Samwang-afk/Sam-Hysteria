@@ -1,0 +1,133 @@
+#!/bin/sh
+set -eu
+
+SERVICE_USER=hysteria-control
+CONFIG_DIR=/etc/hysteria-control
+STATE_DIR=/var/lib/hysteria-control
+APP_DIR=/usr/local/lib/hysteria-control
+DOMAIN=localhost.gs.cn
+SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "run as root" >&2
+  exit 1
+fi
+umask 0077
+if [ ! -s "$SOURCE_DIR/control.py" ]; then
+  echo "control.py must be next to install.sh" >&2
+  exit 1
+fi
+if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+  useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+install -d -m 0755 -o root -g root "$APP_DIR"
+install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
+install -m 0755 -o root -g root "$SOURCE_DIR/control.py" "$APP_DIR/control.py"
+
+LE_DIR="/etc/letsencrypt/live/$DOMAIN"
+if [ ! -s "$LE_DIR/fullchain.pem" ] || [ ! -s "$LE_DIR/privkey.pem" ]; then
+  echo "Let's Encrypt certificate for $DOMAIN not found" >&2
+  exit 1
+fi
+if [ ! -s /etc/hysteria/stats-secret ] || [ ! -s /etc/hysteria/test-password ]; then
+  echo "Hysteria secrets not found" >&2
+  exit 1
+fi
+
+install -m 0640 -o root -g "$SERVICE_USER" "$LE_DIR/fullchain.pem" "$CONFIG_DIR/server.crt"
+install -m 0640 -o root -g "$SERVICE_USER" "$LE_DIR/privkey.pem" "$CONFIG_DIR/server.key"
+install -m 0640 -o root -g "$SERVICE_USER" /etc/hysteria/stats-secret "$CONFIG_DIR/stats-secret"
+if [ ! -s "$CONFIG_DIR/master.key" ]; then
+  openssl rand 32 > "$CONFIG_DIR/master.key"
+fi
+chmod 0640 "$CONFIG_DIR/master.key"
+chown root:"$SERVICE_USER" "$CONFIG_DIR/master.key"
+
+cat > "$CONFIG_DIR/config.json" <<EOF
+{
+  "db": "$STATE_DIR/control.db",
+  "master_key": "$CONFIG_DIR/master.key",
+  "cert": "$CONFIG_DIR/server.crt",
+  "key": "$CONFIG_DIR/server.key",
+  "public_listen": "0.0.0.0",
+  "public_port": 17748,
+  "auth_listen": "127.0.0.1",
+  "auth_port": 18080,
+  "stats_url": "http://127.0.0.1:9999",
+  "stats_secret": "$CONFIG_DIR/stats-secret",
+  "server": "$DOMAIN:17729-17749",
+  "sni": "$DOMAIN"
+}
+EOF
+chmod 0640 "$CONFIG_DIR/config.json"
+chown root:"$SERVICE_USER" "$CONFIG_DIR/config.json"
+
+cat > /usr/local/sbin/hyctl <<'EOF'
+#!/bin/sh
+umask 0077
+exec runuser -u hysteria-control -- /usr/bin/python3 /usr/local/lib/hysteria-control/control.py "$@"
+EOF
+chmod 0750 /usr/local/sbin/hyctl
+chown root:root /usr/local/sbin/hyctl
+
+/usr/bin/python3 "$APP_DIR/control.py" self-test
+runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" init
+runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" account-add shared
+shared_credential="test:$(cat /etc/hysteria/test-password)"
+printf '%s' "$shared_credential" | runuser -u "$SERVICE_USER" -- \
+  /usr/bin/python3 "$APP_DIR/control.py" credential-import shared shadowrocket_shared shadowrocket
+unset shared_credential
+
+cat > /etc/systemd/system/hysteria-control.service <<'EOF'
+[Unit]
+Description=Hysteria account and activation control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hysteria-control
+Group=hysteria-control
+ExecStart=/usr/bin/python3 /usr/local/lib/hysteria-control/control.py serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/hysteria-control
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable hysteria-control
+systemctl restart hysteria-control
+systemctl is-active --quiet hysteria-control
+for _ in 1 2 3 4 5; do
+  if wget -qO- --header='Content-Type: application/json' \
+    --post-data='{"auth":"invalid"}' http://127.0.0.1:18080/auth | grep -q '"ok":false'; then
+    break
+  fi
+  sleep 1
+done
+wget -qO- --header='Content-Type: application/json' \
+  --post-data='{"auth":"invalid"}' http://127.0.0.1:18080/auth | grep -q '"ok":false'
+
+touch "$CONFIG_DIR/enabled"
+chmod 0640 "$CONFIG_DIR/enabled"
+if [ -x /root/install-hysteria.sh ]; then
+  /root/install-hysteria.sh
+fi
+
+echo "Hysteria control is active on TCP 17748"
