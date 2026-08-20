@@ -6,6 +6,9 @@ CONFIG_DIR=/etc/hysteria-control
 STATE_DIR=/var/lib/hysteria-control
 BACKUP_DIR=/var/backups/hysteria-control
 APP_DIR=/usr/local/lib/hysteria-control
+DOWNLOAD_DIR=/usr/local/share/sam-hysteria
+APK_NAME=Sam-Hysteria-0.1.0-arm64.apk
+SOURCE_NAME=Sam-Hysteria-0.1.0-source.zip
 DOMAIN=localhost.gs.cn
 SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
@@ -18,11 +21,18 @@ if [ ! -s "$SOURCE_DIR/control.py" ]; then
   echo "control.py must be next to install.sh" >&2
   exit 1
 fi
+if [ ! -s "$SOURCE_DIR/$APK_NAME" ] || [ ! -s "$SOURCE_DIR/$SOURCE_NAME" ]; then
+  echo "APK and corresponding source archive must be next to install.sh" >&2
+  exit 1
+fi
+apk_sha256=$(sha256sum "$SOURCE_DIR/$APK_NAME" | cut -d ' ' -f 1)
+source_sha256=$(sha256sum "$SOURCE_DIR/$SOURCE_NAME" | cut -d ' ' -f 1)
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
   useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
 install -d -m 0755 -o root -g root "$APP_DIR"
+install -d -m 0755 -o root -g root "$DOWNLOAD_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0700 -o root -g root "$BACKUP_DIR"
@@ -38,6 +48,8 @@ if [ -s "$APP_DIR/control.py" ]; then
   cp -p "$APP_DIR/control.py" "$BACKUP_DIR/control.py.$backup_stamp.bak"
 fi
 install -m 0755 -o root -g root "$SOURCE_DIR/control.py" "$APP_DIR/control.py"
+install -m 0644 -o root -g root "$SOURCE_DIR/$APK_NAME" "$DOWNLOAD_DIR/$APK_NAME"
+install -m 0644 -o root -g root "$SOURCE_DIR/$SOURCE_NAME" "$DOWNLOAD_DIR/$SOURCE_NAME"
 
 LE_DIR="/etc/letsencrypt/live/$DOMAIN"
 if [ ! -s "$LE_DIR/fullchain.pem" ] || [ ! -s "$LE_DIR/privkey.pem" ]; then
@@ -71,7 +83,12 @@ cat > "$CONFIG_DIR/config.json" <<EOF
   "stats_url": "http://127.0.0.1:9999",
   "stats_secret": "$CONFIG_DIR/stats-secret",
   "server": "$DOMAIN:17729-17749",
-  "sni": "$DOMAIN"
+  "sni": "$DOMAIN",
+  "download_apk": "$DOWNLOAD_DIR/$APK_NAME",
+  "download_apk_sha256": "$apk_sha256",
+  "download_source": "$DOWNLOAD_DIR/$SOURCE_NAME",
+  "download_source_sha256": "$source_sha256",
+  "download_version": "0.1.0"
 }
 EOF
 chmod 0640 "$CONFIG_DIR/config.json"

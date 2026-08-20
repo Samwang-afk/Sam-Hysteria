@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from contextlib import closing
 
@@ -84,6 +85,14 @@ def now_ts():
 
 def secret_hash(value):
     return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def db_connect(path):
@@ -185,6 +194,11 @@ def load_config(path):
         "stats_secret",
         "server",
         "sni",
+        "download_apk",
+        "download_apk_sha256",
+        "download_source",
+        "download_source_sha256",
+        "download_version",
     }
     if not isinstance(cfg, dict) or not required.issubset(cfg):
         raise ValueError("invalid control configuration")
@@ -618,6 +632,18 @@ class LimitedHTTPServer(http.server.ThreadingHTTPServer):
 
 
 def make_handler(cfg, master_key, public):
+    download_slots = threading.BoundedSemaphore(4)
+    artifacts = {
+        "/download/" + os.path.basename(cfg["download_apk"]): (
+            cfg["download_apk"],
+            "application/vnd.android.package-archive",
+        ),
+        "/download/" + os.path.basename(cfg["download_source"]): (
+            cfg["download_source"],
+            "application/zip",
+        ),
+    }
+
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = ""
         sys_version = ""
@@ -637,6 +663,105 @@ def make_handler(cfg, master_key, public):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def send_download_page(self, head_only=False):
+            apk_name = os.path.basename(cfg["download_apk"])
+            source_name = os.path.basename(cfg["download_source"])
+            apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
+            body = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sam Hysteria Android</title><style>
+body{{margin:0;background:#0d1117;color:#e6edf3;font:16px/1.65 system-ui,sans-serif}}main{{max-width:680px;margin:12vh auto;padding:32px}}h1{{font-size:34px;margin:0 0 8px}}p{{color:#9da7b3}}a{{color:#56d386}}.button{{display:inline-block;margin:16px 0;padding:12px 18px;background:#238636;color:white;text-decoration:none;border-radius:8px}}code{{overflow-wrap:anywhere}}small{{color:#7d8590}}
+</style></head><body><main><h1>Sam Hysteria</h1><p>Android arm64 · v{cfg['download_version']} · {apk_size:.1f} MB</p>
+<a class="button" href="/download/{apk_name}">下载签名 APK</a>
+<p>SHA-256<br><code>{cfg['download_apk_sha256']}</code></p>
+<p><a href="/download/{source_name}">下载对应源代码</a> · <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0-or-later</a></p>
+<small>下载支持断点续传。安装前可核对上方 SHA-256。</small></main></body></html>""".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def send_artifact(self, path, content_type, head_only=False):
+            if not download_slots.acquire(blocking=False):
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.send_header("Retry-After", "10")
+                self.end_headers()
+                return
+            try:
+                size = os.path.getsize(path)
+                start, end, status = 0, size - 1, 200
+                range_header = self.headers.get("Range")
+                if range_header:
+                    match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+                    if not match or not any(match.groups()):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        suffix = int(last)
+                        start = max(0, size - suffix)
+                    if start >= size or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    status = 206
+                length = end - start + 1
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(path)}"')
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                if head_only:
+                    return
+                self.connection.settimeout(60)
+                with open(path, "rb") as source:
+                    source.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = source.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            raise OSError("artifact ended early")
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            finally:
+                download_slots.release()
+
+        def route_download(self, head_only=False):
+            if self.path in {"/", "/download"}:
+                self.send_response(302)
+                self.send_header("Location", "/download/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+            if self.path == "/download/":
+                self.send_download_page(head_only)
+                return True
+            artifact = artifacts.get(self.path)
+            if artifact:
+                self.send_artifact(*artifact, head_only=head_only)
+                return True
+            return False
 
         def read_json(self):
             if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
@@ -676,6 +801,8 @@ def make_handler(cfg, master_key, public):
                 self.send_json(200, {"ok": False})
 
         def do_GET(self):
+            if public and self.route_download():
+                return
             if not public or self.path != "/v1/profile":
                 self.send_json(404, {"error": "not found"})
                 return
@@ -690,10 +817,20 @@ def make_handler(cfg, master_key, public):
             except Exception:
                 self.send_json(503, {"error": "service unavailable"})
 
+        def do_HEAD(self):
+            if not public or not self.route_download(head_only=True):
+                self.send_json(404, {"error": "not found"})
+
     return Handler
 
 
 def serve(cfg):
+    for path_key, hash_key in (
+        ("download_apk", "download_apk_sha256"),
+        ("download_source", "download_source_sha256"),
+    ):
+        if file_sha256(cfg[path_key]) != cfg[hash_key]:
+            raise ValueError(f"{path_key} checksum mismatch")
     master_key = read_master_key(cfg["master_key"])
     auth_server = LimitedHTTPServer(
         (cfg["auth_listen"], int(cfg["auth_port"])),
@@ -785,7 +922,24 @@ def self_test():
         db_path = os.path.join(tmp, "control.db")
         init_db(db_path)
         master = secrets.token_bytes(32)
-        cfg = {"db": db_path, "server": "example.com:10000-10010", "sni": "example.com"}
+        apk_path = os.path.join(tmp, "Sam-Hysteria-test-arm64.apk")
+        source_path = os.path.join(tmp, "Sam-Hysteria-test-source.zip")
+        apk_data = b"signed-apk-test"
+        source_data = b"corresponding-source-test"
+        with open(apk_path, "wb") as artifact:
+            artifact.write(apk_data)
+        with open(source_path, "wb") as artifact:
+            artifact.write(source_data)
+        cfg = {
+            "db": db_path,
+            "server": "example.com:10000-10010",
+            "sni": "example.com",
+            "download_apk": apk_path,
+            "download_apk_sha256": file_sha256(apk_path),
+            "download_source": source_path,
+            "download_source_sha256": file_sha256(source_path),
+            "download_version": "test",
+        }
         code = code_create(db_path, timestamp=1_000)
         request = {
             "account_name": "alice",
@@ -896,6 +1050,38 @@ def self_test():
         )
         with urllib.request.urlopen(profile_request, timeout=2) as response:
             api_profile = json.load(response)
+        download_base = f"http://127.0.0.1:{public_server.server_port}/download"
+        with urllib.request.urlopen(download_base + "/", timeout=2) as response:
+            page = response.read().decode("utf-8")
+            assert cfg["download_apk_sha256"] in page
+            assert os.path.basename(apk_path) in page
+        with urllib.request.urlopen(
+            download_base + "/" + os.path.basename(apk_path), timeout=2
+        ) as response:
+            assert response.status == 200
+            assert response.headers["Accept-Ranges"] == "bytes"
+            assert response.read() == apk_data
+        range_request = urllib.request.Request(
+            download_base + "/" + os.path.basename(apk_path),
+            headers={"Range": "bytes=1-3"},
+        )
+        with urllib.request.urlopen(range_request, timeout=2) as response:
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 1-3/{len(apk_data)}"
+            assert response.read() == apk_data[1:4]
+        invalid_range = urllib.request.Request(
+            download_base + "/" + os.path.basename(apk_path),
+            headers={"Range": "bytes=999-"},
+        )
+        try:
+            urllib.request.urlopen(invalid_range, timeout=2)
+            raise AssertionError("invalid byte range accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 416
+        head_request = urllib.request.Request(download_base + "/", method="HEAD")
+        with urllib.request.urlopen(head_request, timeout=2) as response:
+            assert int(response.headers["Content-Length"]) > 0
+            assert response.read() == b""
         public_server.shutdown()
         public_server.server_close()
         public_thread.join()
