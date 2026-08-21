@@ -743,11 +743,13 @@ def make_handler(cfg, master_key, public):
 @media(max-width:520px){{main{{padding-top:42px}}.download{{width:100%}}h1{{font-size:34px}}}}
 </style></head><body><main>
 <header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
-<p class="lead">Android 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。Windows 和 macOS 版本正在开发。</p>
+<p class="lead">Android 和 Windows 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。</p>
 <a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>安装方法</h2><ol>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。安装后打开客户端，接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.0/Sam-Hysteria2-Windows-0.1.0-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.0，Windows 10/11 x64；未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.0/Sam-Hysteria2-Windows-0.1.0-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
+
+<section><h2>Android 安装方法</h2><ol>
 <li>点击上方按钮下载 APK 安装包。</li>
 <li>下载完成后打开文件。如果系统询问，请允许当前浏览器“安装未知应用”。</li>
 <li>安装后打开客户端，输入激活码和账号名。</li>
@@ -762,7 +764,7 @@ def make_handler(cfg, master_key, public):
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
-<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p><p>Windows 和 macOS 客户端仍在开发。不要安装来源不明的文件。</p></section>
+<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p><p>macOS 客户端仍在开发。不要安装来源不明的文件。</p></section>
 
 <details><summary>技术信息与源码</summary><div class="details-body">
 <p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
