@@ -355,7 +355,7 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
         "server": cfg["server"],
         "auth": credential,
         "tls": {"sni": cfg["sni"]},
-        "config_version": 1,
+        "config_version": 2,
     }
     return result
 

@@ -249,17 +249,20 @@ internal object ControlApi {
 }
 
 internal object SingBoxConfig {
+    private const val LEGACY_NODE_DOMAIN = "hy2.localhost.gs.cn"
+    private const val NODE_IPV4 = "168.93.198.4"
+
     fun build(connection: ConnectionInfo): String {
         val separator = connection.server.lastIndexOf(':')
         require(separator > 0) { "invalid server" }
-        val host = connection.server.substring(0, separator)
+        val configuredHost = connection.server.substring(0, separator)
+        val host = if (configuredHost == LEGACY_NODE_DOMAIN) NODE_IPV4 else configuredHost
         val portValue = connection.server.substring(separator + 1)
         val hysteria = JSONObject()
             .put("type", "hysteria2")
             .put("tag", "proxy")
             .put("server", host)
             .put("password", connection.auth)
-            .put("domain_resolver", "bootstrap")
             .put("tls", JSONObject().put("enabled", true).put("server_name", connection.sni))
         if ('-' in portValue) {
             hysteria.put("server_ports", JSONArray().put(portValue.replace('-', ':')))
@@ -268,27 +271,21 @@ internal object SingBoxConfig {
             hysteria.put("server_port", portValue.toInt())
         }
 
-        val bootstrap = JSONObject()
-            .put("type", "udp")
-            .put("tag", "bootstrap")
-            .put("server", "223.5.5.5")
-            .put("server_port", 53)
         val remoteDns = JSONObject()
-            .put("type", "https")
+            .put("type", "udp")
             .put("tag", "remote")
-            .put("server", "cloudflare-dns.com")
-            .put("server_port", 443)
-            .put("domain_resolver", "bootstrap")
+            .put("server", "1.1.1.1")
+            .put("server_port", 53)
             .put("detour", "proxy")
-            .put("tls", JSONObject().put("enabled", true).put("server_name", "cloudflare-dns.com"))
 
         return JSONObject()
             .put("log", JSONObject().put("level", "warn"))
             .put(
                 "dns",
                 JSONObject()
-                    .put("servers", JSONArray().put(bootstrap).put(remoteDns))
-                    .put("final", "remote"),
+                    .put("servers", JSONArray().put(remoteDns))
+                    .put("final", "remote")
+                    .put("strategy", "ipv4_only"),
             )
             .put(
                 "inbounds",
@@ -323,7 +320,7 @@ internal object SingBoxConfig {
                             ),
                     )
                     .put("final", "proxy")
-                    .put("default_domain_resolver", "bootstrap")
+                    .put("default_domain_resolver", "remote")
                     .put("auto_detect_interface", true),
             )
             .toString()

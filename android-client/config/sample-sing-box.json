@@ -2,18 +2,16 @@
   "log": { "level": "warn" },
   "dns": {
     "servers": [
-      { "type": "udp", "tag": "bootstrap", "server": "223.5.5.5", "server_port": 53 },
       {
-        "type": "https",
+        "type": "udp",
         "tag": "remote",
-        "server": "cloudflare-dns.com",
-        "server_port": 443,
-        "domain_resolver": "bootstrap",
-        "detour": "proxy",
-        "tls": { "enabled": true, "server_name": "cloudflare-dns.com" }
+        "server": "1.1.1.1",
+        "server_port": 53,
+        "detour": "proxy"
       }
     ],
-    "final": "remote"
+    "final": "remote",
+    "strategy": "ipv4_only"
   },
   "inbounds": [
     {
@@ -29,9 +27,8 @@
     {
       "type": "hysteria2",
       "tag": "proxy",
-      "server": "hy2.localhost.gs.cn",
+      "server": "168.93.198.4",
       "password": "test-credential",
-      "domain_resolver": "bootstrap",
       "tls": { "enabled": true, "server_name": "hy2.localhost.gs.cn" },
       "server_ports": ["17729:17749"],
       "hop_interval": "30s"
@@ -44,7 +41,7 @@
       { "ip_is_private": true, "action": "route", "outbound": "direct" }
     ],
     "final": "proxy",
-    "default_domain_resolver": "bootstrap",
+    "default_domain_resolver": "remote",
     "auto_detect_interface": true
   }
 }
