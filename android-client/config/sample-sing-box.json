@@ -37,7 +37,7 @@
   ],
   "route": {
     "rules": [
-      { "protocol": "dns", "action": "hijack-dns" },
+      { "port": 53, "action": "hijack-dns" },
       { "ip_is_private": true, "action": "route", "outbound": "direct" }
     ],
     "final": "proxy",

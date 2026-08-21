@@ -311,7 +311,7 @@ internal object SingBoxConfig {
                     .put(
                         "rules",
                         JSONArray()
-                            .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+                            .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
                             .put(
                                 JSONObject()
                                     .put("ip_is_private", true)
