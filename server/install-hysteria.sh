@@ -3,7 +3,7 @@ set -eu
 
 VERSION=2.12.1
 SHA256=ffc032c7ca6b78676d337097ca7f61bebc3a90a4f3a656693adf368f304cdbc7
-DOMAIN=localhost.gs.cn
+DOMAIN=hy2.localhost.gs.cn
 PORT=17744
 PORT_RANGE=17729-17749
 CONFIG_DIR=/etc/hysteria
@@ -138,7 +138,7 @@ if [ "$public_cert" = true ]; then
   install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
   cat > /etc/letsencrypt/renewal-hooks/deploy/hysteria-server <<'EOF'
 #!/bin/sh
-[ "$RENEWED_LINEAGE" = "/etc/letsencrypt/live/localhost.gs.cn" ] || exit 0
+[ "$RENEWED_LINEAGE" = "/etc/letsencrypt/live/hy2.localhost.gs.cn" ] || exit 0
 install -m 0640 -o root -g hysteria "$RENEWED_LINEAGE/fullchain.pem" /etc/hysteria/server.crt
 install -m 0640 -o root -g hysteria "$RENEWED_LINEAGE/privkey.pem" /etc/hysteria/server.key
 systemctl try-restart hysteria-server
@@ -239,7 +239,7 @@ cat >> "$CLIENT_FILE" <<EOF
 socks5:
   listen: 127.0.0.1:1080
 http:
-  listen: 127.0.0.1:1080
+  listen: 127.0.0.1:1081
 EOF
 chmod 0600 "$CLIENT_FILE"
 

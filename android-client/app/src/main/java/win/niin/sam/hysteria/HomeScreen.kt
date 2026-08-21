@@ -623,7 +623,7 @@ private fun Pixel10Preview() {
             session = ClientSession(
                 AccountInfo("sam", "9178"),
                 SubscriptionInfo(73_443_940_762, 2L * 1024 * 1024 * 1024 * 1024, "", ""),
-                ConnectionInfo("localhost.gs.cn:17729-17749", "hidden", "localhost.gs.cn", 1),
+                ConnectionInfo("hy2.localhost.gs.cn:17729-17749", "hidden", "hy2.localhost.gs.cn", 1),
             ),
             tip = SessionStore.FIRST_TIP,
             connection = ConnectionUiState(TunnelStatus.CONNECTED, "18.6", "4.2"),

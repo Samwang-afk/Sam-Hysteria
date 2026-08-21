@@ -190,7 +190,7 @@ internal class SessionStore(context: Context) {
 }
 
 internal object ControlApi {
-    private const val BASE_URL = "https://localhost.gs.cn:17748"
+    private const val BASE_URL = "https://hy2.localhost.gs.cn:17748"
 
     suspend fun activate(code: String, accountName: String, deviceId: String): ClientSession =
         withContext(Dispatchers.IO) {
@@ -274,10 +274,11 @@ internal object SingBoxConfig {
             .put("server", "223.5.5.5")
             .put("server_port", 53)
         val remoteDns = JSONObject()
-            .put("type", "tls")
+            .put("type", "https")
             .put("tag", "remote")
-            .put("server", "1.1.1.1")
-            .put("server_port", 853)
+            .put("server", "cloudflare-dns.com")
+            .put("server_port", 443)
+            .put("domain_resolver", "bootstrap")
             .put("detour", "proxy")
             .put("tls", JSONObject().put("enabled", true).put("server_name", "cloudflare-dns.com"))
 

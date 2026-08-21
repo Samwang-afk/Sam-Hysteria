@@ -7,9 +7,9 @@ STATE_DIR=/var/lib/hysteria-control
 BACKUP_DIR=/var/backups/hysteria-control
 APP_DIR=/usr/local/lib/hysteria-control
 DOWNLOAD_DIR=/usr/local/share/sam-hysteria
-APK_NAME=Sam-Hysteria-0.1.0-arm64.apk
-SOURCE_NAME=Sam-Hysteria-0.1.0-source.zip
-DOMAIN=localhost.gs.cn
+APK_NAME=Sam-Hysteria-0.1.1-arm64.apk
+SOURCE_NAME=Sam-Hysteria-0.1.1-source.zip
+DOMAIN=hy2.localhost.gs.cn
 SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -88,7 +88,7 @@ cat > "$CONFIG_DIR/config.json" <<EOF
   "download_apk_sha256": "$apk_sha256",
   "download_source": "$DOWNLOAD_DIR/$SOURCE_NAME",
   "download_source_sha256": "$source_sha256",
-  "download_version": "0.1.0"
+  "download_version": "0.1.1"
 }
 EOF
 chmod 0640 "$CONFIG_DIR/config.json"
@@ -156,7 +156,9 @@ wget -qO- --header='Content-Type: application/json' \
 
 touch "$CONFIG_DIR/enabled"
 chmod 0640 "$CONFIG_DIR/enabled"
-if [ -x /root/install-hysteria.sh ]; then
+if [ -x "$SOURCE_DIR/install-hysteria.sh" ]; then
+  "$SOURCE_DIR/install-hysteria.sh"
+elif [ -x /root/install-hysteria.sh ]; then
   /root/install-hysteria.sh
 fi
 

@@ -4,10 +4,11 @@
     "servers": [
       { "type": "udp", "tag": "bootstrap", "server": "223.5.5.5", "server_port": 53 },
       {
-        "type": "tls",
+        "type": "https",
         "tag": "remote",
-        "server": "1.1.1.1",
-        "server_port": 853,
+        "server": "cloudflare-dns.com",
+        "server_port": 443,
+        "domain_resolver": "bootstrap",
         "detour": "proxy",
         "tls": { "enabled": true, "server_name": "cloudflare-dns.com" }
       }
@@ -28,10 +29,10 @@
     {
       "type": "hysteria2",
       "tag": "proxy",
-      "server": "localhost.gs.cn",
+      "server": "hy2.localhost.gs.cn",
       "password": "test-credential",
       "domain_resolver": "bootstrap",
-      "tls": { "enabled": true, "server_name": "localhost.gs.cn" },
+      "tls": { "enabled": true, "server_name": "hy2.localhost.gs.cn" },
       "server_ports": ["17729:17749"],
       "hop_interval": "30s"
     },
