@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -79,6 +80,7 @@ internal object TunnelRuntime {
 
 class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var commandServer: CommandServer? = null
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -217,13 +219,37 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         if (networkCallback != null) return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = updateDefaultNetwork(listener, network)
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+            private var defaultNetwork: Network? = null
+
+            override fun onAvailable(network: Network) {
+                defaultNetwork = network
                 updateDefaultNetwork(listener, network)
-            override fun onLost(network: Network) = listener.updateDefaultInterface("", -1, false, false)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+                if (network == defaultNetwork) updateDefaultNetwork(listener, network) else Unit
+
+            override fun onLost(network: Network) {
+                if (network == defaultNetwork) {
+                    defaultNetwork = null
+                    listener.updateDefaultInterface("", -1, false, false)
+                }
+            }
         }
         networkCallback = callback
-        connectivity.registerDefaultNetworkCallback(callback)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .build()
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                connectivity.registerBestMatchingNetworkCallback(request, callback, mainHandler)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
+                connectivity.requestNetwork(request, callback, mainHandler)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                connectivity.registerDefaultNetworkCallback(callback, mainHandler)
+            else -> connectivity.registerDefaultNetworkCallback(callback)
+        }
         connectivity.activeNetwork?.let { updateDefaultNetwork(listener, it) }
     }
 
