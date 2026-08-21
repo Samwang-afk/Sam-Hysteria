@@ -21,7 +21,7 @@
 
 ## 账号和本地数据
 
-Windows 继续调用现有 `POST /v1/activate`，使用随机安装 ID 和 `platform: "windows"`。其他新账号默认每月 200 GB，`sammod #7702` 保持 2 TB。资料使用现有 `GET /v1/profile` 刷新。
+Windows 继续调用现有 `POST /v1/activate`，使用随机安装 ID 和 `platform: "windows"`。其他新账号默认每月 200 GB，线上核对后的 `sammod #6738` 保持 2 TB。资料使用现有 `GET /v1/profile` 刷新。
 
 设备凭据以 Windows DPAPI CurrentUser 加密后写入应用数据目录；账号显示名、配额周期、模式和首次 PRO TIP 状态可以明文保存。应用、前端控制台和崩溃信息均不得记录激活码或设备凭据。
 

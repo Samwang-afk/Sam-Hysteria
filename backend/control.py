@@ -16,15 +16,19 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing
 
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
-PLATFORMS = {"windows", "android"}
+PLATFORMS = {"windows", "android", "ios"}
 MAX_BODY = 4096
-DEFAULT_QUOTA_BYTES = 2 * 1024 ** 4
+DEFAULT_QUOTA_BYTES = 200 * 1024 ** 3
+OWNER_QUOTA_BYTES = 2 * 1024 ** 4
+OWNER_ACCOUNT = ("sammod", "6738")
+THIRD_PARTY_PORT = 17744
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -107,16 +111,44 @@ def table_columns(db, table):
     return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
+def apply_quota_policy(db):
+    key = "quota_policy_200gb_v1"
+    if db.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone():
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute(
+            """UPDATE accounts SET quota_bytes = ?
+                 WHERE NOT (name = ? AND tag = ?)""",
+            (DEFAULT_QUOTA_BYTES, *OWNER_ACCOUNT),
+        )
+        db.execute(
+            "UPDATE accounts SET quota_bytes = ? WHERE name = ? AND tag = ?",
+            (OWNER_QUOTA_BYTES, *OWNER_ACCOUNT),
+        )
+        db.execute(
+            "UPDATE activation_codes SET quota_bytes = ? WHERE used_at IS NULL",
+            (DEFAULT_QUOTA_BYTES,),
+        )
+        db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, str(now_ts())))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
 def migrate_db(path):
     db = db_connect(path)
     try:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
             db.executescript(SCHEMA)
+            apply_quota_policy(db)
             return
         account_columns = table_columns(db, "accounts")
         code_columns = table_columns(db, "activation_codes")
         if {"tag", "quota_bytes"}.issubset(account_columns) and "quota_bytes" in code_columns:
             db.executescript(SCHEMA)
+            apply_quota_policy(db)
             return
         accounts = list(db.execute("SELECT id, name, enabled, created_at FROM accounts ORDER BY id"))
         codes = list(db.execute(
@@ -165,6 +197,7 @@ def migrate_db(path):
         db.executescript(SCHEMA)
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("migration produced invalid foreign keys")
+        apply_quota_policy(db)
     except Exception:
         if db.in_transaction:
             db.rollback()
@@ -285,6 +318,38 @@ def account_payload(db, account_id, timestamp):
             ).isoformat().replace("+00:00", "Z"),
         },
     }
+
+
+def subscription_info(db_path, credential, timestamp=None):
+    if not isinstance(credential, str) or not 1 <= len(credential) <= 512:
+        raise ActivationError
+    timestamp = now_ts() if timestamp is None else timestamp
+    period_start, period_end = month_bounds(timestamp)
+    with closing(db_connect(db_path)) as db:
+        row = db.execute(
+            """SELECT a.quota_bytes, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx
+                 FROM devices d
+                 JOIN accounts a ON a.id = d.account_id
+            LEFT JOIN usage_monthly u
+                   ON u.account_id = a.id AND u.period_start = ?
+                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1""",
+            (period_start, secret_hash(credential)),
+        ).fetchone()
+    if not row:
+        raise ActivationError
+    return {
+        "upload": row["rx"],
+        "download": row["tx"],
+        "total": row["quota_bytes"],
+        "expire": period_end,
+    }
+
+
+def hysteria_uri(cfg, credential):
+    host = cfg["server"].rsplit(":", 1)[0]
+    auth = urllib.parse.quote(credential, safe="")
+    query = urllib.parse.urlencode({"sni": cfg["sni"]})
+    return f"hysteria2://{auth}@{host}:{THIRD_PARTY_PORT}/?{query}#Sam-Hysteria2"
 
 
 def activate(db_path, master_key, cfg, data, timestamp=None):
@@ -655,14 +720,15 @@ def make_handler(cfg, master_key, public):
         def log_message(self, _format, *args):
             pass
 
-        def send_json(self, status, data):
+        def send_json(self, status, data, head_only=False):
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
         def send_download_page(self, head_only=False):
             apk_name = os.path.basename(cfg["download_apk"])
@@ -677,7 +743,7 @@ def make_handler(cfg, master_key, public):
 @media(max-width:520px){{main{{padding-top:42px}}.download{{width:100%}}h1{{font-size:34px}}}}
 </style></head><body><main>
 <header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
-<p class="lead">Android 版现已提供，Windows、macOS 和 iOS 版本正在开发。</p>
+<p class="lead">Android 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。Windows 和 macOS 版本正在开发。</p>
 <a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
@@ -692,11 +758,11 @@ def make_handler(cfg, master_key, public):
 <p>访问 HTTPS 网站或使用带加密的应用时，网页正文、密码、聊天和文件仍由你与目标服务之间的加密保护。节点没有目标网站或应用的会话密钥，因此仅凭经过节点的数据不能直接解密这些内容。</p>
 <h3>哪些信息仍然可见和记录？</h3>
 <p>VPN 不是隐身模式。节点在技术上仍可能看到你的源 IP、连接时间、目标 IP、流量大小和时序。当前客户端通过节点向 1.1.1.1 发送未加密 DNS 查询，因此节点或 DNS 服务可能看到查询的域名；部分 TLS 连接也可能暴露域名。</p>
-<p>为了完成激活和执行每月 2 TB 配额，账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。账户数据库不保存网页正文、聊天内容、密码或逐条浏览记录。</p>
+<p>为了完成激活和执行按账号配置的月流量限额（普通账号默认 200 GB），账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。账户数据库不保存网页正文、聊天内容、密码或逐条浏览记录。</p>
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
-<section><h2>其他平台</h2><p>Windows、macOS 和 iOS 客户端仍在开发。当前请只从本页下载 Android 版本，不要安装来源不明的文件。</p></section>
+<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p><p>Windows 和 macOS 客户端仍在开发。不要安装来源不明的文件。</p></section>
 
 <details><summary>技术信息与源码</summary><div class="details-body">
 <p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
@@ -710,6 +776,60 @@ def make_handler(cfg, master_key, public):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def send_ios_page(self, head_only=False):
+            body = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>iOS 激活与导入</title><style>
+:root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#4e5c53;--accent:#164f36;--accent-hover:#0f3e29;--button-text:#fff;--line:#d7ddd7;--soft:#eef4ec;--field:#fff;--danger:#a32323}
+@media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent-hover:#91d4a7;--button-text:#0b1910;--line:#36423a;--soft:#1b261e;--field:#182019;--danger:#ff9c9c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(720px,100%);margin:0 auto;padding:clamp(44px,8vw,78px) 20px 64px}.brand{margin:0 0 16px;color:var(--accent);font-size:14px;font-weight:750}h1{margin:0;font-size:clamp(34px,7vw,50px);line-height:1.15}.lead{margin:16px 0 0;color:var(--muted);font-size:18px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}h2{margin:0 0 15px;font-size:24px}p{margin:0 0 14px}a{color:var(--accent)}.stores{display:flex;flex-wrap:wrap;gap:10px}.store,.button{display:inline-flex;min-height:48px;align-items:center;justify-content:center;padding:0 18px;border:1px solid var(--accent);border-radius:8px;color:var(--accent);font-weight:750;text-decoration:none;background:transparent;cursor:pointer}.primary{border-color:var(--accent);background:var(--accent);color:var(--button-text)}.primary:hover{background:var(--accent-hover)}form{display:grid;gap:18px}label{display:grid;gap:7px;font-weight:700}input{width:100%;min-height:50px;padding:0 13px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}input:focus-visible,.button:focus-visible,.store:focus-visible{outline:3px solid var(--accent);outline-offset:3px}.hint{color:var(--muted);font-size:14px}.message{min-height:26px;color:var(--danger)}.result{padding:20px;border-radius:10px;background:var(--soft)}.result[hidden]{display:none}.result h2{margin-bottom:7px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}.actions .button:first-child{grid-column:1/-1}.steps{margin:12px 0 0;padding-left:1.25em}.steps li+li{margin-top:7px}.secret{margin-top:16px;color:var(--muted);font-size:14px}footer{margin-top:36px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}@media(max-width:560px){.actions{grid-template-columns:1fr}.actions .button:first-child{grid-column:auto}.stores{display:grid}.button,.store{width:100%}}
+</style></head><body><main>
+<header><p class="brand">Sam’s Hysteria2</p><h1>iOS 激活与导入</h1><p class="lead">激活一次，然后选择 Hiddify 或 Shadowrocket。两个客户端共用同一账号和月流量。</p></header>
+<section><h2>安装客户端</h2><div class="stores"><a class="store" href="https://apps.apple.com/us/app/hiddify-proxy-vpn/id6596777532">App Store · Hiddify</a><a class="store" href="https://apps.apple.com/us/app/shadowrocket/id932747118">App Store · Shadowrocket</a></div><p class="hint">能否下载取决于 Apple ID 所在商店。只从官方 App Store 安装。</p></section>
+<section><h2>激活这台设备</h2><form id="activate"><label>激活码<input id="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_\\-]{16,128}" autocomplete="off" spellcheck="false"></label><label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false"><span class="hint">1–32 位英文字母、数字、点、下划线或连字符</span></label><button class="button primary" type="submit">激活并生成订阅</button><p id="message" class="message" role="status" aria-live="polite"></p></form></section>
+<section id="result" class="result" hidden><h2 id="identity"></h2><p id="quota"></p><div class="actions"><a id="hiddify" class="button primary" href="#">导入 Hiddify</a><button id="copy-hiddify" class="button" type="button">复制 Hiddify 订阅</button><button id="copy-shadowrocket" class="button" type="button">复制 Shadowrocket 订阅</button></div><ol class="steps"><li>Hiddify 可直接点击导入；失败时复制订阅，在首页选择“+”和“Add from clipboard”。</li><li>Shadowrocket 选择右上角“+”，类型选“Subscribe”，粘贴订阅 URL 后完成。</li></ol><p class="secret">订阅地址等同密码，请勿分享。两个客户端二选一即可。</p></section>
+<footer><a href="/download/">返回下载页</a></footer>
+<script>
+const form=document.querySelector("#activate"),message=document.querySelector("#message"),result=document.querySelector("#result"),identity=document.querySelector("#identity"),quota=document.querySelector("#quota"),hiddify=document.querySelector("#hiddify"),copyHiddify=document.querySelector("#copy-hiddify"),copyShadowrocket=document.querySelector("#copy-shadowrocket");
+let hiddifyUrl="",shadowrocketUrl="";
+function deviceId(){let value=localStorage.getItem("sam-ios-device-id");if(value&&/^[a-f0-9]{32}$/.test(value))return value;const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);value=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");localStorage.setItem("sam-ios-device-id",value);return value}
+function formatBytes(value){return(value/1073741824).toFixed(value>=1073741824?0:1)+" GB"}
+async function copy(value){try{await navigator.clipboard.writeText(value);message.textContent="订阅已复制"}catch(_){window.prompt("请长按复制订阅地址",value)}}
+copyHiddify.addEventListener("click",()=>copy(hiddifyUrl));copyShadowrocket.addEventListener("click",()=>copy(shadowrocketUrl));
+form.addEventListener("submit",async event=>{event.preventDefault();message.textContent="正在激活…";result.hidden=true;const submit=form.querySelector("button");submit.disabled=true;try{const response=await fetch("/v1/activate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.querySelector("#code").value.trim(),account_name:document.querySelector("#account").value.trim(),device_id:deviceId(),platform:"ios"})});if(!response.ok)throw new Error("activation");const data=await response.json();const base=location.origin+"/v1/sub/"+encodeURIComponent(data.connection.auth);hiddifyUrl=base;shadowrocketUrl=base+"?format=base64";hiddify.href="hiddify://import/"+base+"#Sam-Hysteria2";identity.textContent=data.account.display_name;quota.textContent="本月 "+formatBytes(data.subscription.used_bytes)+" / "+formatBytes(data.subscription.quota_bytes);document.querySelector("#code").value="";result.hidden=false;message.textContent="激活成功"}catch(_){message.textContent="激活失败，请检查网络、激活码和账号名后重试"}finally{submit.disabled=false}});
+</script></main></body></html>""".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def send_subscription(self, credential, output_format, head_only=False):
+            info = subscription_info(cfg["db"], credential)
+            body = hysteria_uri(cfg, credential).encode("utf-8")
+            if output_format == "base64":
+                body = base64.b64encode(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Profile-Title", "Sam's Hysteria2")
+            self.send_header("Profile-Update-Interval", "6")
+            self.send_header(
+                "Subscription-Userinfo",
+                f"upload={info['upload']}; download={info['download']}; "
+                f"total={info['total']}; expire={info['expire']}",
+            )
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -785,11 +905,42 @@ def make_handler(cfg, master_key, public):
             if self.path == "/download/":
                 self.send_download_page(head_only)
                 return True
+            if self.path == "/ios":
+                self.send_response(302)
+                self.send_header("Location", "/ios/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+            if self.path == "/ios/":
+                self.send_ios_page(head_only)
+                return True
             artifact = artifacts.get(self.path)
             if artifact:
                 self.send_artifact(*artifact, head_only=head_only)
                 return True
             return False
+
+        def route_subscription(self, head_only=False):
+            target = urllib.parse.urlsplit(self.path)
+            prefix = "/v1/sub/"
+            if not target.path.startswith(prefix):
+                return False
+            try:
+                credential = urllib.parse.unquote(target.path[len(prefix):])
+                query = urllib.parse.parse_qs(target.query, keep_blank_values=True)
+                if set(query) - {"format"} or len(query.get("format", [""])) != 1:
+                    raise ValueError
+                output_format = query.get("format", [""])[0]
+                if output_format not in {"", "base64"}:
+                    raise ValueError
+                self.send_subscription(credential, output_format, head_only)
+            except ValueError:
+                self.send_json(400, {"error": "invalid subscription format"}, head_only)
+            except ActivationError:
+                self.send_json(401, {"error": "unauthorized"}, head_only)
+            except Exception:
+                self.send_json(503, {"error": "service unavailable"}, head_only)
+            return True
 
         def read_json(self):
             if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
@@ -831,6 +982,8 @@ def make_handler(cfg, master_key, public):
         def do_GET(self):
             if public and self.route_download():
                 return
+            if public and self.route_subscription():
+                return
             if not public or self.path != "/v1/profile":
                 self.send_json(404, {"error": "not found"})
                 return
@@ -846,8 +999,11 @@ def make_handler(cfg, master_key, public):
                 self.send_json(503, {"error": "service unavailable"})
 
         def do_HEAD(self):
-            if not public or not self.route_download(head_only=True):
-                self.send_json(404, {"error": "not found"})
+            if public and self.route_download(head_only=True):
+                return
+            if public and self.route_subscription(head_only=True):
+                return
+            self.send_json(404, {"error": "not found"}, head_only=True)
 
     return Handler
 
@@ -947,6 +1103,36 @@ def self_test():
             assert tuple(account) == ("0000", DEFAULT_QUOTA_BYTES)
             assert "quota_bytes" in table_columns(db, "activation_codes")
 
+        policy_path = os.path.join(tmp, "policy.db")
+        with closing(db_connect(policy_path)) as db:
+            db.executescript(SCHEMA)
+            db.execute(
+                "INSERT INTO accounts VALUES (1, 'sammod', '6738', ?, 1, 1)",
+                (OWNER_QUOTA_BYTES,),
+            )
+            db.execute(
+                "INSERT INTO accounts VALUES (2, 'other', '1000', ?, 1, 1)",
+                (OWNER_QUOTA_BYTES,),
+            )
+            db.execute(
+                "INSERT INTO activation_codes VALUES (?, NULL, ?, 9999999999, NULL, NULL)",
+                (secret_hash("unused_policy_code"), OWNER_QUOTA_BYTES),
+            )
+        migrate_db(policy_path)
+        with closing(db_connect(policy_path)) as db:
+            quotas = {
+                (row["name"], row["tag"]): row["quota_bytes"]
+                for row in db.execute("SELECT name, tag, quota_bytes FROM accounts")
+            }
+            assert quotas[OWNER_ACCOUNT] == OWNER_QUOTA_BYTES
+            assert quotas[("other", "1000")] == DEFAULT_QUOTA_BYTES
+            assert db.execute(
+                "SELECT quota_bytes FROM activation_codes"
+            ).fetchone()["quota_bytes"] == DEFAULT_QUOTA_BYTES
+            assert db.execute(
+                "SELECT 1 FROM meta WHERE key = 'quota_policy_200gb_v1'"
+            ).fetchone()
+
         db_path = os.path.join(tmp, "control.db")
         init_db(db_path)
         master = secrets.token_bytes(32)
@@ -982,6 +1168,14 @@ def self_test():
         assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
         assert authenticate(db_path, credential, 1_003) == request["device_id"]
         assert profile(db_path, credential, 1_004)["account"] == first["account"]
+        encoded_uri = hysteria_uri(
+            {**cfg, "server": "192.0.2.1:10000-10010", "sni": "tls.example"},
+            "a:b /?",
+        )
+        assert encoded_uri == (
+            "hysteria2://a%3Ab%20%2F%3F@192.0.2.1:17744/"
+            "?sni=tls.example#Sam-Hysteria2"
+        )
         try:
             activate(db_path, master, {**cfg}, {**request, "device_id": "other_device_1234"}, 1_004)
             raise AssertionError("used code accepted for another device")
@@ -1064,7 +1258,7 @@ def self_test():
                     "account_name": "apiuser",
                     "code": api_code,
                     "device_id": "http_device_0001",
-                    "platform": "android",
+                    "platform": "ios",
                 }
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
@@ -1078,6 +1272,12 @@ def self_test():
         )
         with urllib.request.urlopen(profile_request, timeout=2) as response:
             api_profile = json.load(response)
+        record_stats(
+            db_path,
+            {"http_device_0001": {"tx": 70, "rx": 30}},
+            {"http_device_0001": 1},
+            timestamp=now_ts(),
+        )
         download_base = f"http://127.0.0.1:{public_server.server_port}/download"
         with urllib.request.urlopen(download_base + "/", timeout=2) as response:
             page = response.read().decode("utf-8")
@@ -1086,6 +1286,52 @@ def self_test():
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
             assert "未加密 DNS" in page and "明文 HTTP" in page
+            assert "/ios/" in page and "普通账号默认 200 GB" in page
+        ios_url = f"http://127.0.0.1:{public_server.server_port}/ios/"
+        with urllib.request.urlopen(ios_url, timeout=2) as response:
+            ios_page = response.read().decode("utf-8")
+            assert response.headers["Cache-Control"] == "no-store"
+            assert "Hiddify" in ios_page and "Shadowrocket" in ios_page
+            assert "platform:\"ios\"" in ios_page
+            assert api_result["connection"]["auth"] not in ios_page
+        ios_head = urllib.request.Request(ios_url, method="HEAD")
+        with urllib.request.urlopen(ios_head, timeout=2) as response:
+            assert int(response.headers["Content-Length"]) > 0
+            assert response.read() == b""
+
+        escaped_credential = urllib.parse.quote(api_result["connection"]["auth"], safe="")
+        subscription_url = (
+            f"http://127.0.0.1:{public_server.server_port}/v1/sub/{escaped_credential}"
+        )
+        expected_uri = hysteria_uri(cfg, api_result["connection"]["auth"])
+        with urllib.request.urlopen(subscription_url, timeout=2) as response:
+            plain_subscription = response.read().decode("utf-8")
+            assert plain_subscription == expected_uri
+            assert response.headers["Profile-Title"] == "Sam's Hysteria2"
+            assert response.headers["Profile-Update-Interval"] == "6"
+            userinfo = response.headers["Subscription-Userinfo"]
+            assert "upload=30" in userinfo and "download=70" in userinfo
+            assert f"total={DEFAULT_QUOTA_BYTES}" in userinfo
+        with urllib.request.urlopen(subscription_url + "?format=base64", timeout=2) as response:
+            assert base64.b64decode(response.read()).decode("utf-8") == expected_uri
+        subscription_head = urllib.request.Request(subscription_url, method="HEAD")
+        with urllib.request.urlopen(subscription_head, timeout=2) as response:
+            assert int(response.headers["Content-Length"]) == len(expected_uri.encode("utf-8"))
+            assert response.headers["Subscription-Userinfo"]
+            assert response.read() == b""
+        try:
+            urllib.request.urlopen(subscription_url + "?format=clash", timeout=2)
+            raise AssertionError("invalid subscription format accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+        try:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{public_server.server_port}/v1/sub/not-a-credential",
+                timeout=2,
+            )
+            raise AssertionError("invalid subscription credential accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 401
         with urllib.request.urlopen(
             download_base + "/" + os.path.basename(apk_path), timeout=2
         ) as response:
@@ -1138,12 +1384,18 @@ def self_test():
         auth_thread.join()
         assert auth_result == {"ok": True, "id": "http_device_0001"}
         assert api_profile["account"] == api_result["account"]
+        assert api_result["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
 
         device_revoke(db_path, request["device_id"])
         assert authenticate(db_path, credential, 1_800_000_004) is None
         try:
             profile(db_path, credential, 1_800_000_005)
             raise AssertionError("revoked credential returned a profile")
+        except ActivationError:
+            pass
+        try:
+            subscription_info(db_path, credential, 1_800_000_005)
+            raise AssertionError("revoked credential returned a subscription")
         except ActivationError:
             pass
     print("self-test: OK")
@@ -1161,7 +1413,7 @@ def build_parser():
     disable.add_argument("name")
     code = sub.add_parser("code-create")
     code.add_argument("--ttl-hours", type=int, default=24, choices=range(1, 169))
-    code.add_argument("--quota-gb", type=int, default=2048)
+    code.add_argument("--quota-gb", type=int, default=200)
     imported = sub.add_parser("credential-import")
     imported.add_argument("account")
     imported.add_argument("device_id")
