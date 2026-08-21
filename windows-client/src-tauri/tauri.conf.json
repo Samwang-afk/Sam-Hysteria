@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sam’s Hysteria2",
+  "version": "0.1.0",
+  "identifier": "win.niin.sam.hysteria2",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sam's Hysteria2",
+        "width": 920,
+        "height": 720,
+        "minWidth": 820,
+        "minHeight": 640,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "resources/binaries/sing-box.exe": "binaries/sing-box.exe",
+      "resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
+      "resources/rules/geoip-cn.srs": "rules/geoip-cn.srs",
+      "resources/licenses/sing-box-LICENSE.txt": "licenses/sing-box-LICENSE.txt",
+      "resources/licenses/sing-geosite-LICENSE.txt": "licenses/sing-geosite-LICENSE.txt",
+      "resources/licenses/sing-geoip-LICENSE.txt": "licenses/sing-geoip-LICENSE.txt",
+      "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
+    },
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

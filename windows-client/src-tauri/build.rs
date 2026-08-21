@@ -1,0 +1,10 @@
+fn main() {
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        let windows =
+            tauri_build::WindowsAttributes::new().app_manifest(include_str!("manifest.xml"));
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
+            .expect("failed to build Tauri application");
+    } else {
+        tauri_build::build();
+    }
+}
