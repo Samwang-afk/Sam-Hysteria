@@ -670,13 +670,41 @@ def make_handler(cfg, master_key, public):
             apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
             body = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sam Hysteria Android</title><style>
-body{{margin:0;background:#0d1117;color:#e6edf3;font:16px/1.65 system-ui,sans-serif}}main{{max-width:680px;margin:12vh auto;padding:32px}}h1{{font-size:34px;margin:0 0 8px}}p{{color:#9da7b3}}a{{color:#56d386}}.button{{display:inline-block;margin:16px 0;padding:12px 18px;background:#238636;color:white;text-decoration:none;border-radius:8px}}code{{overflow-wrap:anywhere}}small{{color:#7d8590}}
-</style></head><body><main><h1>Sam Hysteria</h1><p>Android arm64 · v{cfg['download_version']} · {apk_size:.1f} MB</p>
-<a class="button" href="/download/{apk_name}">下载签名 APK</a>
-<p>SHA-256<br><code>{cfg['download_apk_sha256']}</code></p>
-<p><a href="/download/{source_name}">下载对应源代码</a> · <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0-or-later</a></p>
-<small>下载支持断点续传。安装前可核对上方 SHA-256。</small></main></body></html>""".encode("utf-8")
+<meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>下载 Sam’s Hysteria2 VPN Client</title><style>
+:root{{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#4e5c53;--accent:#164f36;--accent-hover:#0f3e29;--button-text:#fff;--line:#d7ddd7;--soft:#eef4ec;--code:#edf0eb}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent-hover:#91d4a7;--button-text:#0b1910;--line:#36423a;--soft:#1b261e;--code:#202a23}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:17px/1.72 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}}main{{width:min(760px,100%);margin:0 auto;padding:clamp(48px,9vw,88px) 20px 64px}}header{{margin-bottom:44px}}.brand{{margin:0 0 18px;color:var(--accent);font-size:14px;font-weight:750}}h1{{margin:0;font-size:clamp(36px,7vw,56px);line-height:1.12}}.lead{{margin:18px 0 28px;color:var(--muted);font-size:18px}}.download{{display:inline-flex;min-height:52px;align-items:center;justify-content:center;padding:0 22px;border-radius:8px;background:var(--accent);color:var(--button-text);font-weight:750;text-decoration:none}}.download:hover{{background:var(--accent-hover)}}a:focus-visible,summary:focus-visible{{outline:3px solid var(--accent);outline-offset:4px}}.meta{{margin:12px 0 0;color:var(--muted);font-size:14px}}section{{margin-top:38px;padding-top:30px;border-top:1px solid var(--line)}}h2{{margin:0 0 16px;font-size:25px;line-height:1.3}}h3{{margin:26px 0 8px;font-size:18px}}p{{margin:0 0 15px}}ol,ul{{margin:0;padding-left:1.35em}}li+li{{margin-top:9px}}.note{{margin-top:22px;padding:14px 16px;border-left:3px solid var(--accent);background:var(--soft);font-size:15px}}a{{color:var(--accent)}}details{{margin-top:38px;padding-top:30px;border-top:1px solid var(--line)}}summary{{cursor:pointer;color:var(--accent);font-weight:750}}.details-body{{padding-top:18px}}code{{display:block;margin-top:7px;padding:12px;border-radius:6px;background:var(--code);font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}}.references{{color:var(--muted);font-size:14px}}footer{{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}}
+@media(max-width:520px){{main{{padding-top:42px}}.download{{width:100%}}h1{{font-size:34px}}}}
+</style></head><body><main>
+<header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
+<p class="lead">Android 版现已提供，Windows、macOS 和 iOS 版本正在开发。</p>
+<a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
+<p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
+
+<section><h2>安装方法</h2><ol>
+<li>点击上方按钮下载 APK 安装包。</li>
+<li>下载完成后打开文件。如果系统询问，请允许当前浏览器“安装未知应用”。</li>
+<li>安装后打开客户端，输入激活码和账号名。</li>
+</ol><div class="note"><strong>已经安装旧版本？</strong><br>直接打开新安装包覆盖更新，不要先卸载。若下载失败，请等待 10 秒后重试。</div></section>
+
+<section><h2>为什么提供者不能直接读到 HTTPS 内容？</h2>
+<p>Sam’s Hysteria2 只建立 VPN，不会在设备上安装用于解密 HTTPS 的证书。节点会解开 Hysteria2 隧道这一层加密，再把数据转发出去。</p>
+<p>访问 HTTPS 网站或使用带加密的应用时，网页正文、密码、聊天和文件仍由你与目标服务之间的加密保护。节点没有目标网站或应用的会话密钥，因此仅凭经过节点的数据不能直接解密这些内容。</p>
+<h3>哪些信息仍然可见和记录？</h3>
+<p>VPN 不是隐身模式。节点在技术上仍可能看到你的源 IP、连接时间、目标 IP、流量大小和时序。当前客户端通过节点向 1.1.1.1 发送未加密 DNS 查询，因此节点或 DNS 服务可能看到查询的域名；部分 TLS 连接也可能暴露域名。</p>
+<p>为了完成激活和执行每月 2 TB 配额，账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。账户数据库不保存网页正文、聊天内容、密码或逐条浏览记录。</p>
+<p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
+<p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
+
+<section><h2>其他平台</h2><p>Windows、macOS 和 iOS 客户端仍在开发。当前请只从本页下载 Android 版本，不要安装来源不明的文件。</p></section>
+
+<details><summary>技术信息与源码</summary><div class="details-body">
+<p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
+<p><a href="/download/{source_name}">下载对应源代码</a></p>
+<p>客户端按 <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0-or-later</a> 提供对应源码。</p>
+</div></details>
+<footer>下载支持断点续传。安装前可核对 APK SHA-256。</footer>
+</main></body></html>""".encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1055,6 +1083,9 @@ def self_test():
             page = response.read().decode("utf-8")
             assert cfg["download_apk_sha256"] in page
             assert os.path.basename(apk_path) in page
+            assert "下载 Sam’s Hysteria2 VPN Client" in page
+            assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
+            assert "未加密 DNS" in page and "明文 HTTP" in page
         with urllib.request.urlopen(
             download_base + "/" + os.path.basename(apk_path), timeout=2
         ) as response:
