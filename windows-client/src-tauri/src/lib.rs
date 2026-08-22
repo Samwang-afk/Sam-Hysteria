@@ -526,7 +526,7 @@ fn make_config(
         "log": {"level": "warn", "output": ""},
         "dns": {
             "servers": [
-                {"type": "tls", "tag": "cn-dns", "server": "223.5.5.5", "server_port": 853, "tls": {"enabled": true, "server_name": "dns.alidns.com"}, "detour": "direct"},
+                {"type": "tls", "tag": "cn-dns", "server": "223.5.5.5", "server_port": 853, "tls": {"enabled": true, "server_name": "dns.alidns.com"}},
                 {"type": "tls", "tag": "remote-dns", "server": "1.1.1.1", "server_port": 853, "tls": {"enabled": true, "server_name": "cloudflare-dns.com"}, "detour": "proxy"}
             ],
             "rules": [
@@ -1593,6 +1593,12 @@ fn tray_action(app: &AppHandle, id: &str) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(Mutex::new(
@@ -1693,6 +1699,8 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(text.contains("mixed-in") && text.contains("19091"));
         assert!(text.contains("clash_mode") && text.contains("geosite-cn"));
+        assert!(config["dns"]["servers"][0].get("detour").is_none());
+        assert_eq!(config["dns"]["servers"][1]["detour"], "proxy");
         assert_eq!(config["experimental"]["clash_api"]["default_mode"], "Rule");
         assert_eq!(
             make_config(
