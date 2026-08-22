@@ -41,7 +41,7 @@ amd64="$(fetch_core amd64 31ee722237d95774e101fbffeae6be6776249c5f7db229ad8ff00b
 arm64="$(fetch_core arm64 23bf191906f2dfc9f00e9f0092f274f3426ba9377327e903ff94e636b64d0997)"
 lipo -create "$amd64" "$arm64" -output "$binaries/sing-box"
 chmod 755 "$binaries/sing-box"
-lipo -verify_arch x86_64 arm64 "$binaries/sing-box"
+lipo "$binaries/sing-box" -verify_arch x86_64 arm64
 codesign --force --sign - "$binaries/sing-box"
 shasum -a 256 "$binaries/sing-box" > "$binaries/sing-box.sha256"
 

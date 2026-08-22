@@ -48,9 +48,9 @@ jobs:
           expected="$(awk '{print $1}' "$app/Contents/Resources/binaries/sing-box.sha256")"
           actual="$(shasum -a 256 "$core" | awk '{print $1}')"
           test "$expected" = "$actual"
-          lipo -verify_arch x86_64 arm64 "$core"
+          lipo "$core" -verify_arch x86_64 arm64
           main="$(find "$app/Contents/MacOS" -type f -perm -111 -print -quit)"
-          lipo -verify_arch x86_64 arm64 "$main"
+          lipo "$main" -verify_arch x86_64 arm64
           codesign --verify --deep --strict "$app"
           hdiutil verify "$source_dmg"
           mkdir -p release
