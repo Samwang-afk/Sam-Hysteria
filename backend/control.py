@@ -1614,7 +1614,7 @@ def make_handler(cfg, master_key, public):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header(
@@ -2890,6 +2890,7 @@ def self_test():
         status, headers, login_page = public_request("GET", "/admin/login")
         assert status == 200 and "管理员登录" in login_page.decode("utf-8")
         assert headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "same-origin"
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         login_body = urllib.parse.urlencode(
             {"username": ADMIN_USERNAME, "password": admin_password}
