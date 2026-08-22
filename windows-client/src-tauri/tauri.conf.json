@@ -30,7 +30,7 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
-      "resources/binaries/sing-box.exe": "binaries/sing-box.exe",
+      "resources/binaries": "binaries",
       "resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
       "resources/rules/geoip-cn.srs": "rules/geoip-cn.srs",
       "resources/licenses/sing-box-LICENSE.txt": "licenses/sing-box-LICENSE.txt",

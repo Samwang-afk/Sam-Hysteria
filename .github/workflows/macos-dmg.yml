@@ -1,0 +1,82 @@
+name: macOS DMG
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "macos-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: windows-client
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows-client/package-lock.json
+
+      - name: Prepare toolchain and runtime
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          chmod +x scripts/fetch-runtime-macos.sh
+          scripts/fetch-runtime-macos.sh
+
+      - name: Build universal DMG
+        run: |
+          npm ci
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          npm run tauri build -- --target universal-apple-darwin --bundles dmg
+
+      - name: Name release files
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          source_dmg="$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' -print -quit)"
+          app="$(find src-tauri/target/universal-apple-darwin/release/bundle/macos -name '*.app' -print -quit)"
+          test -n "$source_dmg"
+          test -n "$app"
+          core="$app/Contents/Resources/binaries/sing-box"
+          expected="$(awk '{print $1}' "$app/Contents/Resources/binaries/sing-box.sha256")"
+          actual="$(shasum -a 256 "$core" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          lipo -verify_arch x86_64 arm64 "$core"
+          main="$(find "$app/Contents/MacOS" -type f -perm -111 -print -quit)"
+          lipo -verify_arch x86_64 arm64 "$main"
+          codesign --verify --deep --strict "$app"
+          hdiutil verify "$source_dmg"
+          mkdir -p release
+          dmg="release/Sam-Hysteria2-macOS-${version}-universal.dmg"
+          cp "$source_dmg" "$dmg"
+          (cd release && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+          echo "DMG_PATH=windows-client/$dmg" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sam-Hysteria2-macOS-universal
+          path: |
+            windows-client/release/*.dmg
+            windows-client/release/*.sha256
+
+      - name: Publish prerelease
+        if: startsWith(github.ref, 'refs/tags/macos-v')
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$DMG_PATH" "$DMG_PATH.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$DMG_PATH" "$DMG_PATH.sha256" \
+              --title "Sam's Hysteria2 macOS ${GITHUB_REF_NAME#macos-v}" \
+              --notes $'Universal Apple Silicon + Intel test build. Ad-hoc signed; not notarized.\n\nIf macOS blocks the first launch, try opening it once, then use System Settings → Privacy & Security → Open Anyway.\n\nThis build uses the macOS HTTP/HTTPS/SOCKS system proxy. Apps that ignore the system proxy and UDP traffic are not tunneled.' \
+              --prerelease
+          fi

@@ -23,7 +23,7 @@ from contextlib import closing
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
-PLATFORMS = {"windows", "android", "ios"}
+PLATFORMS = {"windows", "android", "ios", "macos"}
 MAX_BODY = 4096
 DEFAULT_QUOTA_BYTES = 200 * 1024 ** 3
 OWNER_QUOTA_BYTES = 2 * 1024 ** 4
@@ -743,11 +743,13 @@ def make_handler(cfg, master_key, public):
 @media(max-width:520px){{main{{padding-top:42px}}.download{{width:100%}}h1{{font-size:34px}}}}
 </style></head><body><main>
 <header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
-<p class="lead">Android 和 Windows 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。</p>
+<p class="lead">Android、Windows 和 macOS 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。</p>
 <a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
 <section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。安装后打开客户端，接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.2/Sam-Hysteria2-Windows-0.1.2-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.2，Windows 10/11 x64；采用浅蓝主题和苹方优先字体。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.2/Sam-Hysteria2-Windows-0.1.2-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
+
+<section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>Android 安装方法</h2><ol>
 <li>点击上方按钮下载 APK 安装包。</li>
@@ -764,7 +766,7 @@ def make_handler(cfg, master_key, public):
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
-<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p><p>macOS 客户端仍在开发。不要安装来源不明的文件。</p></section>
+<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p></section>
 
 <details><summary>技术信息与源码</summary><div class="details-body">
 <p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
@@ -1163,6 +1165,7 @@ def self_test():
             "device_id": "device_1234567890",
             "platform": "windows",
         }
+        assert validate_activation({**request, "platform": "macos"})[-1] == "macos"
         first = activate(db_path, master, cfg, request, 1_001)
         assert first == activate(db_path, master, cfg, request, 1_002)
         credential = first["connection"]["auth"]
@@ -1287,6 +1290,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
+            assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
             assert "/ios/" in page and "普通账号默认 200 GB" in page
         ios_url = f"http://127.0.0.1:{public_server.server_port}/ios/"
