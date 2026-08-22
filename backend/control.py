@@ -747,7 +747,7 @@ def make_handler(cfg, master_key, public):
 <a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。安装后打开客户端，接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.0/Sam-Hysteria2-Windows-0.1.0-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.0，Windows 10/11 x64；未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.0/Sam-Hysteria2-Windows-0.1.0-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。安装后打开客户端，接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.1/Sam-Hysteria2-Windows-0.1.1-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.1，Windows 10/11 x64；已修复启动时缺少 TaskDialogIndirect 的问题。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.1/Sam-Hysteria2-Windows-0.1.1-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>Android 安装方法</h2><ol>
 <li>点击上方按钮下载 APK 安装包。</li>
