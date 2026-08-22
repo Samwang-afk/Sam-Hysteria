@@ -560,7 +560,7 @@ fn make_config(
 
 #[cfg(target_os = "windows")]
 fn make_inbounds(_proxy_port: u16) -> Value {
-    json!([{"type": "tun", "tag": "tun-in", "interface_name": "SamHysteria", "address": ["172.19.0.1/30"], "mtu": 1400, "auto_route": true, "strict_route": true, "stack": "system"}])
+    json!([{"type": "tun", "tag": "tun-in", "interface_name": "SamHysteria", "address": ["172.19.0.1/30"], "mtu": 1400, "auto_route": true, "strict_route": true, "route_exclude_address": [format!("{NODE_IP}/32")], "stack": "system"}])
 }
 
 #[cfg(target_os = "macos")]
@@ -1695,7 +1695,13 @@ mod tests {
         );
         let text = serde_json::to_string(&config).unwrap();
         #[cfg(target_os = "windows")]
-        assert!(text.contains("strict_route"));
+        {
+            assert!(text.contains("strict_route"));
+            assert_eq!(
+                config["inbounds"][0]["route_exclude_address"],
+                json!([format!("{NODE_IP}/32")])
+            );
+        }
         #[cfg(target_os = "macos")]
         assert!(text.contains("mixed-in") && text.contains("19091"));
         assert!(text.contains("clash_mode") && text.contains("geosite-cn"));
