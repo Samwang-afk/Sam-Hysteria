@@ -41,8 +41,16 @@ jobs:
         run: |
           version="$(node -p "require('./package.json').version")"
           source_dmg="$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' -print -quit)"
-          app="$(find src-tauri/target/universal-apple-darwin/release/bundle/macos -name '*.app' -print -quit)"
           test -n "$source_dmg"
+          hdiutil verify "$source_dmg"
+          mount_dir="$(mktemp -d)"
+          hdiutil attach "$source_dmg" -nobrowse -readonly -mountpoint "$mount_dir" >/dev/null
+          cleanup() {
+            hdiutil detach "$mount_dir" >/dev/null 2>&1 || true
+            rmdir "$mount_dir" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          app="$(find "$mount_dir" -name '*.app' -type d -prune -print -quit)"
           test -n "$app"
           core="$app/Contents/Resources/binaries/sing-box"
           expected="$(awk '{print $1}' "$app/Contents/Resources/binaries/sing-box.sha256")"
@@ -52,7 +60,8 @@ jobs:
           main="$(find "$app/Contents/MacOS" -type f -perm -111 -print -quit)"
           lipo "$main" -verify_arch x86_64 arm64
           codesign --verify --deep --strict "$app"
-          hdiutil verify "$source_dmg"
+          cleanup
+          trap - EXIT
           mkdir -p release
           dmg="release/Sam-Hysteria2-macOS-${version}-universal.dmg"
           cp "$source_dmg" "$dmg"
