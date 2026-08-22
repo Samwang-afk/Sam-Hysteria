@@ -26,6 +26,10 @@ if [ ! -s "$SOURCE_DIR/$APK_NAME" ] || [ ! -s "$SOURCE_DIR/$SOURCE_NAME" ]; then
   echo "APK and corresponding source archive must be next to install.sh" >&2
   exit 1
 fi
+if [ ! -s "$SOURCE_DIR/install-hysteria.sh" ] && [ ! -s /root/install-hysteria.sh ]; then
+  echo "install-hysteria.sh not found" >&2
+  exit 1
+fi
 apk_sha256=$(sha256sum "$SOURCE_DIR/$APK_NAME" | cut -d ' ' -f 1)
 source_sha256=$(sha256sum "$SOURCE_DIR/$SOURCE_NAME" | cut -d ' ' -f 1)
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -38,9 +42,13 @@ install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0700 -o root -g root "$BACKUP_DIR"
 backup_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+if [ -s /etc/hysteria/config.yaml ]; then
+  install -m 0600 -o root -g root /etc/hysteria/config.yaml \
+    "$BACKUP_DIR/hysteria-config.yaml.$backup_stamp.bak"
+fi
 if [ -s "$STATE_DIR/control.db" ]; then
   backup_db="$BACKUP_DIR/control.db.$backup_stamp.bak"
-  /usr/bin/python3 -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' \
+  /usr/bin/python3 -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); clean=sqlite3.connect(":memory:"); source.backup(clean); clean.execute("DROP TABLE IF EXISTS domain_observations"); clean.commit(); clean.execute("VACUUM"); target=sqlite3.connect(sys.argv[2]); clean.backup(target); assert target.execute("SELECT name FROM sqlite_master WHERE type=? AND name=?", ("table", "domain_observations")).fetchone() is None; assert target.execute("PRAGMA integrity_check").fetchone() == ("ok",); target.close(); clean.close(); source.close()' \
     "$STATE_DIR/control.db" "$backup_db"
   chmod 0600 "$backup_db"
   chown root:root "$backup_db"
@@ -105,11 +113,17 @@ chown root:root /usr/local/sbin/hyctl
 
 /usr/bin/python3 "$APP_DIR/control.py" self-test
 runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" init
-runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" account-add shared
-shared_credential="test:$(cat /etc/hysteria/test-password)"
-printf '%s' "$shared_credential" | runuser -u "$SERVICE_USER" -- \
-  /usr/bin/python3 "$APP_DIR/control.py" credential-import shared shadowrocket_shared shadowrocket
-unset shared_credential
+shared_state=$(runuser -u "$SERVICE_USER" -- /usr/bin/python3 -c \
+  'import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); print("exists" if db.execute("SELECT 1 FROM accounts WHERE name=? LIMIT 1", ("shared",)).fetchone() else "missing")' \
+  "$STATE_DIR/control.db")
+if [ "$shared_state" = missing ]; then
+  runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" account-add shared
+  shared_credential="test:$(cat /etc/hysteria/test-password)"
+  printf '%s' "$shared_credential" | runuser -u "$SERVICE_USER" -- \
+    /usr/bin/python3 "$APP_DIR/control.py" credential-import shared shadowrocket_shared shadowrocket
+  unset shared_credential
+fi
+unset shared_state
 
 cat > /etc/systemd/system/hysteria-control.service <<'EOF'
 [Unit]
@@ -157,10 +171,13 @@ wget -qO- --header='Content-Type: application/json' \
 
 touch "$CONFIG_DIR/enabled"
 chmod 0640 "$CONFIG_DIR/enabled"
-if [ -x "$SOURCE_DIR/install-hysteria.sh" ]; then
-  "$SOURCE_DIR/install-hysteria.sh"
-elif [ -x /root/install-hysteria.sh ]; then
-  /root/install-hysteria.sh
+if [ -s "$SOURCE_DIR/install-hysteria.sh" ]; then
+  /bin/sh "$SOURCE_DIR/install-hysteria.sh"
+elif [ -s /root/install-hysteria.sh ]; then
+  /bin/sh /root/install-hysteria.sh
+else
+  echo "install-hysteria.sh not found" >&2
+  exit 1
 fi
 
 echo "Hysteria control is active on TCP 17748"

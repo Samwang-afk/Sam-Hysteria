@@ -4,11 +4,16 @@ import base64
 import datetime
 import hashlib
 import hmac
+import html
+import http.client
+import http.cookies
 import http.server
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import ssl
 import sys
@@ -23,11 +28,21 @@ from contextlib import closing
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 PLATFORMS = {"windows", "android", "ios", "macos"}
 MAX_BODY = 4096
 DEFAULT_QUOTA_BYTES = 200 * 1024 ** 3
 OWNER_QUOTA_BYTES = 2 * 1024 ** 4
 OWNER_ACCOUNT = ("sammod", "6738")
+ACCOUNT_TERM_SECONDS = 30 * 86400
+ADMIN_USERNAME = "samwangafk"
+ADMIN_SESSION_SECONDS = 8 * 3600
+ADMIN_FAILURE_WINDOW = 15 * 60
+DOMAIN_RETENTION_SECONDS = 24 * 3600
+DOMAIN_BUCKET_HOST_LIMIT = 256
+DOMAIN_ADMIN_ROW_LIMIT = 5000
+PUBLIC_HEADER_DEADLINE_SECONDS = 10
+PUBLIC_BODY_DEADLINE_SECONDS = 10
 THIRD_PARTY_PORT = 17744
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -38,7 +53,10 @@ CREATE TABLE IF NOT EXISTS accounts (
   tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
   quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  bonus_period_start INTEGER,
+  bonus_bytes INTEGER NOT NULL DEFAULT 0 CHECK (bonus_bytes >= 0)
 );
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
@@ -76,10 +94,23 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS domain_observations (
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  bucket_start INTEGER NOT NULL,
+  hostname TEXT NOT NULL,
+  observed_seconds INTEGER NOT NULL CHECK (observed_seconds >= 0),
+  PRIMARY KEY (account_id, bucket_start, hostname)
+);
+CREATE INDEX IF NOT EXISTS domain_observations_bucket_start
+  ON domain_observations(bucket_start);
 """
 
 
 class ActivationError(Exception):
+    pass
+
+
+class RequestReadAborted(Exception):
     pass
 
 
@@ -89,6 +120,19 @@ def now_ts():
 
 def secret_hash(value):
     return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+def meta_value(db, key):
+    row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return None if not row else row["value"]
+
+
+def set_meta(db, key, value):
+    db.execute(
+        """INSERT INTO meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (key, str(value)),
+    )
 
 
 def file_sha256(path):
@@ -104,11 +148,17 @@ def db_connect(path):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA secure_delete=ON")
     return db
 
 
 def table_columns(db, table):
     return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def require_valid_foreign_keys(db):
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise sqlite3.IntegrityError("database contains invalid foreign keys")
 
 
 def apply_quota_policy(db):
@@ -137,17 +187,37 @@ def apply_quota_policy(db):
         raise
 
 
+def ensure_current_schema(db):
+    db.executescript(SCHEMA)
+    account_columns = table_columns(db, "accounts")
+    additions = {
+        "expires_at": "ALTER TABLE accounts ADD COLUMN expires_at INTEGER",
+        "bonus_period_start": "ALTER TABLE accounts ADD COLUMN bonus_period_start INTEGER",
+        "bonus_bytes": (
+            "ALTER TABLE accounts ADD COLUMN bonus_bytes INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (bonus_bytes >= 0)"
+        ),
+    }
+    for name, statement in additions.items():
+        if name not in account_columns:
+            db.execute(statement)
+    db.executescript(SCHEMA)
+
+
 def migrate_db(path):
     db = db_connect(path)
     try:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
-            db.executescript(SCHEMA)
+            ensure_current_schema(db)
+            require_valid_foreign_keys(db)
             apply_quota_policy(db)
             return
         account_columns = table_columns(db, "accounts")
         code_columns = table_columns(db, "activation_codes")
         if {"tag", "quota_bytes"}.issubset(account_columns) and "quota_bytes" in code_columns:
-            db.executescript(SCHEMA)
+            require_valid_foreign_keys(db)
+            ensure_current_schema(db)
+            require_valid_foreign_keys(db)
             apply_quota_policy(db)
             return
         accounts = list(db.execute("SELECT id, name, enabled, created_at FROM accounts ORDER BY id"))
@@ -163,12 +233,17 @@ def migrate_db(path):
                  tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
                  quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
                  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-                 created_at INTEGER NOT NULL
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 bonus_period_start INTEGER,
+                 bonus_bytes INTEGER NOT NULL DEFAULT 0 CHECK (bonus_bytes >= 0)
                )"""
         )
         for index, row in enumerate(accounts):
             db.execute(
-                "INSERT INTO accounts_new VALUES (?, ?, ?, ?, ?, ?)",
+                """INSERT INTO accounts_new
+                       (id, name, tag, quota_bytes, enabled, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?)""",
                 (row["id"], row["name"], f"{index:04d}", DEFAULT_QUOTA_BYTES,
                  row["enabled"], row["created_at"]),
             )
@@ -192,11 +267,11 @@ def migrate_db(path):
             )
         db.execute("DROP TABLE activation_codes")
         db.execute("ALTER TABLE activation_codes_new RENAME TO activation_codes")
+        require_valid_foreign_keys(db)
         db.commit()
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA)
-        if db.execute("PRAGMA foreign_key_check").fetchone():
-            raise sqlite3.IntegrityError("migration produced invalid foreign keys")
+        ensure_current_schema(db)
+        require_valid_foreign_keys(db)
         apply_quota_policy(db)
     except Exception:
         if db.in_transaction:
@@ -209,6 +284,88 @@ def migrate_db(path):
 def init_db(path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     migrate_db(path)
+    return ensure_admin_credentials(path)
+
+
+def admin_digest(password, salt):
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32
+    )
+
+
+def store_admin_password(db, password):
+    salt = secrets.token_bytes(16)
+    try:
+        version = int(meta_value(db, "admin_version") or "0") + 1
+    except ValueError:
+        version = 1
+    set_meta(db, "admin_salt", base64.urlsafe_b64encode(salt).decode("ascii"))
+    set_meta(
+        db,
+        "admin_hash",
+        base64.urlsafe_b64encode(admin_digest(password, salt)).decode("ascii"),
+    )
+    set_meta(db, "admin_version", version)
+    return version
+
+
+def ensure_admin_credentials(db_path):
+    password = secrets.token_urlsafe(18)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        keys = {
+            row["key"]
+            for row in db.execute(
+                "SELECT key FROM meta WHERE key IN ('admin_salt','admin_hash','admin_version')"
+            )
+        }
+        if len(keys) == 3:
+            db.commit()
+            return None
+        store_admin_password(db, password)
+        db.commit()
+    return password
+
+
+def reset_admin_password(db_path):
+    password = secrets.token_urlsafe(18)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        store_admin_password(db, password)
+        db.commit()
+    return password
+
+
+def admin_credential_version(db_path):
+    with closing(db_connect(db_path)) as db:
+        value = meta_value(db, "admin_version")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def verify_admin_password(db_path, username, password):
+    if not isinstance(username, str) or not isinstance(password, str) or len(password) > 1024:
+        return None
+    with closing(db_connect(db_path)) as db:
+        values = {
+            row["key"]: row["value"]
+            for row in db.execute(
+                """SELECT key, value FROM meta
+                    WHERE key IN ('admin_salt','admin_hash','admin_version')"""
+            )
+        }
+    try:
+        salt = base64.urlsafe_b64decode(values["admin_salt"].encode("ascii"))
+        expected = base64.urlsafe_b64decode(values["admin_hash"].encode("ascii"))
+        candidate = admin_digest(password, salt)
+        parsed_version = int(values["admin_version"])
+    except (AttributeError, KeyError, UnicodeError, ValueError):
+        return None
+    if username != ADMIN_USERNAME or not hmac.compare_digest(candidate, expected):
+        return None
+    return parsed_version
 
 
 def load_config(path):
@@ -288,19 +445,35 @@ def month_bounds(timestamp):
     return int(start.timestamp()), int(end.timestamp())
 
 
-def account_payload(db, account_id, timestamp):
+def account_limits(db, account_id, timestamp):
     row = db.execute(
-        "SELECT name, tag, quota_bytes FROM accounts WHERE id = ? AND enabled = 1",
+        """SELECT name, tag, quota_bytes, enabled, expires_at,
+                  bonus_period_start, bonus_bytes
+             FROM accounts WHERE id = ?""",
         (account_id,),
     ).fetchone()
-    if not row:
+    if (not row or not row["enabled"]
+            or (row["expires_at"] is not None and row["expires_at"] <= timestamp)):
         raise ActivationError
     period_start, period_end = month_bounds(timestamp)
     usage = db.execute(
         "SELECT tx, rx FROM usage_monthly WHERE account_id = ? AND period_start = ?",
         (account_id, period_start),
     ).fetchone()
-    used = 0 if not usage else usage["tx"] + usage["rx"]
+    tx = 0 if not usage else usage["tx"]
+    rx = 0 if not usage else usage["rx"]
+    used = tx + rx
+    bonus = row["bonus_bytes"] if row["bonus_period_start"] == period_start else 0
+    quota = row["quota_bytes"] + bonus
+    if used >= quota:
+        raise ActivationError
+    return row, period_start, period_end, tx, rx, bonus, quota
+
+
+def account_payload(db, account_id, timestamp):
+    row, period_start, period_end, tx, rx, _, quota = account_limits(
+        db, account_id, timestamp
+    )
     return {
         "account": {
             "name": row["name"],
@@ -308,8 +481,8 @@ def account_payload(db, account_id, timestamp):
             "display_name": f"{row['name']} #{row['tag']}",
         },
         "subscription": {
-            "used_bytes": used,
-            "quota_bytes": row["quota_bytes"],
+            "used_bytes": tx + rx,
+            "quota_bytes": quota,
             "period_start": datetime.datetime.fromtimestamp(
                 period_start, datetime.timezone.utc
             ).isoformat().replace("+00:00", "Z"),
@@ -324,25 +497,24 @@ def subscription_info(db_path, credential, timestamp=None):
     if not isinstance(credential, str) or not 1 <= len(credential) <= 512:
         raise ActivationError
     timestamp = now_ts() if timestamp is None else timestamp
-    period_start, period_end = month_bounds(timestamp)
     with closing(db_connect(db_path)) as db:
         row = db.execute(
-            """SELECT a.quota_bytes, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx
+            """SELECT d.account_id
                  FROM devices d
-                 JOIN accounts a ON a.id = d.account_id
-            LEFT JOIN usage_monthly u
-                   ON u.account_id = a.id AND u.period_start = ?
-                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1""",
-            (period_start, secret_hash(credential)),
+                WHERE d.credential_hash = ? AND d.enabled = 1""",
+            (secret_hash(credential),),
         ).fetchone()
-    if not row:
-        raise ActivationError
-    return {
-        "upload": row["rx"],
-        "download": row["tx"],
-        "total": row["quota_bytes"],
-        "expire": period_end,
-    }
+        if not row:
+            raise ActivationError
+        account, _, period_end, tx, rx, _, quota = account_limits(
+            db, row["account_id"], timestamp
+        )
+        return {
+            "upload": tx,
+            "download": rx,
+            "total": quota,
+            "expire": account["expires_at"] or period_end,
+        }
 
 
 def hysteria_uri(cfg, credential):
@@ -391,9 +563,10 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
             tag = allocate_tag(db)
             account_id = db.execute(
                 """INSERT INTO accounts
-                       (name, tag, quota_bytes, enabled, created_at)
-                     VALUES (?, ?, ?, 1, ?)""",
-                (account_name, tag, row["quota_bytes"], timestamp),
+                       (name, tag, quota_bytes, enabled, created_at, expires_at)
+                     VALUES (?, ?, ?, 1, ?, ?)""",
+                (account_name, tag, row["quota_bytes"], timestamp,
+                 timestamp + ACCOUNT_TERM_SECONDS),
             ).lastrowid
             db.execute(
                 """INSERT INTO devices
@@ -430,20 +603,18 @@ def authenticate(db_path, credential, timestamp=None):
         return None
     timestamp = now_ts() if timestamp is None else timestamp
     digest = secret_hash(credential)
-    period_start, _ = month_bounds(timestamp)
     db = db_connect(db_path)
     try:
         row = db.execute(
-            """SELECT d.id
-                 FROM devices d
-                 JOIN accounts a ON a.id = d.account_id
-            LEFT JOIN usage_monthly u
-                   ON u.account_id = a.id AND u.period_start = ?
-                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1
-                  AND COALESCE(u.tx, 0) + COALESCE(u.rx, 0) < a.quota_bytes""",
-            (period_start, digest),
+            """SELECT id, account_id FROM devices
+                WHERE credential_hash = ? AND enabled = 1""",
+            (digest,),
         ).fetchone()
         if not row:
+            return None
+        try:
+            account_limits(db, row["account_id"], timestamp)
+        except ActivationError:
             return None
         db.execute("UPDATE devices SET last_seen_at = ? WHERE id = ?", (timestamp, row["id"]))
         return row["id"]
@@ -459,8 +630,7 @@ def profile(db_path, credential, timestamp=None):
         row = db.execute(
             """SELECT d.account_id
                  FROM devices d
-                 JOIN accounts a ON a.id = d.account_id
-                WHERE d.credential_hash = ? AND d.enabled = 1 AND a.enabled = 1""",
+                WHERE d.credential_hash = ? AND d.enabled = 1""",
             (secret_hash(credential),),
         ).fetchone()
         if not row:
@@ -503,17 +673,60 @@ def account_disable(db_path, name):
         db.execute("UPDATE accounts SET enabled = 0 WHERE id = ?", (rows[0]["id"],))
 
 
-def code_create(db_path, ttl_hours=24, quota_bytes=DEFAULT_QUOTA_BYTES, timestamp=None):
+def code_create(
+    db_path, ttl_hours=24, quota_bytes=DEFAULT_QUOTA_BYTES, timestamp=None, code=None
+):
     timestamp = now_ts() if timestamp is None else timestamp
-    code = secrets.token_urlsafe(18)
+    code = secrets.token_urlsafe(18) if code is None else code
+    if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
+        raise ValueError("invalid activation code")
+    if (not isinstance(ttl_hours, int) or not isinstance(quota_bytes, int)
+            or not 1 <= ttl_hours <= 168
+            or not 1024 ** 3 <= quota_bytes <= 10240 * 1024 ** 3):
+        raise ValueError("invalid activation code limits")
     with closing(db_connect(db_path)) as db:
-        db.execute(
-            """INSERT INTO activation_codes
-                   (code_hash, account_id, quota_bytes, expires_at)
-                 VALUES (?, NULL, ?, ?)""",
-            (secret_hash(code), quota_bytes, timestamp + ttl_hours * 3600),
-        )
+        try:
+            db.execute(
+                """INSERT INTO activation_codes
+                       (code_hash, account_id, quota_bytes, expires_at)
+                     VALUES (?, NULL, ?, ?)""",
+                (secret_hash(code), quota_bytes, timestamp + ttl_hours * 3600),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("activation code already exists") from exc
     return code
+
+
+def account_topup(db_path, account_id, amount_bytes, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if not isinstance(account_id, int) or account_id < 1:
+        raise ValueError("invalid account")
+    if not 1024 ** 3 <= amount_bytes <= 10240 * 1024 ** 3:
+        raise ValueError("invalid top-up amount")
+    period_start, _ = month_bounds(timestamp)
+    with closing(db_connect(db_path)) as db:
+        changed = db.execute(
+            """UPDATE accounts
+                  SET bonus_bytes = CASE
+                        WHEN bonus_period_start = ? THEN bonus_bytes + ? ELSE ? END,
+                      bonus_period_start = ?
+                WHERE id = ?""",
+            (period_start, amount_bytes, amount_bytes, period_start, account_id),
+        ).rowcount
+        if changed != 1:
+            raise ValueError("account not found")
+
+
+def account_set_expiry(db_path, account_id, expires_at):
+    if (not isinstance(account_id, int) or account_id < 1
+            or not isinstance(expires_at, int) or expires_at < 1):
+        raise ValueError("invalid account expiry")
+    with closing(db_connect(db_path)) as db:
+        if db.execute(
+            "UPDATE accounts SET expires_at = ? WHERE id = ?",
+            (expires_at, account_id),
+        ).rowcount != 1:
+            raise ValueError("account not found")
 
 
 def credential_import(db_path, account, device_id, platform, credential, timestamp=None):
@@ -553,8 +766,11 @@ def credential_import(db_path, account, device_id, platform, credential, timesta
 
 def device_revoke(db_path, device_id):
     with closing(db_connect(db_path)) as db:
-        if db.execute("UPDATE devices SET enabled = 0 WHERE id = ?", (device_id,)).rowcount != 1:
+        row = db.execute("SELECT account_id FROM devices WHERE id = ?", (device_id,)).fetchone()
+        if not row:
             raise ValueError("device not found")
+        db.execute("UPDATE devices SET enabled = 0 WHERE id = ?", (device_id,))
+        return row["account_id"]
 
 
 def record_stats(db_path, traffic, online, timestamp=None, interval=60):
@@ -614,18 +830,27 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (str(timestamp),),
         )
-        over_quota = [
+        online_devices = {
+            device_id
+            for device_id, count in online.items()
+            if isinstance(count, int) and count > 0
+        }
+        blocked = [
             row["id"]
             for row in db.execute(
                 """SELECT d.id
                      FROM devices d
                      JOIN accounts a ON a.id = d.account_id
-                     JOIN usage_monthly u
+                LEFT JOIN usage_monthly u
                        ON u.account_id = a.id AND u.period_start = ?
-                    WHERE u.tx + u.rx >= a.quota_bytes""",
-                (period_start,),
+                    WHERE d.enabled = 0 OR a.enabled = 0
+                       OR (a.expires_at IS NOT NULL AND a.expires_at <= ?)
+                       OR COALESCE(u.tx, 0) + COALESCE(u.rx, 0) >=
+                          a.quota_bytes + CASE
+                            WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END""",
+                (period_start, timestamp, period_start),
             )
-            if row["id"] in online
+            if row["id"] in online_devices
         ]
         db.commit()
     except Exception:
@@ -633,7 +858,145 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
         raise
     finally:
         db.close()
-    return over_quota
+    return blocked
+
+
+def normalize_hostname(address):
+    if not isinstance(address, str) or not address or len(address) > 512:
+        return None
+    value = address.strip()
+    if not value or "://" in value or any(mark in value for mark in "/?#@"):
+        return None
+    if value.startswith("["):
+        return None
+    elif value.count(":") == 1:
+        host, port = value.rsplit(":", 1)
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            return None
+    elif ":" in value:
+        host = value
+    else:
+        host = value
+    host = host.rstrip(".").lower()
+    try:
+        encoded = host.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    if not encoded or len(encoded) > 253:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if all(label.isdigit() for label in labels):
+        return None
+    if any(not HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return host
+
+
+def stream_hostname(stream):
+    if not isinstance(stream, dict):
+        return None
+    return normalize_hostname(stream.get("hooked_req_addr")) or normalize_hostname(
+        stream.get("req_addr")
+    )
+
+
+def cleanup_domain_observations(db_path, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute(
+            "DELETE FROM domain_observations WHERE bucket_start < ?",
+            (timestamp - DOMAIN_RETENTION_SECONDS,),
+        )
+
+
+def record_domain_snapshot(db_path, payload, elapsed_seconds, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if not isinstance(payload, dict) or not isinstance(payload.get("streams"), list):
+        raise ValueError("invalid stream snapshot")
+    try:
+        elapsed = min(10, max(0, int(float(elapsed_seconds) + 0.5)))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("invalid sample interval") from None
+    bucket_start = timestamp - timestamp % 300
+    db = db_connect(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        known = {
+            row["id"]: row["account_id"]
+            for row in db.execute("SELECT id, account_id FROM devices")
+        }
+        observations = {}
+        for stream in payload["streams"]:
+            if not isinstance(stream, dict):
+                continue
+            account_id = known.get(stream.get("auth"))
+            hostname = stream_hostname(stream)
+            if account_id is not None and hostname:
+                observations.setdefault(account_id, set()).add(hostname)
+        if elapsed:
+            for account_id, hostnames in observations.items():
+                existing = {
+                    row["hostname"]
+                    for row in db.execute(
+                        """SELECT hostname FROM domain_observations
+                            WHERE account_id = ? AND bucket_start = ?""",
+                        (account_id, bucket_start),
+                    )
+                }
+                capacity = max(0, DOMAIN_BUCKET_HOST_LIMIT - len(existing))
+                selected = (hostnames & existing) | set(
+                    sorted(hostnames - existing)[:capacity]
+                )
+                for hostname in selected:
+                    db.execute(
+                        """INSERT INTO domain_observations
+                               (account_id, bucket_start, hostname, observed_seconds)
+                             VALUES (?, ?, ?, ?)
+                             ON CONFLICT(account_id, bucket_start, hostname) DO UPDATE SET
+                               observed_seconds = observed_seconds + excluded.observed_seconds""",
+                        (account_id, bucket_start, hostname, elapsed),
+                    )
+        set_meta(db, "last_domain_stats_at", timestamp)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def domain_observation_loop(cfg, stop_event):
+    secret = None
+    previous_success = None
+    last_error_log = -300.0
+    while not stop_event.is_set():
+        try:
+            cleanup_domain_observations(cfg["db"])
+            if secret is None:
+                with open(cfg["stats_secret"], "r", encoding="utf-8") as f:
+                    secret = f.read().strip()
+            payload = fetch_json(cfg["stats_url"], "/dump/streams", secret)
+            current = time.monotonic()
+            elapsed = 0 if previous_success is None else current - previous_success
+            record_domain_snapshot(cfg["db"], payload, elapsed)
+            previous_success = current
+        except Exception as exc:
+            previous_success = None
+            secret = None
+            current = time.monotonic()
+            if current - last_error_log >= 300:
+                print(
+                    f"domain observation unavailable ({type(exc).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_error_log = current
+        stop_event.wait(5)
 
 
 def fetch_json(base_url, path, secret):
@@ -664,8 +1027,8 @@ def stats_loop(cfg, stop_event):
         secret = f.read().strip()
     while not stop_event.is_set():
         try:
-            traffic = fetch_json(cfg["stats_url"], "/traffic?clear=1", secret)
             online = fetch_json(cfg["stats_url"], "/online", secret)
+            traffic = fetch_json(cfg["stats_url"], "/traffic?clear=1", secret)
             if isinstance(traffic, dict) and isinstance(online, dict):
                 over_quota = record_stats(cfg["db"], traffic, online)
                 if over_quota:
@@ -675,12 +1038,427 @@ def stats_loop(cfg, stop_event):
         stop_event.wait(60)
 
 
+class AdminState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self.failures_by_ip = {}
+        self.global_failures = []
+
+    def _prune_failures(self, timestamp):
+        cutoff = timestamp - ADMIN_FAILURE_WINDOW
+        self.global_failures = [item for item in self.global_failures if item > cutoff]
+        for address in list(self.failures_by_ip):
+            recent = [item for item in self.failures_by_ip[address] if item > cutoff]
+            if recent:
+                self.failures_by_ip[address] = recent
+            else:
+                del self.failures_by_ip[address]
+
+    def rate_limited(self, address, timestamp):
+        with self.lock:
+            self._prune_failures(timestamp)
+            return (
+                len(self.failures_by_ip.get(address, ())) >= 5
+                or len(self.global_failures) >= 30
+            )
+
+    def record_failure(self, address, timestamp):
+        with self.lock:
+            self._prune_failures(timestamp)
+            self.failures_by_ip.setdefault(address, []).append(timestamp)
+            self.global_failures.append(timestamp)
+
+    def create_session(self, version, timestamp):
+        with self.lock:
+            for token, session in list(self.sessions.items()):
+                if session["expires"] <= timestamp:
+                    del self.sessions[token]
+            if len(self.sessions) >= 32:
+                oldest = min(self.sessions, key=lambda token: self.sessions[token]["created"])
+                del self.sessions[oldest]
+            token = secrets.token_urlsafe(32)
+            self.sessions[token] = {
+                "created": timestamp,
+                "expires": timestamp + ADMIN_SESSION_SECONDS,
+                "version": version,
+                "csrf": secrets.token_urlsafe(32),
+                "flash": None,
+            }
+            return token, dict(self.sessions[token])
+
+    def session(self, token, version, timestamp):
+        if not token or version is None:
+            return None
+        with self.lock:
+            session = self.sessions.get(token)
+            if not session:
+                return None
+            if session["expires"] <= timestamp or session["version"] != version:
+                del self.sessions[token]
+                return None
+            return dict(session)
+
+    def discard(self, token):
+        with self.lock:
+            self.sessions.pop(token, None)
+
+    def set_flash(self, token, kind, message):
+        with self.lock:
+            if token in self.sessions:
+                self.sessions[token]["flash"] = (kind, message)
+
+    def pop_flash(self, token):
+        with self.lock:
+            session = self.sessions.get(token)
+            if not session:
+                return None
+            flash = session["flash"]
+            session["flash"] = None
+            return flash
+
+
+BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def format_bytes(value):
+    value = max(0, int(value or 0))
+    units = ((1024 ** 4, "TB"), (1024 ** 3, "GB"), (1024 ** 2, "MB"))
+    for size, unit in units:
+        if value >= size:
+            number = value / size
+            return f"{number:.0f} {unit}" if number >= 10 else f"{number:.1f} {unit}"
+    return f"{value / 1024:.1f} KB" if value else "0 B"
+
+
+def format_duration(seconds):
+    seconds = max(0, int(seconds or 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
+
+
+def format_cn_time(timestamp):
+    if timestamp is None:
+        return "长期有效"
+    return datetime.datetime.fromtimestamp(timestamp, BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def account_admin_view(row, period_start, timestamp):
+    item = dict(row)
+    item["used"] = item.get("tx", 0) + item.get("rx", 0)
+    item["bonus"] = (
+        item.get("bonus_bytes", 0)
+        if item.get("bonus_period_start") == period_start
+        else 0
+    )
+    item["total"] = item["quota_bytes"] + item["bonus"]
+    item["remaining"] = max(0, item["total"] - item["used"])
+    if not item["enabled"]:
+        item["status"] = "已停用"
+    elif item["expires_at"] is not None and item["expires_at"] <= timestamp:
+        item["status"] = "已到期"
+    elif item["used"] >= item["total"]:
+        item["status"] = "额度已用完"
+    else:
+        item["status"] = "正常"
+    return item
+
+
+def admin_overview(db_path, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    period_start, _ = month_bounds(timestamp)
+    hour_start = timestamp - timestamp % 3600 - 23 * 3600
+    with closing(db_connect(db_path)) as db:
+        try:
+            last_stats = int(meta_value(db, "last_stats_at") or "0")
+        except ValueError:
+            last_stats = 0
+        rows = list(
+            db.execute(
+                """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx,
+                          (SELECT COUNT(*) FROM devices d
+                            WHERE d.account_id = a.id AND d.enabled = 1
+                              AND d.last_seen_at >= ?) AS recent_devices
+                     FROM accounts a
+                LEFT JOIN usage_monthly u
+                       ON u.account_id = a.id AND u.period_start = ?
+                 ORDER BY a.created_at DESC, a.id DESC""",
+                (timestamp - 120, period_start),
+            )
+        )
+        recent = db.execute(
+            """SELECT COALESCE(SUM(tx), 0) AS tx, COALESCE(SUM(rx), 0) AS rx
+                 FROM usage_hourly WHERE hour >= ?""",
+            (hour_start,),
+        ).fetchone()
+    accounts = [account_admin_view(row, period_start, timestamp) for row in rows]
+    stats_fresh = last_stats >= timestamp - 120
+    return {
+        "accounts": accounts,
+        "valid_accounts": sum(
+            bool(item["enabled"])
+            and (item["expires_at"] is None or item["expires_at"] > timestamp)
+            for item in accounts
+        ),
+        "online_devices": (
+            sum(item["recent_devices"] for item in accounts) if stats_fresh else None
+        ),
+        "recent_traffic": recent["tx"] + recent["rx"],
+        "last_stats": last_stats,
+        "stats_fresh": stats_fresh,
+    }
+
+
+def admin_account_detail(db_path, account_id, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    period_start, _ = month_bounds(timestamp)
+    current_hour = timestamp - timestamp % 3600
+    first_hour = current_hour - 23 * 3600
+    with closing(db_connect(db_path)) as db:
+        row = db.execute(
+            """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx
+                 FROM accounts a
+            LEFT JOIN usage_monthly u
+                   ON u.account_id = a.id AND u.period_start = ?
+                WHERE a.id = ?""",
+            (period_start, account_id),
+        ).fetchone()
+        if not row:
+            raise ValueError("account not found")
+        devices = list(
+            db.execute(
+                """SELECT id, platform, enabled, activated_at, last_seen_at
+                     FROM devices WHERE account_id = ? ORDER BY activated_at DESC""",
+                (account_id,),
+            )
+        )
+        hourly_rows = {
+            item["hour"]: item
+            for item in db.execute(
+                """SELECT h.hour, SUM(h.tx) AS tx, SUM(h.rx) AS rx,
+                          SUM(h.online_seconds) AS online_seconds
+                     FROM usage_hourly h
+                     JOIN devices d ON d.id = h.device_id
+                    WHERE d.account_id = ? AND h.hour >= ?
+                 GROUP BY h.hour""",
+                (account_id, first_hour),
+            )
+        }
+        domain_rows = list(
+            db.execute(
+                """SELECT bucket_start, hostname, observed_seconds
+                    FROM domain_observations
+                    WHERE account_id = ? AND bucket_start >= ?
+                 ORDER BY bucket_start DESC, hostname
+                    LIMIT ?""",
+                (account_id, timestamp - DOMAIN_RETENTION_SECONDS, DOMAIN_ADMIN_ROW_LIMIT),
+            )
+        )
+        try:
+            last_stats = int(meta_value(db, "last_stats_at") or "0")
+        except ValueError:
+            last_stats = 0
+        try:
+            last_domain = int(meta_value(db, "last_domain_stats_at") or "0")
+        except ValueError:
+            last_domain = 0
+    domains = {}
+    for item in domain_rows:
+        date = datetime.datetime.fromtimestamp(
+            item["bucket_start"], BEIJING_TZ
+        ).strftime("%Y-%m-%d")
+        key = (date, item["hostname"])
+        domains[key] = domains.get(key, 0) + item["observed_seconds"]
+    hourly = []
+    for hour in range(current_hour, first_hour - 1, -3600):
+        item = hourly_rows.get(hour)
+        hourly.append(
+            {
+                "hour": hour,
+                "tx": 0 if not item else item["tx"],
+                "rx": 0 if not item else item["rx"],
+                "online_seconds": 0 if not item else item["online_seconds"],
+            }
+        )
+    return {
+        "timestamp": timestamp,
+        "account": account_admin_view(row, period_start, timestamp),
+        "devices": [dict(item) for item in devices],
+        "hourly": hourly,
+        "domains": [
+            {"date": key[0], "hostname": key[1], "seconds": seconds}
+            for key, seconds in sorted(domains.items(), reverse=True)
+        ],
+        "last_stats": last_stats,
+        "stats_fresh": last_stats >= timestamp - 120,
+        "last_domain": last_domain,
+        "domain_fresh": last_domain >= timestamp - 15,
+    }
+
+
+ADMIN_CSS = """
+:root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#536057;--accent:#164f36;--accent2:#eef4ec;--line:#d7ddd7;--field:#fff;--danger:#9d2929;--good:#17683f}
+@media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent2:#1b261e;--line:#36423a;--field:#182019;--danger:#ff9c9c;--good:#8bd4a5}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1080px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(460px,100%);margin:10vh auto 0}.login form{display:grid;gap:18px;margin-top:30px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+@media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split{grid-template-columns:1fr}.primary{color:var(--bg)}}
+@media(max-width:430px){.metrics{grid-template-columns:1fr}.button,button{min-height:46px}}
+"""
+
+
+def admin_page(title, lead, content, csrf=None, flash=None, login=False):
+    title_text = html.escape(str(title))
+    lead_text = html.escape(str(lead))
+    if login:
+        navigation = ""
+        main_class = ' class="login"'
+        footer = ""
+    else:
+        csrf_value = html.escape(csrf or "", quote=True)
+        navigation = f"""<nav class="nav"><a class="button" href="/admin/">总览</a>
+<a class="button" href="">刷新</a><form action="/admin/logout" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}"><button type="submit">退出</button></form></nav>"""
+        main_class = ""
+        footer = f"<footer>管理员：{ADMIN_USERNAME} · 时间显示为北京时间，流量月份按 UTC 自然月计算。</footer>"
+    flash_html = ""
+    if flash:
+        kind, message = flash
+        class_name = "flash error" if kind == "error" else "flash"
+        flash_html = f'<div class="{class_name}" role="status">{html.escape(str(message))}</div>'
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,"><title>{title_text} · Sam’s Hysteria2</title><style>{ADMIN_CSS}</style></head>
+<body><main{main_class}><header class="top"><div><p class="brand">Sam’s Hysteria2 管理</p><h1>{title_text}</h1>
+<p class="lead">{lead_text}</p></div>{navigation}</header>{flash_html}{content}
+{footer}</main></body></html>""".encode("utf-8")
+
+
+def admin_login_page(message=None):
+    error = "" if not message else f'<div class="flash error" role="alert">{html.escape(message)}</div>'
+    content = f"""{error}<form action="/admin/login" method="post">
+<label>管理员账号<input name="username" autocomplete="username" required maxlength="128"></label>
+<label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+<button class="primary" type="submit">登录</button></form>"""
+    return admin_page("管理员登录", "输入后台账号和密码。", content, login=True)
+
+
+def admin_overview_page(data, csrf, flash=None):
+    csrf_value = html.escape(csrf, quote=True)
+    online = "暂不可确认" if data["online_devices"] is None else str(data["online_devices"])
+    updated = "尚无数据" if not data["last_stats"] else format_cn_time(data["last_stats"])
+    rows = []
+    for item in data["accounts"]:
+        identity = html.escape(f"{item['name']} #{item['tag']}")
+        account_online = "暂不可确认" if not data["stats_fresh"] else str(item["recent_devices"])
+        status_class = "status good" if item["status"] == "正常" else "status"
+        rows.append(
+            f"""<tr><td><a href="/admin/account/{item['id']}">{identity}</a></td>
+<td>{account_online}</td><td>{format_bytes(item['used'])}</td><td>{format_bytes(item['remaining'])}</td>
+<td>{format_bytes(item['bonus'])}</td><td>{format_cn_time(item['expires_at'])}</td>
+<td class="{status_class}">{item['status']}</td></tr>"""
+        )
+    if not rows:
+        rows.append('<tr><td colspan="7" class="empty">暂无账号</td></tr>')
+    content = f"""
+<section><h2>服务概况</h2><div class="metrics">
+<div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
+<div class="metric"><strong>{online}</strong><span>在线设备</span></div>
+<div class="metric"><strong>{format_bytes(data['recent_traffic'])}</strong><span>最近 24 小时总流量</span></div>
+<div class="metric"><strong>{updated}</strong><span>流量统计更新时间</span></div></div>
+{'<p class="notice">统计超过两分钟未更新，在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}</section>
+<section><h2>创建自定义激活码</h2><p class="hint">激活后服务期固定 30 天；激活码明文只在创建成功后显示一次。</p>
+<form class="grid" action="/admin/codes" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
+<label>激活码<input name="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_-]{{16,128}}" placeholder="hy2_xxxxxxxxxxxx"></label>
+<label>每月基础额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="200" required></label>
+<label>兑换有效期（小时）<input name="ttl_hours" type="number" min="1" max="168" value="24" required></label>
+<button class="primary" type="submit">创建激活码</button></form></section>
+<section><h2>账号</h2><div class="table-wrap"><table><thead><tr><th>账号</th><th>在线设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div></section>"""
+    return admin_page("管理总览", "查看账号、流量和设备状态。", content, csrf, flash)
+
+
+def admin_account_page(data, csrf, flash=None):
+    account = data["account"]
+    csrf_value = html.escape(csrf, quote=True)
+    identity = html.escape(f"{account['name']} #{account['tag']}")
+    expiry_value = ""
+    if account["expires_at"] is not None:
+        expiry_value = datetime.datetime.fromtimestamp(
+            account["expires_at"], BEIJING_TZ
+        ).strftime("%Y-%m-%dT%H:%M")
+    device_rows = []
+    for device in data["devices"]:
+        device_id = html.escape(device["id"])
+        if not device["enabled"]:
+            state = "已撤销"
+        elif not data["stats_fresh"]:
+            state = "暂不可确认"
+        elif device["last_seen_at"] and device["last_seen_at"] >= data["timestamp"] - 120:
+            state = "在线"
+        else:
+            state = "离线"
+        action = "—"
+        if device["enabled"]:
+            quoted = urllib.parse.quote(device["id"], safe="")
+            action = f"""<form action="/admin/device/{quoted}/revoke" method="post" onsubmit="return confirm('确认撤销这台设备？')">
+<input type="hidden" name="csrf" value="{csrf_value}">
+<button class="danger" type="submit">撤销</button></form>"""
+        device_rows.append(
+            f"<tr><td><code>{device_id}</code></td><td>{html.escape(device['platform'])}</td>"
+            f"<td>{state}</td><td>{format_cn_time(device['last_seen_at']) if device['last_seen_at'] else '从未'}</td><td>{action}</td></tr>"
+        )
+    if not device_rows:
+        device_rows.append('<tr><td colspan="5" class="empty">暂无设备</td></tr>')
+    hourly_rows = []
+    for item in data["hourly"]:
+        hour = datetime.datetime.fromtimestamp(item["hour"], datetime.timezone.utc).strftime(
+            "%m-%d %H:00 UTC"
+        )
+        hourly_rows.append(
+            f"<tr><td>{hour}</td><td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
+            f"<td>{format_duration(item['online_seconds'])}</td></tr>"
+        )
+    domain_rows = [
+        f"<tr><td>{item['date']}</td><td>{html.escape(item['hostname'])}</td><td>{format_duration(item['seconds'])}</td></tr>"
+        for item in data["domains"]
+    ]
+    if not domain_rows:
+        domain_rows.append('<tr><td colspan="3" class="empty">最近 24 小时没有可识别的域名记录</td></tr>')
+    domain_updated = "尚无成功记录" if not data["last_domain"] else format_cn_time(data["last_domain"])
+    content = f"""
+<section><p><a href="/admin/">← 返回总览</a></p><div class="metrics">
+<div class="metric"><strong>{format_bytes(account['quota_bytes'])}</strong><span>基础月额度</span></div>
+<div class="metric"><strong>{format_bytes(account['bonus'])}</strong><span>本月追加</span></div>
+<div class="metric"><strong>{format_bytes(account['used'])}</strong><span>本月已用</span></div>
+<div class="metric"><strong>{format_bytes(account['remaining'])}</strong><span>本月剩余</span></div></div>
+<p class="hint">状态：{account['status']} · 到期：{format_cn_time(account['expires_at'])}</p></section>
+<section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}"><label>追加一次性流量（GB）<input name="amount_gb" type="number" min="1" max="10240" required></label>
+<p class="hint">只在当前 UTC 自然月有效，可多次累加。</p><button class="primary" type="submit">追加流量</button></form></div>
+<div class="panel"><form action="/admin/account/{account['id']}/expiry" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
+<label>到期时间（北京时间）<input name="expires_at" type="datetime-local" value="{expiry_value}" required></label>
+<p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
+<section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
+<div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
+<section><h2>最近 24 小时流量审计</h2><p class="hint">按 UTC 整点汇总该账号全部设备。</p>
+<div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
+<section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
+<p class="hint">最后成功观测：{domain_updated}。{'域名观测暂不可用。' if not data['domain_fresh'] else '观测运行正常。'}</p>
+<div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>"""
+    return admin_page(identity, "账号详情与近 24 小时审计。", content, csrf, flash)
+
+
 class LimitedHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
     def __init__(self, address, handler, max_threads=32):
         self._slots = threading.BoundedSemaphore(max_threads)
+        self.ssl_context = None
         super().__init__(address, handler)
 
     def process_request(self, request, client_address):
@@ -691,6 +1469,16 @@ class LimitedHTTPServer(http.server.ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            if self.ssl_context is not None:
+                try:
+                    request.settimeout(10)
+                    request = self.ssl_context.wrap_socket(
+                        request, server_side=True, do_handshake_on_connect=False
+                    )
+                    request.do_handshake()
+                except (OSError, ValueError):
+                    self.shutdown_request(request)
+                    return
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
@@ -698,6 +1486,12 @@ class LimitedHTTPServer(http.server.ThreadingHTTPServer):
 
 def make_handler(cfg, master_key, public):
     download_slots = threading.BoundedSemaphore(4)
+    admin_state = AdminState() if public else None
+    admin_login_slot = threading.BoundedSemaphore(1) if public else None
+    admin_origin = cfg.get(
+        "admin_origin",
+        f"https://{cfg['sni']}:{int(cfg.get('public_port', 17748))}",
+    )
     artifacts = {
         "/download/" + os.path.basename(cfg["download_apk"]): (
             cfg["download_apk"],
@@ -712,10 +1506,95 @@ def make_handler(cfg, master_key, public):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = ""
         sys_version = ""
+        header_deadline_seconds = PUBLIC_HEADER_DEADLINE_SECONDS if public else None
+        body_deadline_seconds = PUBLIC_BODY_DEADLINE_SECONDS if public else None
 
         def setup(self):
+            self._read_deadline_lock = threading.Lock()
+            self._read_deadline_timer = None
+            self._read_deadline_expired = False
             super().setup()
             self.connection.settimeout(10)
+
+        def finish(self):
+            self._cancel_read_deadline()
+            super().finish()
+
+        def _arm_read_deadline(self, seconds):
+            if seconds is None:
+                return
+
+            timer = None
+
+            def expire():
+                with self._read_deadline_lock:
+                    if self._read_deadline_timer is not timer:
+                        return
+                    self._read_deadline_timer = None
+                    self._read_deadline_expired = True
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            timer = threading.Timer(seconds, expire)
+            timer.daemon = True
+            with self._read_deadline_lock:
+                self._read_deadline_expired = False
+                self._read_deadline_timer = timer
+            timer.start()
+
+        def _cancel_read_deadline(self):
+            with self._read_deadline_lock:
+                timer = self._read_deadline_timer
+                expired = self._read_deadline_expired
+                self._read_deadline_timer = None
+                if timer is not None:
+                    timer.cancel()
+                return expired
+
+        def _read_deadline_has_expired(self):
+            with self._read_deadline_lock:
+                return self._read_deadline_expired
+
+        def handle_one_request(self):
+            self._arm_read_deadline(self.header_deadline_seconds)
+            try:
+                super().handle_one_request()
+            except OSError:
+                if not self._read_deadline_has_expired():
+                    raise
+                self.close_connection = True
+            finally:
+                self._cancel_read_deadline()
+
+        def parse_request(self):
+            try:
+                parsed = super().parse_request()
+            finally:
+                expired = self._cancel_read_deadline()
+            if expired:
+                self.close_connection = True
+                return False
+            return parsed
+
+        def read_small_body(self, length):
+            if self.body_deadline_seconds is None:
+                return self.rfile.read(length)
+            self._arm_read_deadline(self.body_deadline_seconds)
+            try:
+                body = self.rfile.read(length)
+            except OSError:
+                expired = self._cancel_read_deadline()
+                if expired:
+                    raise RequestReadAborted from None
+                raise
+            expired = self._cancel_read_deadline()
+            if expired or len(body) != length:
+                self.close_connection = True
+                raise RequestReadAborted
+            return body
 
         def log_message(self, _format, *args):
             pass
@@ -729,6 +1608,323 @@ def make_handler(cfg, master_key, public):
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
+
+        def send_admin_html(self, status, body, head_only=False, cookie=None, retry_after=None):
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; "
+                "object-src 'none'; frame-ancestors 'none'",
+            )
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def admin_redirect(self, location, cookie=None, status=303):
+            self.send_response(status)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+
+        def read_form(self):
+            media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if media_type != "application/x-www-form-urlencoded":
+                raise ValueError("invalid form")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                raise ValueError("invalid form") from None
+            if length < 1 or length > MAX_BODY:
+                raise ValueError("invalid form")
+            values = urllib.parse.parse_qs(
+                self.read_small_body(length).decode("utf-8"),
+                keep_blank_values=True,
+                strict_parsing=True,
+                max_num_fields=10,
+            )
+            if any(len(value) != 1 for value in values.values()):
+                raise ValueError("invalid form")
+            return {key: value[0] for key, value in values.items()}
+
+        def admin_cookie_token(self):
+            try:
+                cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+                token = cookie["sam_admin"].value
+            except (http.cookies.CookieError, KeyError):
+                return None
+            return token if re.fullmatch(r"[A-Za-z0-9_-]{40,128}", token) else None
+
+        def admin_session(self):
+            token = self.admin_cookie_token()
+            version = admin_credential_version(cfg["db"])
+            return token, admin_state.session(token, version, now_ts())
+
+        def send_admin_not_found(self, head_only=False):
+            self.send_admin_html(
+                404,
+                admin_page("找不到页面", "请求的管理页面不存在。", "", login=True),
+                head_only,
+            )
+
+        def route_admin_get(self, head_only=False):
+            target = urllib.parse.urlsplit(self.path)
+            if not target.path.startswith("/admin"):
+                return False
+            if target.query or target.fragment:
+                self.send_admin_not_found(head_only)
+                return True
+            if target.path == "/admin":
+                self.admin_redirect("/admin/", status=302)
+                return True
+            token, session = self.admin_session()
+            if target.path == "/admin/login":
+                if session:
+                    self.admin_redirect("/admin/", status=302)
+                else:
+                    self.send_admin_html(200, admin_login_page(), head_only)
+                return True
+            match = re.fullmatch(r"/admin/account/([1-9][0-9]*)", target.path)
+            if target.path != "/admin/" and not match:
+                self.send_admin_not_found(head_only)
+                return True
+            if not session:
+                expired = "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
+                self.admin_redirect("/admin/login", cookie=expired, status=302)
+                return True
+            flash = admin_state.pop_flash(token)
+            try:
+                if match:
+                    body = admin_account_page(
+                        admin_account_detail(cfg["db"], int(match.group(1))),
+                        session["csrf"],
+                        flash,
+                    )
+                else:
+                    body = admin_overview_page(
+                        admin_overview(cfg["db"]), session["csrf"], flash
+                    )
+                self.send_admin_html(200, body, head_only)
+            except ValueError:
+                self.send_admin_not_found(head_only)
+            except Exception:
+                self.send_admin_html(
+                    503,
+                    admin_page(
+                        "暂时无法读取后台",
+                        "请稍后刷新重试。",
+                        "",
+                        session["csrf"],
+                    ),
+                    head_only,
+                )
+            return True
+
+        def route_admin_post(self):
+            target = urllib.parse.urlsplit(self.path)
+            if not target.path.startswith("/admin"):
+                return False
+            if target.query or target.fragment:
+                self.send_admin_not_found()
+                return True
+            address = self.client_address[0]
+            timestamp = now_ts()
+            if target.path == "/admin/login":
+                if self.headers.get("Origin") != admin_origin:
+                    self.send_admin_html(403, admin_login_page("账号或密码错误"))
+                    return True
+                if admin_state.rate_limited(address, timestamp):
+                    print(f"admin login rate-limited source={address}", file=sys.stderr, flush=True)
+                    self.send_admin_html(
+                        429, admin_login_page("账号或密码错误"), retry_after=ADMIN_FAILURE_WINDOW
+                    )
+                    return True
+                try:
+                    form = self.read_form()
+                except RequestReadAborted:
+                    return True
+                except Exception:
+                    form = None
+                if not admin_login_slot.acquire(blocking=False):
+                    print(f"admin login rate-limited source={address}", file=sys.stderr, flush=True)
+                    self.send_admin_html(
+                        429, admin_login_page("账号或密码错误"), retry_after=ADMIN_FAILURE_WINDOW
+                    )
+                    return True
+                try:
+                    if admin_state.rate_limited(address, timestamp):
+                        print(f"admin login rate-limited source={address}", file=sys.stderr, flush=True)
+                        self.send_admin_html(
+                            429,
+                            admin_login_page("账号或密码错误"),
+                            retry_after=ADMIN_FAILURE_WINDOW,
+                        )
+                        return True
+                    try:
+                        if form is None:
+                            raise ValueError
+                        version = verify_admin_password(
+                            cfg["db"], form.get("username"), form.get("password")
+                        )
+                    except Exception:
+                        version = None
+                    if version is None:
+                        admin_state.record_failure(address, timestamp)
+                        print(f"admin login failed source={address}", file=sys.stderr, flush=True)
+                        self.send_admin_html(401, admin_login_page("账号或密码错误"))
+                        return True
+                    token, _ = admin_state.create_session(version, timestamp)
+                    cookie = (
+                        f"sam_admin={token}; Path=/admin; Max-Age={ADMIN_SESSION_SECONDS}; "
+                        "Secure; HttpOnly; SameSite=Strict"
+                    )
+                    print(f"admin login succeeded source={address}", file=sys.stderr, flush=True)
+                    self.admin_redirect("/admin/", cookie=cookie)
+                    return True
+                finally:
+                    admin_login_slot.release()
+
+            valid_paths = {
+                "/admin/logout",
+                "/admin/codes",
+            }
+            account_action = re.fullmatch(
+                r"/admin/account/([1-9][0-9]*)/(topup|expiry)", target.path
+            )
+            device_action = re.fullmatch(
+                r"/admin/device/([A-Za-z0-9_-]{16,128})/revoke", target.path
+            )
+            if target.path not in valid_paths and not account_action and not device_action:
+                self.send_admin_not_found()
+                return True
+            token, session = self.admin_session()
+            if not session:
+                self.admin_redirect("/admin/login", status=303)
+                return True
+            if self.headers.get("Origin") != admin_origin:
+                self.send_admin_html(
+                    403,
+                    admin_page("请求被拒绝", "请从管理页面重新提交。", "", session["csrf"]),
+                )
+                return True
+            try:
+                form = self.read_form()
+            except RequestReadAborted:
+                return True
+            except (ValueError, UnicodeError):
+                self.send_admin_html(
+                    400,
+                    admin_page("表单无效", "请返回后重新填写。", "", session["csrf"]),
+                )
+                return True
+            if not hmac.compare_digest(form.get("csrf", ""), session["csrf"]):
+                self.send_admin_html(
+                    403,
+                    admin_page("请求被拒绝", "请刷新管理页面后重试。", "", session["csrf"]),
+                )
+                return True
+            if target.path == "/admin/logout":
+                admin_state.discard(token)
+                print(
+                    f"admin action=logout source={address} result=success",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                expired = "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
+                self.admin_redirect("/admin/login", cookie=expired)
+                return True
+            try:
+                if target.path == "/admin/codes":
+                    code = form.get("code", "")
+                    quota_gb = int(form.get("quota_gb", ""))
+                    ttl_hours = int(form.get("ttl_hours", ""))
+                    code_create(
+                        cfg["db"], ttl_hours, quota_gb * 1024 ** 3, code=code
+                    )
+                    admin_state.set_flash(token, "success", f"激活码已创建：{code}")
+                    redirect = "/admin/"
+                    action_name = "code-created"
+                    action_target = "new"
+                elif account_action and account_action.group(2) == "topup":
+                    account_id = int(account_action.group(1))
+                    amount_gb = int(form.get("amount_gb", ""))
+                    account_topup(cfg["db"], account_id, amount_gb * 1024 ** 3)
+                    admin_state.set_flash(token, "success", f"已追加 {amount_gb} GB 当月流量")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "account-topup"
+                    action_target = account_id
+                elif account_action:
+                    account_id = int(account_action.group(1))
+                    value = form.get("expires_at", "")
+                    if not re.fullmatch(
+                        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?",
+                        value,
+                    ):
+                        raise ValueError("invalid expiry")
+                    parsed = datetime.datetime.fromisoformat(value)
+                    if parsed.tzinfo is not None:
+                        raise ValueError("invalid expiry")
+                    expires_at = int(parsed.replace(tzinfo=BEIJING_TZ).timestamp())
+                    account_set_expiry(cfg["db"], account_id, expires_at)
+                    admin_state.set_flash(token, "success", "到期时间已更新")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "account-expiry"
+                    action_target = account_id
+                else:
+                    device_id = urllib.parse.unquote(device_action.group(1))
+                    account_id = device_revoke(cfg["db"], device_id)
+                    try:
+                        with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
+                            kick_clients(cfg["stats_url"], source.read().strip(), [device_id])
+                    except Exception:
+                        pass
+                    admin_state.set_flash(token, "success", "设备已撤销")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "device-revoke"
+                    action_target = device_id
+                print(
+                    f"admin action={action_name} target={action_target} source={address} result=success",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except (ValueError, OverflowError):
+                if target.path == "/admin/codes":
+                    message = "创建失败：激活码已存在，或格式、额度、有效期不正确"
+                    redirect = "/admin/"
+                elif account_action and account_action.group(2) == "topup":
+                    message = "追加失败：额度必须为 1–10240 GB"
+                    redirect = f"/admin/account/{account_action.group(1)}"
+                elif account_action:
+                    message = "保存失败：请选择有效的北京时间"
+                    redirect = f"/admin/account/{account_action.group(1)}"
+                else:
+                    message = "撤销失败：设备不存在"
+                    redirect = "/admin/"
+                admin_state.set_flash(token, "error", message)
+                print(
+                    f"admin action failed source={address}", file=sys.stderr, flush=True
+                )
+            except Exception:
+                admin_state.set_flash(token, "error", "操作失败，请稍后重试")
+                print(
+                    f"admin action failed source={address}", file=sys.stderr, flush=True
+                )
+                redirect = "/admin/"
+            self.admin_redirect(redirect)
+            return True
 
         def send_download_page(self, head_only=False):
             apk_name = os.path.basename(cfg["download_apk"])
@@ -762,7 +1958,8 @@ def make_handler(cfg, master_key, public):
 <p>访问 HTTPS 网站或使用带加密的应用时，网页正文、密码、聊天和文件仍由你与目标服务之间的加密保护。节点没有目标网站或应用的会话密钥，因此仅凭经过节点的数据不能直接解密这些内容。</p>
 <h3>哪些信息仍然可见和记录？</h3>
 <p>VPN 不是隐身模式。节点在技术上仍可能看到你的源 IP、连接时间、目标 IP、流量大小和时序。当前客户端通过节点向 1.1.1.1 发送未加密 DNS 查询，因此节点或 DNS 服务可能看到查询的域名；部分 TLS 连接也可能暴露域名。</p>
-<p>为了完成激活和执行按账号配置的月流量限额（普通账号默认 200 GB），账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。账户数据库不保存网页正文、聊天内容、密码或逐条浏览记录。</p>
+<p>为了完成激活、流量限额和短期运行审计，账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。服务还会把账号、可识别的完整主机名、五分钟聚合时间和估算观测时长保存不超过 24 小时。</p>
+<p>域名记录可能不完整；它不包含 URL 路径、查询参数、网页正文、聊天、密码、DNS 正文或目标 IP。观测时长只是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。</p>
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
@@ -955,19 +2152,23 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 raise ValueError from None
             if length < 1 or length > MAX_BODY:
                 raise ValueError
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            data = json.loads(self.read_small_body(length).decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError
             return data
 
         def do_POST(self):
             if public:
+                if self.route_admin_post():
+                    return
                 if self.path != "/v1/activate":
                     self.send_json(404, {"error": "not found"})
                     return
                 try:
                     result = activate(cfg["db"], master_key, cfg, self.read_json())
                     self.send_json(200, result)
+                except RequestReadAborted:
+                    return
                 except (ActivationError, ValueError, UnicodeError, json.JSONDecodeError):
                     self.send_json(401, {"error": "activation failed"})
                 except Exception:
@@ -984,6 +2185,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.send_json(200, {"ok": False})
 
         def do_GET(self):
+            if public and self.route_admin_get():
+                return
             if public and self.route_download():
                 return
             if public and self.route_subscription():
@@ -1003,6 +2206,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.send_json(503, {"error": "service unavailable"})
 
         def do_HEAD(self):
+            if public and self.route_admin_get(head_only=True):
+                return
             if public and self.route_download(head_only=True):
                 return
             if public and self.route_subscription(head_only=True):
@@ -1031,10 +2236,13 @@ def serve(cfg):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cfg["cert"], cfg["key"])
-    public_server.socket = context.wrap_socket(public_server.socket, server_side=True)
+    public_server.ssl_context = context
     stop_event = threading.Event()
     threading.Thread(target=auth_server.serve_forever, daemon=True).start()
     threading.Thread(target=stats_loop, args=(cfg, stop_event), daemon=True).start()
+    threading.Thread(
+        target=domain_observation_loop, args=(cfg, stop_event), daemon=True
+    ).start()
     try:
         public_server.serve_forever()
     finally:
@@ -1099,23 +2307,102 @@ def self_test():
             (secret_hash(legacy_credential),),
         )
         legacy.commit()
+        corrupt_legacy_path = os.path.join(tmp, "corrupt-legacy.db")
+        corrupt_legacy = sqlite3.connect(corrupt_legacy_path)
+        legacy.backup(corrupt_legacy)
+        corrupt_legacy.execute(
+            "INSERT INTO devices VALUES ('orphan_device_01', 99, 'ios', ?, 1, 1, NULL)",
+            (secret_hash("orphan:legacy"),),
+        )
+        corrupt_legacy.commit()
+        corrupt_legacy.close()
         legacy.close()
         init_db(legacy_path)
         assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
         with closing(db_connect(legacy_path)) as db:
-            account = db.execute("SELECT tag, quota_bytes FROM accounts").fetchone()
-            assert tuple(account) == ("0000", DEFAULT_QUOTA_BYTES)
+            account = db.execute(
+                "SELECT id, tag, quota_bytes, expires_at, bonus_period_start, bonus_bytes FROM accounts"
+            ).fetchone()
+            assert tuple(account) == (1, "0000", DEFAULT_QUOTA_BYTES, None, None, 0)
             assert "quota_bytes" in table_columns(db, "activation_codes")
+        try:
+            migrate_db(corrupt_legacy_path)
+            raise AssertionError("corrupt legacy database was migrated")
+        except sqlite3.IntegrityError:
+            pass
+        with closing(db_connect(corrupt_legacy_path)) as db:
+            assert table_columns(db, "accounts") == {"id", "name", "enabled", "created_at"}
+            assert db.execute(
+                "SELECT 1 FROM devices WHERE id = 'orphan_device_01'"
+            ).fetchone()
+
+        partial_path = os.path.join(tmp, "partial.db")
+        partial_credential = "partial:credential"
+        with closing(db_connect(partial_path)) as db:
+            db.executescript(
+                """CREATE TABLE accounts (
+                     id INTEGER PRIMARY KEY, name TEXT NOT NULL, tag TEXT NOT NULL UNIQUE,
+                     quota_bytes INTEGER NOT NULL, enabled INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                   CREATE TABLE devices (
+                     id TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+                     platform TEXT NOT NULL, credential_hash BLOB NOT NULL UNIQUE,
+                     enabled INTEGER NOT NULL, activated_at INTEGER NOT NULL, last_seen_at INTEGER);
+                   CREATE TABLE activation_codes (
+                     code_hash BLOB PRIMARY KEY, account_id INTEGER REFERENCES accounts(id),
+                     quota_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                     used_at INTEGER, device_id TEXT REFERENCES devices(id));
+                   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
+            )
+            db.execute(
+                "INSERT INTO accounts VALUES (7, 'sammod', '6738', ?, 1, 1)",
+                (OWNER_QUOTA_BYTES,),
+            )
+            db.execute(
+                "INSERT INTO devices VALUES ('partial_device_01', 7, 'ios', ?, 1, 1, NULL)",
+                (secret_hash(partial_credential),),
+            )
+            corrupt_modern_path = os.path.join(tmp, "corrupt-modern.db")
+            corrupt_modern = sqlite3.connect(corrupt_modern_path)
+            db.backup(corrupt_modern)
+            corrupt_modern.execute(
+                "INSERT INTO devices VALUES ('orphan_device_02', 99, 'ios', ?, 1, 1, NULL)",
+                (secret_hash("orphan:modern"),),
+            )
+            corrupt_modern.commit()
+            corrupt_modern.close()
+        assert init_db(partial_path) is not None
+        assert init_db(partial_path) is None
+        assert authenticate(partial_path, partial_credential, 2) == "partial_device_01"
+        with closing(db_connect(partial_path)) as db:
+            account = db.execute(
+                "SELECT id, quota_bytes, expires_at, bonus_period_start, bonus_bytes FROM accounts"
+            ).fetchone()
+            assert tuple(account) == (7, OWNER_QUOTA_BYTES, None, None, 0)
+            assert not db.execute("PRAGMA foreign_key_check").fetchone()
+        try:
+            migrate_db(corrupt_modern_path)
+            raise AssertionError("corrupt modern database was accepted")
+        except sqlite3.IntegrityError:
+            pass
+        with closing(db_connect(corrupt_modern_path)) as db:
+            assert "expires_at" not in table_columns(db, "accounts")
+            assert not db.execute(
+                "SELECT 1 FROM meta WHERE key = 'quota_policy_200gb_v1'"
+            ).fetchone()
 
         policy_path = os.path.join(tmp, "policy.db")
         with closing(db_connect(policy_path)) as db:
             db.executescript(SCHEMA)
             db.execute(
-                "INSERT INTO accounts VALUES (1, 'sammod', '6738', ?, 1, 1)",
+                """INSERT INTO accounts
+                       (id, name, tag, quota_bytes, enabled, created_at)
+                     VALUES (1, 'sammod', '6738', ?, 1, 1)""",
                 (OWNER_QUOTA_BYTES,),
             )
             db.execute(
-                "INSERT INTO accounts VALUES (2, 'other', '1000', ?, 1, 1)",
+                """INSERT INTO accounts
+                       (id, name, tag, quota_bytes, enabled, created_at)
+                     VALUES (2, 'other', '1000', ?, 1, 1)""",
                 (OWNER_QUOTA_BYTES,),
             )
             db.execute(
@@ -1138,7 +2425,12 @@ def self_test():
             ).fetchone()
 
         db_path = os.path.join(tmp, "control.db")
-        init_db(db_path)
+        admin_password = init_db(db_path)
+        assert isinstance(admin_password, str) and len(admin_password) == 24
+        assert init_db(db_path) is None
+        admin_version = verify_admin_password(db_path, ADMIN_USERNAME, admin_password)
+        assert isinstance(admin_version, int)
+        assert verify_admin_password(db_path, ADMIN_USERNAME, "wrong") is None
         master = secrets.token_bytes(32)
         apk_path = os.path.join(tmp, "Sam-Hysteria-test-arm64.apk")
         source_path = os.path.join(tmp, "Sam-Hysteria-test-source.zip")
@@ -1169,6 +2461,14 @@ def self_test():
         first = activate(db_path, master, cfg, request, 1_001)
         assert first == activate(db_path, master, cfg, request, 1_002)
         credential = first["connection"]["auth"]
+        with closing(db_connect(db_path)) as db:
+            alice_id = db.execute(
+                "SELECT id FROM accounts WHERE name = 'alice'"
+            ).fetchone()["id"]
+            assert db.execute(
+                "SELECT expires_at FROM accounts WHERE id = ?", (alice_id,)
+            ).fetchone()["expires_at"] == 1_001 + ACCOUNT_TERM_SECONDS
+            db.execute("UPDATE accounts SET expires_at = NULL WHERE id = ?", (alice_id,))
         assert first["account"]["display_name"].startswith("alice #")
         assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
         assert authenticate(db_path, credential, 1_003) == request["device_id"]
@@ -1192,6 +2492,19 @@ def self_test():
             raise AssertionError("expired code accepted")
         except ActivationError:
             pass
+        custom_code = "hy2_123456789012"
+        assert code_create(db_path, code=custom_code, timestamp=3_000) == custom_code
+        for invalid_code in (123, "too-short", "hy2_invalid code"):
+            try:
+                code_create(db_path, code=invalid_code, timestamp=3_000)
+                raise AssertionError("invalid custom code accepted")
+            except ValueError:
+                pass
+        try:
+            code_create(db_path, code=custom_code, timestamp=3_000)
+            raise AssertionError("duplicate custom code accepted")
+        except ValueError:
+            pass
         race_code = code_create(db_path, timestamp=6_000)
         barrier = threading.Barrier(2)
         results = []
@@ -1210,6 +2523,8 @@ def self_test():
                 results.append(True)
             except ActivationError:
                 results.append(False)
+            except Exception as exc:
+                results.append(exc)
 
         threads = [
             threading.Thread(target=race, args=("race_device_0001",)),
@@ -1219,7 +2534,7 @@ def self_test():
             thread.start()
         for thread in threads:
             thread.join()
-        assert results.count(True) == 1
+        assert len(results) == 2 and results.count(True) == 1 and results.count(False) == 1
         with closing(db_connect(db_path)) as db:
             db.execute(
                 "INSERT INTO usage_hourly (device_id, hour, tx) VALUES (?, 0, 1)",
@@ -1241,21 +2556,530 @@ def self_test():
             assert db.execute("SELECT 1 FROM usage_hourly WHERE hour = 0").fetchone() is None
         refreshed = profile(db_path, credential, 1_800_000_001)
         assert refreshed["subscription"]["used_bytes"] == 30
+        account_topup(db_path, alice_id, 1024 ** 3, timestamp=1_800_000_001)
+        account_topup(db_path, alice_id, 2 * 1024 ** 3, timestamp=1_800_000_002)
+        assert profile(db_path, credential, 1_800_000_003)["subscription"][
+            "quota_bytes"
+        ] == DEFAULT_QUOTA_BYTES + 3 * 1024 ** 3
+        next_month = month_bounds(1_800_000_003)[1]
+        assert profile(db_path, credential, next_month)["subscription"][
+            "quota_bytes"
+        ] == DEFAULT_QUOTA_BYTES
+        try:
+            account_topup(db_path, alice_id, 1, timestamp=1_800_000_003)
+            raise AssertionError("sub-gigabyte top-up accepted")
+        except ValueError:
+            pass
         with closing(db_connect(db_path)) as db:
             db.execute(
                 "UPDATE accounts SET quota_bytes = 30 WHERE name = 'alice'"
             )
-        assert authenticate(db_path, credential, 1_800_000_002) is None
+        assert authenticate(db_path, credential, 1_800_000_004) == request["device_id"]
         assert record_stats(
-            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_003
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_005
+        ) == []
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "UPDATE accounts SET bonus_bytes = 0 WHERE id = ?", (alice_id,)
+            )
+        assert authenticate(db_path, credential, 1_800_000_006) is None
+        assert record_stats(
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_007
         ) == [request["device_id"]]
 
+        def assert_denied(timestamp):
+            assert authenticate(db_path, credential, timestamp) is None
+            for function in (profile, subscription_info):
+                try:
+                    function(db_path, credential, timestamp)
+                    raise AssertionError("ineligible account was accepted")
+                except ActivationError:
+                    pass
+
+        assert_denied(1_800_000_008)
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "UPDATE accounts SET quota_bytes = ?, expires_at = ? WHERE id = ?",
+                (DEFAULT_QUOTA_BYTES, 1_800_000_010, alice_id),
+            )
+        assert_denied(1_800_000_010)
+        try:
+            activate(db_path, master, cfg, request, 1_800_000_010)
+            raise AssertionError("expired activation retry accepted")
+        except ActivationError:
+            pass
+        assert record_stats(
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_010
+        ) == [request["device_id"]]
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "UPDATE accounts SET expires_at = NULL, enabled = 0 WHERE id = ?",
+                (alice_id,),
+            )
+        assert_denied(1_800_000_011)
+        assert record_stats(
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_011
+        ) == [request["device_id"]]
+        with closing(db_connect(db_path)) as db:
+            db.execute("UPDATE accounts SET enabled = 1 WHERE id = ?", (alice_id,))
+
+        assert normalize_hostname("Example.COM.:443") == "example.com"
+        assert normalize_hostname("192.0.2.1:443") is None
+        assert normalize_hostname("010.000.000.001:443") is None
+        assert normalize_hostname("https://example.com/path") is None
+        assert normalize_hostname("bad_label.example:443") is None
+        assert normalize_hostname("例子.测试:443") is None
+        assert normalize_hostname("a" * 64 + ".example:443") is None
+        assert stream_hostname(
+            {"hooked_req_addr": "192.0.2.1:443", "req_addr": "Fallback.EXAMPLE:443"}
+        ) == "fallback.example"
+        domain_time = 1_800_000_300
+        domain_payload = {
+            "streams": [
+                {
+                    "auth": request["device_id"],
+                    "hooked_req_addr": "Example.COM.:443",
+                    "req_addr": "192.0.2.1:443",
+                },
+                {
+                    "auth": request["device_id"],
+                    "hooked_req_addr": "example.com:443",
+                    "req_addr": "192.0.2.2:443",
+                },
+                {
+                    "auth": request["device_id"],
+                    "hooked_req_addr": "",
+                    "req_addr": "fallback.example:80",
+                },
+                {"auth": "unknown_device_01", "req_addr": "ignored.example:443"},
+            ]
+        }
+        record_domain_snapshot(db_path, domain_payload, 0, domain_time)
+        record_domain_snapshot(db_path, domain_payload, 5.4, domain_time + 5)
+        record_domain_snapshot(db_path, domain_payload, 99, domain_time + 10)
+        record_domain_snapshot(
+            db_path,
+            {
+                "streams": [
+                    {
+                        "auth": request["device_id"],
+                        "req_addr": f"h{index:03d}.example:443",
+                    }
+                    for index in range(DOMAIN_BUCKET_HOST_LIMIT + 20)
+                ]
+            },
+            5,
+            domain_time + 300,
+        )
+        with closing(db_connect(db_path)) as db:
+            observed = {
+                row["hostname"]: row["observed_seconds"]
+                for row in db.execute(
+                    "SELECT hostname, observed_seconds FROM domain_observations WHERE account_id = ?",
+                    (alice_id,),
+                )
+            }
+            assert observed["example.com"] == 15 and observed["fallback.example"] == 15
+            assert db.execute(
+                """SELECT COUNT(*) AS count FROM domain_observations
+                    WHERE account_id = ? AND bucket_start = ?""",
+                (alice_id, domain_time + 300),
+            ).fetchone()["count"] == DOMAIN_BUCKET_HOST_LIMIT
+            plan = " ".join(
+                row["detail"]
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM domain_observations WHERE bucket_start < ?",
+                    (domain_time,),
+                )
+            )
+            assert "domain_observations_bucket_start" in plan
+        account_add(db_path, "bob", timestamp=domain_time)
+        credential_import(
+            db_path,
+            "bob",
+            "domain_device_0002",
+            "android",
+            "bob:domain-credential",
+            timestamp=domain_time,
+        )
+        record_stats(
+            db_path,
+            {"domain_device_0002": {"tx": 111, "rx": 222}},
+            {"domain_device_0002": 1},
+            timestamp=domain_time + 20,
+        )
+        record_domain_snapshot(
+            db_path,
+            {
+                "streams": [
+                    {"auth": "domain_device_0002", "req_addr": "example.com:443"},
+                    {"auth": "domain_device_0002", "req_addr": "bob-only.example:443"},
+                ]
+            },
+            5,
+            domain_time + 15,
+        )
+        with closing(db_connect(db_path)) as db:
+            bob_id = db.execute("SELECT id FROM accounts WHERE name = 'bob'").fetchone()["id"]
+            assert db.execute(
+                "SELECT COUNT(*) AS count FROM domain_observations WHERE account_id = ?",
+                (bob_id,),
+            ).fetchone()["count"] == 2
+            db.execute(
+                "INSERT INTO domain_observations VALUES (?, ?, 'stale.example', 1)",
+                (alice_id, domain_time - DOMAIN_RETENTION_SECONDS - 300),
+            )
+            db.execute(
+                "INSERT INTO domain_observations VALUES (?, ?, 'boundary.example', 1)",
+                (alice_id, domain_time - DOMAIN_RETENTION_SECONDS),
+            )
+        cleanup_domain_observations(db_path, domain_time)
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM domain_observations WHERE hostname = 'stale.example'"
+            ).fetchone()
+            assert db.execute(
+                "SELECT 1 FROM domain_observations WHERE hostname = 'boundary.example'"
+            ).fetchone()
+        detail = admin_account_detail(db_path, alice_id, domain_time)
+        assert any(item["hostname"] == "boundary.example" for item in detail["domains"])
+        assert not any(item["hostname"] == "bob-only.example" for item in detail["domains"])
+        assert sum(item["tx"] for item in detail["hourly"]) == 10
+        assert sum(item["rx"] for item in detail["hourly"]) == 20
+        bob_detail = admin_account_detail(db_path, bob_id, domain_time + 20)
+        assert sum(item["tx"] for item in bob_detail["hourly"]) == 111
+        assert sum(item["rx"] for item in bob_detail["hourly"]) == 222
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "INSERT INTO domain_observations VALUES (?, ?, 'missing-secret-stale.example', 1)",
+                (alice_id, now_ts() - DOMAIN_RETENTION_SECONDS - 300),
+            )
+        missing_secret_stop = threading.Event()
+        missing_secret_thread = threading.Thread(
+            target=domain_observation_loop,
+            args=(
+                {
+                    **cfg,
+                    "stats_secret": os.path.join(tmp, "missing-stats-secret"),
+                    "stats_url": "http://127.0.0.1:1",
+                },
+                missing_secret_stop,
+            ),
+        )
+        missing_secret_thread.start()
+        for _ in range(50):
+            with closing(db_connect(db_path)) as db:
+                if not db.execute(
+                    "SELECT 1 FROM domain_observations WHERE hostname = 'missing-secret-stale.example'"
+                ).fetchone():
+                    break
+            time.sleep(0.02)
+        missing_secret_stop.set()
+        missing_secret_thread.join(2)
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM domain_observations WHERE hostname = 'missing-secret-stale.example'"
+            ).fetchone()
+
         api_code = code_create(db_path)
+        stats_secret_path = os.path.join(tmp, "stats-secret")
+        with open(stats_secret_path, "w", encoding="utf-8") as secret_file:
+            secret_file.write("self-test-secret")
+        kick_requests = []
+
+        class KickHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if (
+                    self.path != "/kick"
+                    or self.headers.get("Authorization") != "self-test-secret"
+                ):
+                    self.send_response(403)
+                else:
+                    kick_requests.append(json.loads(self.rfile.read(length)))
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        stats_server = LimitedHTTPServer(("127.0.0.1", 0), KickHandler)
+        stats_thread = threading.Thread(target=stats_server.serve_forever)
+        stats_thread.start()
+        cfg["stats_url"] = f"http://127.0.0.1:{stats_server.server_port}"
+        cfg["stats_secret"] = stats_secret_path
+
+        deadline_handler = make_handler(cfg, master, True)
+        deadline_handler.header_deadline_seconds = 0.25
+        deadline_handler.body_deadline_seconds = 0.25
+        deadline_server = LimitedHTTPServer(
+            ("127.0.0.1", 0), deadline_handler, max_threads=1
+        )
+        deadline_thread = threading.Thread(target=deadline_server.serve_forever)
+        deadline_thread.start()
+
+        def assert_deadline_releases_slot(prefix):
+            slow = socket.create_connection(
+                ("127.0.0.1", deadline_server.server_port), timeout=1
+            )
+            try:
+                slow.sendall(prefix)
+                for _ in range(7):
+                    time.sleep(0.05)
+                    try:
+                        slow.sendall(b"x")
+                    except OSError:
+                        break
+            finally:
+                slow.close()
+
+            recovered = False
+            retry_until = time.monotonic() + 2
+            while time.monotonic() < retry_until:
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", deadline_server.server_port, timeout=0.5
+                )
+                try:
+                    connection.request("GET", "/admin/login")
+                    response = connection.getresponse()
+                    response.read()
+                    recovered = response.status == 200
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    connection.close()
+                if recovered:
+                    break
+                time.sleep(0.05)
+            assert recovered
+
+        try:
+            assert_deadline_releases_slot(
+                b"GET /admin/login HTTP/1.1\r\nHost: example.com\r\nX-Slow: "
+            )
+            assert_deadline_releases_slot(
+                b"POST /v1/activate HTTP/1.1\r\nHost: example.com\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+            )
+        finally:
+            deadline_server.shutdown()
+            deadline_server.server_close()
+            deadline_thread.join()
+
         public_server = LimitedHTTPServer(
             ("127.0.0.1", 0), make_handler(cfg, master, True)
         )
         public_thread = threading.Thread(target=public_server.serve_forever)
         public_thread.start()
+
+        def public_request(method, path, body=None, headers=None):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", public_server.server_port, timeout=3
+            )
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            result = (
+                response.status,
+                dict(response.getheaders()),
+                response.read(),
+            )
+            connection.close()
+            return result
+
+        status, headers, login_page = public_request("GET", "/admin/login")
+        assert status == 200 and "管理员登录" in login_page.decode("utf-8")
+        assert headers["Cache-Control"] == "no-store"
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        login_body = urllib.parse.urlencode(
+            {"username": ADMIN_USERNAME, "password": admin_password}
+        )
+        status, _, _ = public_request(
+            "POST",
+            "/admin/login",
+            login_body,
+            {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://wrong.example",
+            },
+        )
+        assert status == 403
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/login",
+            login_body,
+            {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        cookie = headers["Set-Cookie"]
+        assert all(
+            value in cookie
+            for value in (
+                "Secure",
+                "HttpOnly",
+                "SameSite=Strict",
+                "Path=/admin",
+                f"Max-Age={ADMIN_SESSION_SECONDS}",
+            )
+        )
+        cookie_pair = cookie.split(";", 1)[0]
+        status, _, overview_page = public_request(
+            "GET", "/admin/", headers={"Cookie": cookie_pair}
+        )
+        overview_text = overview_page.decode("utf-8")
+        assert status == 200 and "管理总览" in overview_text and "alice" in overview_text
+        csrf = re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"', overview_text).group(1)
+        action_headers = {
+            "Cookie": cookie_pair,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "https://example.com:17748",
+        }
+        status, _, account_page = public_request(
+            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
+        )
+        assert status == 200 and "域名观测" in account_page.decode("utf-8")
+        status, headers, _ = public_request(
+            "POST",
+            f"/admin/account/{bob_id}/topup",
+            urllib.parse.urlencode({"csrf": csrf, "amount_gb": "2"}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == f"/admin/account/{bob_id}"
+        status, _, _ = public_request(
+            "POST",
+            f"/admin/account/{bob_id}/expiry",
+            urllib.parse.urlencode(
+                {"csrf": csrf, "expires_at": "2030-01-02T03:04"}
+            ),
+            action_headers,
+        )
+        assert status == 303
+        status, _, _ = public_request(
+            "POST",
+            "/admin/device/domain_device_0002/revoke",
+            urllib.parse.urlencode({"csrf": csrf}),
+            action_headers,
+        )
+        assert status == 303
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT bonus_bytes FROM accounts WHERE id = ?", (bob_id,)
+            ).fetchone()["bonus_bytes"] == 2 * 1024 ** 3
+            assert db.execute(
+                "SELECT expires_at FROM accounts WHERE id = ?", (bob_id,)
+            ).fetchone()["expires_at"] == int(
+                datetime.datetime(2030, 1, 2, 3, 4, tzinfo=BEIJING_TZ).timestamp()
+            )
+            assert db.execute(
+                "SELECT enabled FROM devices WHERE id = 'domain_device_0002'"
+            ).fetchone()["enabled"] == 0
+        assert kick_requests == [["domain_device_0002"]]
+        status, _, _ = public_request(
+            "POST",
+            "/admin/codes",
+            urllib.parse.urlencode(
+                {
+                    "csrf": "wrong",
+                    "code": "hy2_admincode_001",
+                    "quota_gb": "200",
+                    "ttl_hours": "24",
+                }
+            ),
+            action_headers,
+        )
+        assert status == 403
+        created_admin_code = "hy2_admincode_001"
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/codes",
+            urllib.parse.urlencode(
+                {
+                    "csrf": csrf,
+                    "code": created_admin_code,
+                    "quota_gb": "200",
+                    "ttl_hours": "24",
+                }
+            ),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        status, _, flash_page = public_request(
+            "GET", "/admin/", headers={"Cookie": cookie_pair}
+        )
+        assert status == 200 and created_admin_code in flash_page.decode("utf-8")
+        status, _, no_flash_page = public_request(
+            "GET", "/admin/", headers={"Cookie": cookie_pair}
+        )
+        assert status == 200 and created_admin_code not in no_flash_page.decode("utf-8")
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/logout",
+            urllib.parse.urlencode({"csrf": csrf}),
+            {
+                "Cookie": cookie_pair,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/login",
+            login_body,
+            {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 303
+        cookie_pair = headers["Set-Cookie"].split(";", 1)[0]
+        bad_login = urllib.parse.urlencode(
+            {"username": ADMIN_USERNAME, "password": "incorrect"}
+        )
+        for _ in range(5):
+            status, _, _ = public_request(
+                "POST",
+                "/admin/login",
+                bad_login,
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://example.com:17748",
+                },
+            )
+            assert status == 401
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/login",
+            login_body,
+            {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 429 and headers["Retry-After"] == str(ADMIN_FAILURE_WINDOW)
+        assert public_request("GET", "/admin/", headers={"Cookie": cookie_pair})[0] == 200
+
+        session_state = AdminState()
+        expired_token, _ = session_state.create_session(1, 0)
+        assert session_state.session(expired_token, 1, ADMIN_SESSION_SECONDS) is None
+        tokens = [session_state.create_session(1, index)[0] for index in range(33)]
+        assert session_state.session(tokens[0], 1, 34) is None
+        global_limit = AdminState()
+        for index in range(30):
+            global_limit.record_failure(f"192.0.2.{index}", 100)
+        assert global_limit.rate_limited("198.51.100.1", 100)
+        new_admin_password = reset_admin_password(db_path)
+        assert len(new_admin_password) == 24
+        assert verify_admin_password(db_path, ADMIN_USERNAME, admin_password) is None
+        assert verify_admin_password(db_path, ADMIN_USERNAME, new_admin_password)
+        status, headers, _ = public_request(
+            "GET", "/admin/", headers={"Cookie": cookie_pair}
+        )
+        assert status == 302 and headers["Location"] == "/admin/login"
+
         api_request = urllib.request.Request(
             f"http://127.0.0.1:{public_server.server_port}/v1/activate",
             data=json.dumps(
@@ -1293,7 +3117,8 @@ def self_test():
             assert "Sam-Hysteria2-Windows-0.1.4-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
-            assert "/ios/" in page and "普通账号默认 200 GB" in page
+            assert "/ios/" in page and "保存不超过 24 小时" in page
+            assert "URL 路径" in page and "不是网页停留时间" in page
         ios_url = f"http://127.0.0.1:{public_server.server_port}/ios/"
         with urllib.request.urlopen(ios_url, timeout=2) as response:
             ios_page = response.read().decode("utf-8")
@@ -1317,7 +3142,7 @@ def self_test():
             assert response.headers["Profile-Title"] == "Sam's Hysteria2"
             assert response.headers["Profile-Update-Interval"] == "6"
             userinfo = response.headers["Subscription-Userinfo"]
-            assert "upload=30" in userinfo and "download=70" in userinfo
+            assert "upload=70" in userinfo and "download=30" in userinfo
             assert f"total={DEFAULT_QUOTA_BYTES}" in userinfo
         with urllib.request.urlopen(subscription_url + "?format=base64", timeout=2) as response:
             assert base64.b64decode(response.read()).decode("utf-8") == expected_uri
@@ -1369,6 +3194,9 @@ def self_test():
         public_server.shutdown()
         public_server.server_close()
         public_thread.join()
+        stats_server.shutdown()
+        stats_server.server_close()
+        stats_thread.join()
 
         auth_server = LimitedHTTPServer(
             ("127.0.0.1", 0), make_handler(cfg, master, False)
@@ -1394,6 +3222,9 @@ def self_test():
         assert api_result["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
 
         device_revoke(db_path, request["device_id"])
+        assert record_stats(
+            db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_012
+        ) == [request["device_id"]]
         assert authenticate(db_path, credential, 1_800_000_004) is None
         try:
             profile(db_path, credential, 1_800_000_005)
@@ -1414,6 +3245,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     sub.add_parser("init")
+    sub.add_parser("admin-password-reset")
     add = sub.add_parser("account-add")
     add.add_argument("name")
     disable = sub.add_parser("account-disable")
@@ -1443,7 +3275,11 @@ def main():
     if args.command == "serve":
         serve(cfg)
     elif args.command == "init":
-        init_db(cfg["db"])
+        password = init_db(cfg["db"])
+        if password:
+            print(f"initial admin password: {password}")
+    elif args.command == "admin-password-reset":
+        print(f"new admin password: {reset_admin_password(cfg['db'])}")
     elif args.command == "account-add":
         account_add(cfg["db"], args.name)
     elif args.command == "account-disable":

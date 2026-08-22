@@ -104,6 +104,13 @@ EOF
 fi
 
 cat >> "$CONFIG_DIR/config.yaml" <<EOF
+sniff:
+  enable: true
+  timeout: 2s
+  rewriteDomain: false
+  tcpPorts: 80,443
+  udpPorts: "0" # ponytail: 2.12.1 has no "none" value; replace when upstream adds one.
+
 acl:
   inline:
     - "reject(0.0.0.0/8)"
