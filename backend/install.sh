@@ -17,6 +17,7 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "run as root" >&2
   exit 1
 fi
+timedatectl set-timezone Asia/Shanghai
 umask 0077
 if [ ! -s "$SOURCE_DIR/control.py" ]; then
   echo "control.py must be next to install.sh" >&2

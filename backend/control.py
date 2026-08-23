@@ -44,6 +44,8 @@ DOMAIN_ADMIN_ROW_LIMIT = 5000
 PUBLIC_HEADER_DEADLINE_SECONDS = 10
 PUBLIC_BODY_DEADLINE_SECONDS = 10
 THIRD_PARTY_PORT = 17744
+BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
+BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -435,14 +437,70 @@ def allocate_tag(db):
     raise sqlite3.IntegrityError("unable to allocate account tag")
 
 
-def month_bounds(timestamp):
-    current = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc)
+def timezone_month_bounds(timestamp, timezone):
+    current = datetime.datetime.fromtimestamp(timestamp, timezone)
     start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     if start.month == 12:
         end = start.replace(year=start.year + 1, month=1)
     else:
         end = start.replace(month=start.month + 1)
     return int(start.timestamp()), int(end.timestamp())
+
+
+def utc_month_bounds(timestamp):
+    return timezone_month_bounds(timestamp, datetime.timezone.utc)
+
+
+def month_bounds(timestamp):
+    return timezone_month_bounds(timestamp, BEIJING_TZ)
+
+
+def migrate_billing_timezone_utc8(db_path, timestamp=None):
+    db = db_connect(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) is not None:
+            db.commit()
+            return False
+        timestamp = now_ts() if timestamp is None else timestamp
+        old_period_start, _ = utc_month_bounds(timestamp)
+        new_period_start, _ = month_bounds(timestamp)
+        utc_current = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc)
+        beijing_current = datetime.datetime.fromtimestamp(timestamp, BEIJING_TZ)
+        same_calendar_month = (
+            utc_current.year, utc_current.month
+        ) == (
+            beijing_current.year, beijing_current.month
+        )
+        if (
+            db.execute(
+                "SELECT 1 FROM usage_monthly WHERE period_start = ? LIMIT 1",
+                (new_period_start,),
+            ).fetchone()
+            or db.execute(
+                "SELECT 1 FROM accounts WHERE bonus_period_start = ? LIMIT 1",
+                (new_period_start,),
+            ).fetchone()
+        ):
+            raise sqlite3.IntegrityError("UTC+8 billing target month already exists")
+        if same_calendar_month:
+            db.execute(
+                "UPDATE usage_monthly SET period_start = ? WHERE period_start = ?",
+                (new_period_start, old_period_start),
+            )
+            db.execute(
+                "UPDATE accounts SET bonus_period_start = ? WHERE bonus_period_start = ?",
+                (new_period_start, old_period_start),
+            )
+        set_meta(db, BILLING_TIMEZONE_MIGRATION_KEY, timestamp)
+        require_valid_foreign_keys(db)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def account_limits(db, account_id, timestamp):
@@ -484,11 +542,11 @@ def account_payload(db, account_id, timestamp):
             "used_bytes": tx + rx,
             "quota_bytes": quota,
             "period_start": datetime.datetime.fromtimestamp(
-                period_start, datetime.timezone.utc
-            ).isoformat().replace("+00:00", "Z"),
+                period_start, BEIJING_TZ
+            ).isoformat(),
             "period_end": datetime.datetime.fromtimestamp(
-                period_end, datetime.timezone.utc
-            ).isoformat().replace("+00:00", "Z"),
+                period_end, BEIJING_TZ
+            ).isoformat(),
         },
     }
 
@@ -778,10 +836,7 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
     hour = timestamp - timestamp % 3600
     cutoff = hour - 7 * 86400
     period_start, _ = month_bounds(timestamp)
-    previous_month = datetime.datetime.fromtimestamp(
-        period_start, datetime.timezone.utc
-    ) - datetime.timedelta(days=1)
-    keep_from, _ = month_bounds(int(previous_month.timestamp()))
+    keep_from, _ = month_bounds(period_start - 1)
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -1118,9 +1173,6 @@ class AdminState:
             return flash
 
 
-BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
-
-
 def format_bytes(value):
     value = max(0, int(value or 0))
     units = ((1024 ** 4, "TB"), (1024 ** 3, "GB"), (1024 ** 2, "MB"))
@@ -1323,7 +1375,7 @@ def admin_page(title, lead, content, csrf=None, flash=None, login=False):
 <a class="button" href="">刷新</a><form action="/admin/logout" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><button type="submit">退出</button></form></nav>"""
         main_class = ""
-        footer = f"<footer>管理员：{ADMIN_USERNAME} · 时间显示为北京时间，流量月份按 UTC 自然月计算。</footer>"
+        footer = f"<footer>管理员：{ADMIN_USERNAME} · 时间与流量月份均按北京时间（UTC+8）计算。</footer>"
     flash_html = ""
     if flash:
         kind, message = flash
@@ -1415,8 +1467,8 @@ def admin_account_page(data, csrf, flash=None):
         device_rows.append('<tr><td colspan="5" class="empty">暂无设备</td></tr>')
     hourly_rows = []
     for item in data["hourly"]:
-        hour = datetime.datetime.fromtimestamp(item["hour"], datetime.timezone.utc).strftime(
-            "%m-%d %H:00 UTC"
+        hour = datetime.datetime.fromtimestamp(item["hour"], BEIJING_TZ).strftime(
+            "%m-%d %H:00 UTC+8"
         )
         hourly_rows.append(
             f"<tr><td>{hour}</td><td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
@@ -1438,13 +1490,13 @@ def admin_account_page(data, csrf, flash=None):
 <p class="hint">状态：{account['status']} · 到期：{format_cn_time(account['expires_at'])}</p></section>
 <section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><label>追加一次性流量（GB）<input name="amount_gb" type="number" min="1" max="10240" required></label>
-<p class="hint">只在当前 UTC 自然月有效，可多次累加。</p><button class="primary" type="submit">追加流量</button></form></div>
+<p class="hint">只在当前北京时间自然月有效，可多次累加。</p><button class="primary" type="submit">追加流量</button></form></div>
 <div class="panel"><form action="/admin/account/{account['id']}/expiry" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
 <label>到期时间（北京时间）<input name="expires_at" type="datetime-local" value="{expiry_value}" required></label>
 <p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
 <div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
-<section><h2>最近 24 小时流量审计</h2><p class="hint">按 UTC 整点汇总该账号全部设备。</p>
+<section><h2>最近 24 小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
 <div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <p class="hint">最后成功观测：{domain_updated}。{'域名观测暂不可用。' if not data['domain_fresh'] else '观测运行正常。'}</p>
@@ -2225,6 +2277,7 @@ def serve(cfg):
         if file_sha256(cfg[path_key]) != cfg[hash_key]:
             raise ValueError(f"{path_key} checksum mismatch")
     master_key = read_master_key(cfg["master_key"])
+    migrate_billing_timezone_utc8(cfg["db"])
     auth_server = LimitedHTTPServer(
         (cfg["auth_listen"], int(cfg["auth_port"])),
         make_handler(cfg, master_key, False),
@@ -2422,6 +2475,259 @@ def self_test():
             ).fetchone()["quota_bytes"] == DEFAULT_QUOTA_BYTES
             assert db.execute(
                 "SELECT 1 FROM meta WHERE key = 'quota_policy_200gb_v1'"
+            ).fetchone()
+
+        old_utc_august = 1_785_542_400
+        beijing_august = 1_785_513_600
+        beijing_september = 1_788_192_000
+        beijing_october = 1_790_784_000
+        same_month_cutover = 1_787_457_600
+        early_month_cutover = 1_788_206_400
+        absolute_audit_bucket = 1_787_414_400
+        timezone_base_path = os.path.join(tmp, "timezone-base.db")
+        migrate_db(timezone_base_path)
+        timezone_credential = "timezone:credential"
+        with closing(db_connect(timezone_base_path)) as db:
+            db.execute(
+                """INSERT INTO accounts
+                       (id, name, tag, quota_bytes, enabled, created_at, expires_at,
+                        bonus_period_start, bonus_bytes)
+                     VALUES (11, 'timezone', '0011', ?, 1, 111, 9999999999, ?, ?)""",
+                (4 * 1024 ** 3, old_utc_august, 3 * 1024 ** 3),
+            )
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, enabled,
+                        activated_at, last_seen_at)
+                     VALUES ('timezone_device_01', 11, 'android', ?, 1, 222, ?)""",
+                (secret_hash(timezone_credential), absolute_audit_bucket),
+            )
+            db.execute(
+                """INSERT INTO activation_codes
+                       (code_hash, account_id, quota_bytes, expires_at, used_at, device_id)
+                     VALUES (?, 11, ?, 333, 444, 'timezone_device_01')""",
+                (secret_hash("timezone_used_code"), 4 * 1024 ** 3),
+            )
+            db.execute(
+                "INSERT INTO usage_monthly VALUES (11, ?, ?, ?)",
+                (old_utc_august, 1024 ** 3, 2 * 1024 ** 3),
+            )
+            db.execute(
+                "INSERT INTO usage_hourly VALUES ('timezone_device_01', ?, 7, 8, 9)",
+                (absolute_audit_bucket,),
+            )
+            db.execute(
+                "INSERT INTO domain_observations VALUES (11, ?, 'midnight.example', 10)",
+                (absolute_audit_bucket,),
+            )
+        timezone_same_path = os.path.join(tmp, "timezone-same.db")
+        timezone_early_path = os.path.join(tmp, "timezone-early.db")
+        timezone_conflict_path = os.path.join(tmp, "timezone-conflict.db")
+        with closing(sqlite3.connect(timezone_base_path)) as source:
+            for destination_path in (
+                timezone_same_path,
+                timezone_early_path,
+                timezone_conflict_path,
+            ):
+                with closing(sqlite3.connect(destination_path)) as destination:
+                    source.backup(destination)
+
+        assert migrate_billing_timezone_utc8(
+            timezone_same_path, same_month_cutover
+        ) is True
+        with closing(db_connect(timezone_same_path)) as db:
+            usage = db.execute(
+                "SELECT period_start, tx, rx FROM usage_monthly WHERE account_id = 11"
+            ).fetchall()
+            assert [tuple(row) for row in usage] == [
+                (beijing_august, 1024 ** 3, 2 * 1024 ** 3)
+            ]
+            account = db.execute(
+                """SELECT created_at, expires_at, bonus_period_start, bonus_bytes
+                     FROM accounts WHERE id = 11"""
+            ).fetchone()
+            assert tuple(account) == (111, 9_999_999_999, beijing_august, 3 * 1024 ** 3)
+            assert tuple(db.execute(
+                "SELECT hour, tx, rx, online_seconds FROM usage_hourly"
+            ).fetchone()) == (absolute_audit_bucket, 7, 8, 9)
+            assert tuple(db.execute(
+                "SELECT activated_at, last_seen_at FROM devices WHERE id = 'timezone_device_01'"
+            ).fetchone()) == (222, absolute_audit_bucket)
+            assert tuple(db.execute(
+                "SELECT expires_at, used_at FROM activation_codes"
+            ).fetchone()) == (333, 444)
+            assert tuple(db.execute(
+                "SELECT bucket_start, hostname, observed_seconds FROM domain_observations"
+            ).fetchone()) == (absolute_audit_bucket, "midnight.example", 10)
+            assert meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) == str(
+                same_month_cutover
+            )
+        assert migrate_billing_timezone_utc8(
+            timezone_same_path, same_month_cutover + 1
+        ) is False
+        with closing(db_connect(timezone_same_path)) as db:
+            assert tuple(db.execute(
+                "SELECT period_start, tx, rx FROM usage_monthly WHERE account_id = 11"
+            ).fetchone()) == (beijing_august, 1024 ** 3, 2 * 1024 ** 3)
+            assert meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) == str(
+                same_month_cutover
+            )
+        audit_detail = admin_account_detail(
+            timezone_same_path, 11, same_month_cutover
+        )
+        assert audit_detail["domains"] == [
+            {"date": "2026-08-23", "hostname": "midnight.example", "seconds": 10}
+        ]
+        audit_page = admin_account_page(audit_detail, "timezone-csrf").decode("utf-8")
+        assert "08-23 00:00 UTC+8" in audit_page
+        assert all(text in audit_page for text in (
+            "当前北京时间自然月",
+            "按北京时间（UTC+8）整点",
+            "流量月份均按北京时间（UTC+8）",
+        ))
+
+        assert migrate_billing_timezone_utc8(
+            timezone_early_path, early_month_cutover
+        ) is True
+        with closing(db_connect(timezone_early_path)) as db:
+            assert tuple(db.execute(
+                "SELECT period_start, tx, rx FROM usage_monthly WHERE account_id = 11"
+            ).fetchone()) == (old_utc_august, 1024 ** 3, 2 * 1024 ** 3)
+            assert tuple(db.execute(
+                "SELECT bonus_period_start, bonus_bytes FROM accounts WHERE id = 11"
+            ).fetchone()) == (old_utc_august, 3 * 1024 ** 3)
+            assert not db.execute(
+                "SELECT 1 FROM usage_monthly WHERE period_start = ?",
+                (beijing_september,),
+            ).fetchone()
+            assert meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) == str(
+                early_month_cutover
+            )
+        early_profile = profile(
+            timezone_early_path, timezone_credential, early_month_cutover
+        )["subscription"]
+        assert early_profile["used_bytes"] == 0
+        assert early_profile["quota_bytes"] == 4 * 1024 ** 3
+        assert early_profile["period_start"] == "2026-09-01T00:00:00+08:00"
+
+        with closing(db_connect(timezone_conflict_path)) as db:
+            db.execute(
+                "INSERT INTO usage_monthly VALUES (11, ?, 5, 6)",
+                (beijing_august,),
+            )
+        try:
+            migrate_billing_timezone_utc8(
+                timezone_conflict_path, same_month_cutover
+            )
+            raise AssertionError("UTC+8 billing target collision was accepted")
+        except sqlite3.IntegrityError:
+            pass
+        with closing(db_connect(timezone_conflict_path)) as db:
+            assert [tuple(row) for row in db.execute(
+                """SELECT period_start, tx, rx FROM usage_monthly
+                     WHERE account_id = 11 ORDER BY period_start"""
+            )] == [
+                (beijing_august, 5, 6),
+                (old_utc_august, 1024 ** 3, 2 * 1024 ** 3),
+            ]
+            assert tuple(db.execute(
+                "SELECT bonus_period_start, bonus_bytes FROM accounts WHERE id = 11"
+            ).fetchone()) == (old_utc_august, 3 * 1024 ** 3)
+            assert meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) is None
+            assert tuple(db.execute(
+                "SELECT hour, tx, rx, online_seconds FROM usage_hourly"
+            ).fetchone()) == (absolute_audit_bucket, 7, 8, 9)
+            assert db.execute(
+                "SELECT bucket_start FROM domain_observations"
+            ).fetchone()["bucket_start"] == absolute_audit_bucket
+
+        beijing_month_end = 1_788_191_999
+        assert month_bounds(beijing_month_end) == (
+            beijing_august,
+            beijing_september,
+        )
+        assert month_bounds(beijing_september) == (
+            beijing_september,
+            beijing_october,
+        )
+        billing_path = os.path.join(tmp, "billing.db")
+        migrate_db(billing_path)
+        account_add(
+            billing_path, "billing", timestamp=beijing_month_end, quota_bytes=2 * 1024 ** 3
+        )
+        billing_device = "billing_device_0001"
+        billing_credential = "billing:credential"
+        credential_import(
+            billing_path,
+            "billing",
+            billing_device,
+            "android",
+            billing_credential,
+            timestamp=beijing_month_end,
+        )
+        with closing(db_connect(billing_path)) as db:
+            billing_id = db.execute(
+                "SELECT id FROM accounts WHERE name = 'billing'"
+            ).fetchone()["id"]
+        account_topup(
+            billing_path, billing_id, 1024 ** 3, timestamp=beijing_month_end
+        )
+        august_profile = profile(
+            billing_path, billing_credential, beijing_month_end
+        )["subscription"]
+        assert august_profile["period_start"] == "2026-08-01T00:00:00+08:00"
+        assert august_profile["period_end"] == "2026-09-01T00:00:00+08:00"
+        assert august_profile["quota_bytes"] == 3 * 1024 ** 3
+        assert record_stats(
+            billing_path,
+            {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}},
+            {billing_device: 1},
+            timestamp=beijing_month_end,
+        ) == []
+        assert record_stats(
+            billing_path,
+            {billing_device: {"tx": 1024 ** 3, "rx": 0}},
+            {billing_device: 1},
+            timestamp=beijing_month_end,
+        ) == [billing_device]
+        september_profile = profile(
+            billing_path, billing_credential, beijing_september
+        )["subscription"]
+        assert september_profile == {
+            "used_bytes": 0,
+            "quota_bytes": 2 * 1024 ** 3,
+            "period_start": "2026-09-01T00:00:00+08:00",
+            "period_end": "2026-10-01T00:00:00+08:00",
+        }
+        september_subscription = subscription_info(
+            billing_path, billing_credential, beijing_september
+        )
+        assert september_subscription["expire"] == beijing_october
+        assert authenticate(
+            billing_path, billing_credential, beijing_september
+        ) == billing_device
+        assert record_stats(
+            billing_path,
+            {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}},
+            {billing_device: 1},
+            timestamp=beijing_september,
+        ) == [billing_device]
+        with closing(db_connect(billing_path)) as db:
+            assert [tuple(row) for row in db.execute(
+                """SELECT period_start, tx, rx FROM usage_monthly
+                     WHERE account_id = ? ORDER BY period_start""",
+                (billing_id,),
+            )] == [
+                (beijing_august, 3 * 1024 ** 3, 0),
+                (beijing_september, 2 * 1024 ** 3, 0),
+            ]
+            assert tuple(db.execute(
+                "SELECT bonus_period_start, bonus_bytes FROM accounts WHERE id = ?",
+                (billing_id,),
+            ).fetchone()) == (beijing_august, 1024 ** 3)
+            assert db.execute(
+                "SELECT 1 FROM usage_hourly WHERE device_id = ? AND hour = ?",
+                (billing_device, beijing_september),
             ).fetchone()
 
         db_path = os.path.join(tmp, "control.db")

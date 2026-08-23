@@ -8,6 +8,8 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+timedatectl set-timezone Asia/Shanghai
+
 if ! swapon --show=NAME --noheadings | grep -q .; then
   if [ ! -e /swapfile ]; then
     fallocate -l 512M /swapfile
