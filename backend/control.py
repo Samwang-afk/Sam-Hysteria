@@ -1065,6 +1065,35 @@ def fetch_json(base_url, path, secret):
         return json.load(response)
 
 
+def current_account_connections(db_path, cfg, account_id):
+    with closing(db_connect(db_path)) as db:
+        if not db.execute(
+            "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
+        ).fetchone():
+            return None
+        device_ids = {
+            row["id"]
+            for row in db.execute(
+                "SELECT id FROM devices WHERE account_id = ?", (account_id,)
+            )
+        }
+    if not device_ids:
+        return [], False
+    with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
+        secret = source.read().strip()
+    payload = fetch_json(cfg["stats_url"], "/dump/streams", secret)
+    if not isinstance(payload, dict) or not isinstance(payload.get("streams"), list):
+        raise OSError("invalid stream snapshot")
+    hostnames = {
+        hostname
+        for stream in payload["streams"]
+        if isinstance(stream, dict) and stream.get("auth") in device_ids
+        if (hostname := stream_hostname(stream))
+    }
+    ordered = sorted(hostnames)
+    return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
+
+
 def kick_clients(base_url, secret, device_ids):
     request = urllib.request.Request(
         base_url.rstrip("/") + "/kick",
@@ -1356,7 +1385,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
 ADMIN_CSS = """
 :root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#536057;--accent:#164f36;--accent2:#eef4ec;--line:#d7ddd7;--field:#fff;--danger:#9d2929;--good:#17683f}
 @media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent2:#1b261e;--line:#36423a;--field:#182019;--danger:#ff9c9c;--good:#8bd4a5}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1080px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(460px,100%);margin:10vh auto 0}.login form{display:grid;gap:18px;margin-top:30px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1080px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(460px,100%);margin:10vh auto 0}.login form{display:grid;gap:18px;margin-top:30px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
 @media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split{grid-template-columns:1fr}.primary{color:var(--bg)}}
 @media(max-width:430px){.metrics{grid-template-columns:1fr}.button,button{min-height:46px}}
 """
@@ -1499,8 +1528,15 @@ def admin_account_page(data, csrf, flash=None):
 <section><h2>最近 24 小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
 <div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
+<h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
+<div class="table-wrap"><table><thead><tr><th>当前可识别的完整主机名</th></tr></thead>
+<tbody id="current-connections" data-url="/admin/account/{account['id']}/connections"><tr><td class="empty">正在读取当前连接…</td></tr></tbody></table></div>
+<h3>最近 24 小时记录</h3>
 <p class="hint">最后成功观测：{domain_updated}。{'域名观测暂不可用。' if not data['domain_fresh'] else '观测运行正常。'}</p>
-<div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>"""
+<div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>
+<script>(()=>{{const rows=document.getElementById("current-connections"),status=document.getElementById("current-connections-status");
+const draw=items=>{{rows.replaceChildren();if(!items.length){{const row=rows.insertRow(),cell=row.insertCell();cell.className="empty";cell.textContent="当前没有可识别的代理 TCP 域名连接";return}}items.forEach(hostname=>{{const row=rows.insertRow();row.insertCell().textContent=hostname}})}};
+async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});if(!response.ok)throw new Error();const data=await response.json();draw(data.hostnames);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent="当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
     return admin_page(identity, "账号详情与近 24 小时审计。", content, csrf, flash)
 
 
@@ -1657,6 +1693,8 @@ def make_handler(cfg, master_key, public):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -1750,12 +1788,38 @@ def make_handler(cfg, master_key, public):
                     self.send_admin_html(200, admin_login_page(), head_only)
                 return True
             match = re.fullmatch(r"/admin/account/([1-9][0-9]*)", target.path)
-            if target.path != "/admin/" and not match:
+            connections_match = re.fullmatch(
+                r"/admin/account/([1-9][0-9]*)/connections", target.path
+            )
+            if target.path != "/admin/" and not match and not connections_match:
                 self.send_admin_not_found(head_only)
                 return True
             if not session:
                 expired = "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
                 self.admin_redirect("/admin/login", cookie=expired, status=302)
+                return True
+            if connections_match:
+                try:
+                    connections = current_account_connections(
+                        cfg["db"], cfg, int(connections_match.group(1))
+                    )
+                    if connections is None:
+                        self.send_admin_not_found(head_only)
+                        return True
+                    hostnames, truncated = connections
+                    self.send_json(
+                        200,
+                        {
+                            "hostnames": hostnames,
+                            "truncated": truncated,
+                            "updated_at": format_cn_time(now_ts()),
+                        },
+                        head_only,
+                    )
+                except Exception:
+                    self.send_json(
+                        503, {"error": "current connections unavailable"}, head_only
+                    )
                 return True
             flash = admin_state.pop_flash(token)
             try:
@@ -3092,6 +3156,22 @@ def self_test():
         with open(stats_secret_path, "w", encoding="utf-8") as secret_file:
             secret_file.write("self-test-secret")
         kick_requests = []
+        live_stream_payload = {
+            "streams": [
+                {
+                    "auth": request["device_id"],
+                    "hooked_req_addr": "Alice-Live.EXAMPLE:443",
+                    "req_addr": "192.0.2.10:443",
+                },
+                {
+                    "auth": "domain_device_0002",
+                    "req_addr": "bob-live.example:443",
+                },
+                {"auth": "domain_device_0002", "req_addr": "192.0.2.20:443"},
+                {"auth": "unknown_device_01", "req_addr": "unknown.example:443"},
+                "not-a-stream",
+            ]
+        }
 
         class KickHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, _format, *args):
@@ -3109,6 +3189,18 @@ def self_test():
                     self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+
+            def do_GET(self):
+                allowed = (
+                    self.path == "/dump/streams"
+                    and self.headers.get("Authorization") == "self-test-secret"
+                )
+                body = json.dumps(live_stream_payload).encode("utf-8") if allowed else b""
+                self.send_response(200 if allowed else 403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
         stats_server = LimitedHTTPServer(("127.0.0.1", 0), KickHandler)
         stats_thread = threading.Thread(target=stats_server.serve_forever)
@@ -3247,7 +3339,53 @@ def self_test():
         status, _, account_page = public_request(
             "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
         )
-        assert status == 200 and "域名观测" in account_page.decode("utf-8")
+        account_text = account_page.decode("utf-8")
+        assert status == 200 and "域名观测" in account_text
+        assert "current-connections" in account_text and "5000" in account_text
+        status, headers, _ = public_request(
+            "GET", f"/admin/account/{bob_id}/connections"
+        )
+        assert status == 302 and headers["Location"] == "/admin/login"
+        status, headers, live_body = public_request(
+            "GET",
+            f"/admin/account/{bob_id}/connections",
+            headers={"Cookie": cookie_pair},
+        )
+        live_text = live_body.decode("utf-8")
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert json.loads(live_text)["hostnames"] == ["bob-live.example"]
+        assert all(
+            hidden not in live_text
+            for hidden in (
+                request["device_id"],
+                "domain_device_0002",
+                "unknown_device_01",
+                "alice-live.example",
+                "unknown.example",
+                "192.0.2.20",
+            )
+        )
+        status, headers, live_head = public_request(
+            "HEAD",
+            f"/admin/account/{bob_id}/connections",
+            headers={"Cookie": cookie_pair},
+        )
+        assert status == 200 and int(headers["Content-Length"]) > 0 and not live_head
+        status, _, _ = public_request(
+            "GET", "/admin/account/999999/connections", headers={"Cookie": cookie_pair}
+        )
+        assert status == 404
+        streams = live_stream_payload.pop("streams")
+        status, _, live_error = public_request(
+            "GET",
+            f"/admin/account/{bob_id}/connections",
+            headers={"Cookie": cookie_pair},
+        )
+        live_stream_payload["streams"] = streams
+        assert status == 503 and json.loads(live_error) == {
+            "error": "current connections unavailable"
+        }
         status, headers, _ = public_request(
             "POST",
             f"/admin/account/{bob_id}/topup",
