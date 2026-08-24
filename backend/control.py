@@ -747,7 +747,7 @@ def make_handler(cfg, master_key, public):
 <a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.4/Sam-Hysteria2-Windows-0.1.4-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.4，Windows 10/11 x64；修复 Windows TUN 节点路由回环导致的连接后断网。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.4/Sam-Hysteria2-Windows-0.1.4-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.5/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.5，Windows 10/11 x64；修复 Tailscale、UPnP 等探测流量可能导致 VPN Core 退出的问题。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.5/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
@@ -1290,7 +1290,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.1.4-x64-setup.exe" in page
+            assert "Sam-Hysteria2-Windows-0.1.5-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
             assert "/ios/" in page and "普通账号默认 200 GB" in page

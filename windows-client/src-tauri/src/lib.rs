@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
+#[cfg(target_os = "windows")]
+use std::{collections::VecDeque, io::Read, sync::Arc};
 use std::{
     fs,
     net::TcpListener,
@@ -57,6 +59,15 @@ const KEYCHAIN_ACCOUNT: &str = "session";
 const OTHER_INSTANCE_ERROR: &str = "Sam's Hysteria2 已在另一个进程中运行";
 const GEOSITE_HASH: &str = "40b73b6ceb3571fed76e5811b06865ce4c9a709b7ccfa3297d22656eedf27866";
 const GEOIP_HASH: &str = "0acf5dad38fba9db2dade29ce5e4edc6902220944f30628ae46ed16cb0ec5edd";
+#[cfg(target_os = "windows")]
+const CORE_STDERR_LIMIT: usize = 16 * 1024;
+
+#[cfg(target_os = "windows")]
+fn append_stderr_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
+    tail.extend(bytes);
+    let excess = tail.len().saturating_sub(CORE_STDERR_LIMIT);
+    tail.drain(..excess);
+}
 const FIRST_TIP: &str = "CN2 GIA 线路价格不菲，好用记得去 GitHub/Samwang-afk 支持下作者！";
 const TIPS: &[&str] = &[
     "Rule 模式适合日常使用，兼顾速度与局域网访问。",
@@ -130,6 +141,10 @@ struct CoreProcess {
     child: Child,
     #[cfg(target_os = "windows")]
     job: HANDLE,
+    #[cfg(target_os = "windows")]
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    #[cfg(target_os = "windows")]
+    stderr_reader: Option<thread::JoinHandle<()>>,
     #[cfg(target_os = "macos")]
     proxy: Option<SystemProxy>,
     config: PathBuf,
@@ -141,6 +156,17 @@ impl CoreProcess {
     #[cfg(target_os = "windows")]
     fn prepare_stop(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn finish_stderr(&mut self) -> String {
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+        self.stderr_tail
+            .lock()
+            .map(|tail| String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<_>>()).into())
+            .unwrap_or_default()
     }
 
     #[cfg(target_os = "macos")]
@@ -171,7 +197,10 @@ impl Drop for CoreProcess {
             let _ = CloseHandle(self.job);
         }
         #[cfg(target_os = "windows")]
-        let _ = self.child.wait();
+        {
+            let _ = self.child.wait();
+            let _ = self.finish_stderr();
+        }
         let _ = fs::remove_file(&self.config);
     }
 }
@@ -542,6 +571,7 @@ fn make_config(
         ],
         "route": {
             "rules": [
+                {"inbound": ["tun-in"], "network": ["udp"], "ip_cidr": ["172.19.0.2/32"], "port": [1900, 5351], "action": "reject", "method": "drop"},
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_is_private": true, "action": "route", "outbound": "direct"},
@@ -1154,14 +1184,17 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     if !checked.status.success() {
         return Err(String::from_utf8_lossy(&checked.stderr).trim().to_string());
     }
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(["run", "-c"])
         .arg(config)
         .creation_flags(0x08000000)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
+        .stdout(Stdio::null());
+    #[cfg(target_os = "windows")]
+    command.stderr(Stdio::piped());
+    #[cfg(target_os = "macos")]
+    command.stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     {
         let job =
@@ -1181,9 +1214,26 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
                 error.to_string()
             })?;
         }
+        let mut stderr = child.stderr.take().ok_or("无法读取 VPN Core 日志")?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(CORE_STDERR_LIMIT)));
+        let reader_tail = stderr_tail.clone();
+        let stderr_reader = thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            while let Ok(count) = stderr.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                let Ok(mut tail) = reader_tail.lock() else {
+                    break;
+                };
+                append_stderr_tail(&mut tail, &buffer[..count]);
+            }
+        });
         Ok(CoreProcess {
             child,
             job,
+            stderr_tail,
+            stderr_reader: Some(stderr_reader),
             config: config.to_path_buf(),
         })
     }
@@ -1422,13 +1472,22 @@ fn refresh_traffic(runtime: &mut Runtime) {
     if runtime.status == "error" && runtime.core.is_some() {
         return;
     }
-    let exited = runtime
+    let exit_status = runtime
         .core
         .as_mut()
         .and_then(|core| core.child.try_wait().ok())
-        .flatten()
-        .is_some();
-    if exited {
+        .flatten();
+    if let Some(exit_status) = exit_status {
+        let mut exit_message = format!("VPN Core 已退出（{exit_status}），请重连");
+        #[cfg(target_os = "windows")]
+        if let Some(core) = runtime.core.as_mut() {
+            let stderr = core.finish_stderr();
+            let report = format!("{exit_status}\n{stderr}");
+            let _ = fs::write(runtime.data_dir.join("runtime/core-last-error.log"), report);
+            if let Some(last_line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+                exit_message = format!("VPN Core 已退出（{exit_status}）：{}", last_line.trim());
+            }
+        }
         if let Some(core) = runtime.core.as_mut() {
             if let Err(error) = core.prepare_stop() {
                 runtime.status = "error".into();
@@ -1438,7 +1497,7 @@ fn refresh_traffic(runtime: &mut Runtime) {
         }
         runtime.core = None;
         runtime.status = "error".into();
-        runtime.error = "VPN Core 已退出，请重连".into();
+        runtime.error = exit_message;
         return;
     }
     if runtime.status != "connected" || runtime.api_port == 0 {
@@ -1664,6 +1723,20 @@ mod tests {
         assert_eq!(unprotect(&protect(secret).unwrap()).unwrap(), secret);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn core_stderr_tail_is_bounded() {
+        let mut tail = VecDeque::new();
+        append_stderr_tail(&mut tail, &vec![b'a'; CORE_STDERR_LIMIT]);
+        append_stderr_tail(&mut tail, b"last-error");
+        assert_eq!(tail.len(), CORE_STDERR_LIMIT);
+        assert!(tail
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .ends_with(b"last-error"));
+    }
+
     #[test]
     fn config_has_distinct_rule_and_global_paths() {
         let session = Session {
@@ -1697,6 +1770,10 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             assert!(text.contains("strict_route"));
+            assert_eq!(
+                config["route"]["rules"][0],
+                json!({"inbound": ["tun-in"], "network": ["udp"], "ip_cidr": ["172.19.0.2/32"], "port": [1900, 5351], "action": "reject", "method": "drop"})
+            );
             assert_eq!(
                 config["inbounds"][0]["route_exclude_address"],
                 json!([format!("{NODE_IP}/32")])
