@@ -6,6 +6,7 @@ SHA256=ffc032c7ca6b78676d337097ca7f61bebc3a90a4f3a656693adf368f304cdbc7
 DOMAIN=hy2.localhost.gs.cn
 PORT=17744
 PORT_RANGE=17729-17749
+PUBLIC_HTTPS_PORT=17748
 CONFIG_DIR=/etc/hysteria
 CLIENT_FILE=/root/hysteria-client.yaml
 MASQ_DIR=/var/lib/hysteria/masquerade
@@ -163,6 +164,7 @@ table inet hysteria_port_hopping {
   chain prerouting {
     type nat hook prerouting priority dstnat; policy accept;
     udp dport $PORT_RANGE redirect to :$PORT
+    tcp dport 443 redirect to :$PUBLIC_HTTPS_PORT
   }
 }
 EOF
@@ -170,7 +172,7 @@ chmod 0644 "$CONFIG_DIR/port-hopping.nft"
 
 cat > /etc/systemd/system/hysteria-port-hopping.service <<'EOF'
 [Unit]
-Description=Hysteria UDP port hopping
+Description=Hysteria UDP port hopping and public HTTPS redirect
 After=nftables.service
 Before=hysteria-server.service
 

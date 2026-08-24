@@ -35,7 +35,7 @@ table inet filter {
     iifname "lo" accept
     ip protocol icmp accept
     ip6 nexthdr ipv6-icmp accept
-    tcp dport { 22, 80, 17748 } accept
+    tcp dport { 22, 80, 443, 17748 } accept
     udp dport 17729-17749 accept
   }
 
