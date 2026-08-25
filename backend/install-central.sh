@@ -29,7 +29,7 @@ ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.1.3-source.zip
 WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.1.5-x64-setup.exe}
 WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.1.4-x64-setup.exe}
 MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
-MACOS_PREVIOUS=${MACOS_PREVIOUS:-Sam-Hysteria2-macOS-0.1.1-universal.dmg}
+MACOS_PREVIOUS=${MACOS_PREVIOUS:-}
 DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.1.4}
 HYSTERIA_VERSION=2.12.1
 HYSTERIA_SHA256=ffc032c7ca6b78676d337097ca7f61bebc3a90a4f3a656693adf368f304cdbc7
@@ -102,9 +102,10 @@ check_installation() {
   for artifact in "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" \
     "$ANDROID_PREVIOUS" "$ANDROID_SOURCE_PREVIOUS" \
     "$WINDOWS_CURRENT" "$WINDOWS_PREVIOUS" \
-    "$MACOS_CURRENT" "$MACOS_PREVIOUS"; do
+    "$MACOS_CURRENT"; do
     verify_sidecar "$artifact" "$DOWNLOAD_DIR"
   done
+  [ -z "$MACOS_PREVIOUS" ] || verify_sidecar "$MACOS_PREVIOUS" "$DOWNLOAD_DIR"
   printf '%s  %s\n' "$HYSTERIA_SHA256" "$HYSTERIA_BINARY" | sha256sum -c --status
   /usr/bin/python3 - "$CONFIG_DIR/config.json" /var/lib/samutcheck-monitor/public/status.json \
     "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" <<'PY'
@@ -224,9 +225,10 @@ done
 for artifact in "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" \
   "$ANDROID_PREVIOUS" "$ANDROID_SOURCE_PREVIOUS" \
   "$WINDOWS_CURRENT" "$WINDOWS_PREVIOUS" \
-  "$MACOS_CURRENT" "$MACOS_PREVIOUS"; do
+  "$MACOS_CURRENT"; do
   verify_sidecar "$artifact"
 done
+[ -z "$MACOS_PREVIOUS" ] || verify_sidecar "$MACOS_PREVIOUS"
 if [ -n "$PROBE_CONFIG_SOURCE" ]; then
   require_file "$PROBE_CONFIG_SOURCE"
 fi
@@ -338,9 +340,10 @@ install_artifact() {
 for artifact in "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" \
   "$ANDROID_PREVIOUS" "$ANDROID_SOURCE_PREVIOUS" \
   "$WINDOWS_CURRENT" "$WINDOWS_PREVIOUS" \
-  "$MACOS_CURRENT" "$MACOS_PREVIOUS"; do
+  "$MACOS_CURRENT"; do
   install_artifact "$artifact"
 done
+[ -z "$MACOS_PREVIOUS" ] || install_artifact "$MACOS_PREVIOUS"
 for staged in "$incoming"/*; do mv -f "$staged" "$DOWNLOAD_DIR/$(basename -- "$staged")"; done
 cleanup_incoming
 trap - EXIT HUP INT TERM
