@@ -12,6 +12,13 @@ STATE_DIR=/var/lib/sam-node-agent
 TRANSITION_DIR=/var/lib/sam-node-transition
 APP_DIR=/usr/local/lib/sam-node-agent
 CONFIG=$CONFIG_DIR/config.json
+COMPAT_APP=$APP_DIR/compat_proxy.py
+COMPAT_CONFIG=/etc/hysteria-control/sam-node-compat.json
+LEGACY_CONFIG=/etc/hysteria-control/config.json
+COMPAT_CERT=${COMPAT_CERT:-/etc/hysteria-control/server.crt}
+COMPAT_KEY=${COMPAT_KEY:-/etc/hysteria-control/server.key}
+COMPAT_HOST=${COMPAT_HOST:-}
+COMPAT_DOWNLOAD_URL=${COMPAT_DOWNLOAD_URL:-https://download.samutcheck.pro}
 ACTIVE_MARKER=$CONFIG_DIR/active
 READY_MARKER=$CONFIG_DIR/compatibility-ready
 RESTORE_MARKER=$TRANSITION_DIR/restore-agent-active
@@ -48,6 +55,10 @@ if [ ! -s "$SOURCE_DIR/node_agent.py" ]; then
   echo "node_agent.py must be next to this script" >&2
   exit 1
 fi
+if [ ! -s "$SOURCE_DIR/compat_proxy.py" ]; then
+  echo "compat_proxy.py must be next to this script" >&2
+  exit 1
+fi
 if [ ! -s "$NODE_KEY_FILE" ]; then
   echo "node key file not found" >&2
   exit 1
@@ -56,12 +67,24 @@ if [ ! -s /etc/hysteria/stats-secret ]; then
   echo "Hysteria Stats secret not found" >&2
   exit 1
 fi
+if ! id hysteria-control >/dev/null 2>&1; then
+  echo "legacy Hysteria control user not found" >&2
+  exit 1
+fi
+for path in "$LEGACY_CONFIG" "$COMPAT_CERT" "$COMPAT_KEY"; do
+  if [ ! -s "$path" ]; then
+    echo "legacy Hysteria control TLS configuration not found" >&2
+    exit 1
+  fi
+done
 for command in install python3 runuser systemctl useradd; do
   command -v "$command" >/dev/null 2>&1 || {
     echo "$command is required" >&2
     exit 1
   }
 done
+
+/usr/bin/python3 "$SOURCE_DIR/compat_proxy.py" self-test
 
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
   useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
@@ -72,6 +95,38 @@ install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0755 -o root -g root "$TRANSITION_DIR"
 install -m 0755 -o root -g root "$SOURCE_DIR/node_agent.py" "$APP_DIR/node_agent.py"
+rm -f "$READY_MARKER"
+install -m 0755 -o root -g root "$SOURCE_DIR/compat_proxy.py" "$COMPAT_APP"
+
+compat_tmp=$(mktemp /etc/hysteria-control/.sam-node-compat.XXXXXX)
+trap 'rm -f "$compat_tmp"' EXIT HUP INT TERM
+/usr/bin/python3 - "$compat_tmp" "$LEGACY_CONFIG" "$COMPAT_HOST" \
+  "$CENTRAL_URL" "$COMPAT_DOWNLOAD_URL" "$COMPAT_CERT" "$COMPAT_KEY" <<'PY'
+import json, sys
+output, legacy_path, legacy_host, api_origin, download_origin, cert, key = sys.argv[1:]
+if not legacy_host:
+    with open(legacy_path, encoding="utf-8") as source:
+        legacy_host = json.load(source).get("sni", "")
+config = {
+    "listen": "0.0.0.0",
+    "port": 17748,
+    "cert": cert,
+    "key": key,
+    "legacy_host": legacy_host,
+    "api_origin": api_origin.rstrip("/"),
+    "download_origin": download_origin.rstrip("/"),
+}
+with open(output, "w", encoding="utf-8") as target:
+    json.dump(config, target, separators=(",", ":"))
+    target.write("\n")
+PY
+chmod 0640 "$compat_tmp"
+chown root:hysteria-control "$compat_tmp"
+mv "$compat_tmp" "$COMPAT_CONFIG"
+trap - EXIT HUP INT TERM
+runuser -u hysteria-control -- /usr/bin/python3 "$COMPAT_APP" \
+  check --config "$COMPAT_CONFIG"
+install -m 0600 -o root -g root /dev/null "$READY_MARKER"
 
 same_secret() {
   /usr/bin/python3 - "$1" "$2" <<'PY'
@@ -162,6 +217,45 @@ ProtectClock=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/sam-node-agent /etc/sam-node-agent /var/lib/sam-node-transition
+LockPersonality=true
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/sam-node-compat.service <<'EOF'
+[Unit]
+Description=Sam legacy HTTPS compatibility proxy
+After=network-online.target hysteria-control.service
+Wants=network-online.target
+ConditionPathExists=/etc/sam-node-agent/active
+ConditionPathExists=/etc/sam-node-agent/compatibility-ready
+
+[Service]
+User=hysteria-control
+Group=hysteria-control
+ExecStartPre=+/bin/sh -c '! /usr/bin/systemctl is-active --quiet hysteria-control.service'
+ExecStart=/usr/bin/python3 /usr/local/lib/sam-node-agent/compat_proxy.py run --config /etc/hysteria-control/sam-node-compat.json
+ExecStartPost=/usr/bin/python3 /usr/local/lib/sam-node-agent/compat_proxy.py health-check --config /etc/hysteria-control/sam-node-compat.json
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=15
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=true
 StandardOutput=null
 StandardError=journal
@@ -946,6 +1040,7 @@ fi
 systemctl daemon-reload
 systemctl enable "$OLD_SERVICE"
 systemctl enable "$SERVICE"
+systemctl enable "$COMPAT_SERVICE"
 systemctl restart "$SERVICE"
 systemctl is-active --quiet "$SERVICE"
 for _ in 1 2 3 4 5; do
