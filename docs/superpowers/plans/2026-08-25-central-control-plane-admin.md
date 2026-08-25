@@ -159,13 +159,16 @@ py -3 backend/control.py self-test
 - 在独立嵌套仓库中修改 `sites/sams-system-status/src/App.tsx`
 - 修改 `sites/sams-system-status/tests/status-data.test.ts`
 - 必要时最小修改 `sites/sams-system-status/src/status-data.ts`
+- 修改 `sites/sams-system-status/monitor/collector.py`
+- 修改 `sites/sams-system-status/monitor/config.example.json`
+- 修改 `sites/sams-system-status/tests/test_monitor.py`
 - 修改 `backend/control.py` 下载页域名链接与隐私说明
 
 步骤：
 
 1. 保留 `sites/sams-system-status` 为现有独立 Git 仓库，不删除其 `.git`、不在根仓库创建隐式 gitlink；在该仓库单独提交，并在集成报告记录提交哈希。
 2. 保持它的可复现输入完整：锁定的 package/配置、`src/`、`public/`、`worker/`、构建脚本和三项现有测试；不纳入 `node_modules`、`dist`、`output`、截图或缓存。
-3. Nginx 将同源 `/status.json` 代理到中央脱敏状态输出；状态页每 30 秒读取它，展示节点与 Auth 的正常/降级/宕机和 UTC+8 检查时间，不再把 demo JSON 当线上数据。
+3. 现有 collector 每轮只读取一次中央脱敏节点状态并写入完整七组件 `status.json`；缺失或非法响应不写样本，180 秒后自然变为未知。Nginx 同源提供这份完整文档，状态页每 30 秒读取，展示节点状态和 UTC+8 检查时间；独立 Auth canary 完成前保持未知。
 4. 保留当前状态页设计，不重新设计其他区域。
 5. 下载页 HTML 和元数据以 `backend/control.py` 为唯一来源；Nginx 仅将 `/files/` 映射到 `/srv/sam-download` 中当前版与上一版二进制，原生提供 HEAD/Range。
 6. 明确披露域名采样边界、24 小时保留以及不保存 TLS 明文。
@@ -196,7 +199,7 @@ npm run build
 步骤：
 
 1. 安装 Nginx、Certbot、Python 和 512 MiB swap；不安装 Docker/Node。
-2. 为三个域名配置 TLS、HTTPS 跳转、静态状态/下载和 loopback control upstream。
+2. 为三个域名配置 TLS、HTTPS 跳转、静态状态/下载和 loopback control upstream；下载域名只把 `POST /v1/activate` 与 `GET/HEAD /v1/sub/*` 精确代理到 API Host，并以激活后可读取订阅的集成测试验证。
 3. `/v1/sub/` 与 `/nfc/` 显式关闭 access log，error log 不包含完整 URI。
 4. `probe.py` 由 timer 按次调用固定版本、固定 SHA-256 的官方 Hysteria 客户端和 0600 配置中的专用探针凭据，完成真实 HY2/Auth 握手并只上报脱敏结果；对应摘要和保留 device ID 随节点快照下发，Agent 单独接受且永不写入用户流量、在线或域名统计；离线自测使用假二进制并断言零计费。
 5. 配置 sam-control、probe 和备份 systemd units/timers，先以测试数据库和禁用生产节点模式启动。

@@ -3576,7 +3576,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                     self.single_header("Host"),
                     self.single_header("X-Real-IP"),
                     self.single_header("X-Forwarded-Proto"),
-                    {cfg["api_host"], cfg["admin_host"]},
+                    {cfg["api_host"], cfg["admin_host"], cfg["download_host"]},
                 )
             except LookupError:
                 self.send_json(421, {"error": "misdirected request"})
@@ -3587,9 +3587,16 @@ def make_handler(cfg, master_key, public, runtime=None):
             path = urllib.parse.urlsplit(self.path).path
             admin_path = path == "/admin" or path.startswith("/admin/")
             admin_path = admin_path or path == "/nfc" or path.startswith("/nfc/")
-            expected_host = cfg["admin_host"] if admin_path else cfg["api_host"]
+            expected_host = (
+                cfg["admin_host"] if admin_path
+                else cfg["download_host"] if hostname == cfg["download_host"]
+                else cfg["api_host"]
+            )
             if hostname != expected_host:
                 self.send_json(421, {"error": "misdirected request"})
+                return False
+            if hostname == cfg["download_host"] and self.command not in {"GET", "HEAD"}:
+                self.send_json(404, {"error": "not found"})
                 return False
             if path.startswith("/internal/") and (
                 self.headers.get_all("Origin") or self.headers.get_all("Cookie")
@@ -4216,7 +4223,22 @@ def make_handler(cfg, master_key, public, runtime=None):
         def send_download_page(self, head_only=False):
             apk_name = os.path.basename(cfg["download_apk"])
             source_name = os.path.basename(cfg["download_source"])
-            apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
+            try:
+                apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
+                if not os.path.isfile(cfg["download_source"]):
+                    raise OSError
+            except OSError:
+                self.send_json(503, {"error": "downloads unavailable"}, head_only)
+                return
+            file_prefix = "/files" if central else "/download"
+            windows_url = (
+                "/files/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe" if central else
+                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.5/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe"
+            )
+            macos_url = (
+                "/files/Sam-Hysteria2-macOS-0.1.2-universal.dmg" if central else
+                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg"
+            )
             body = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>下载 Sam’s Hysteria2 VPN Client</title><style>
@@ -4227,12 +4249,12 @@ def make_handler(cfg, master_key, public, runtime=None):
 </style></head><body><main>
 <header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
 <p class="lead">Android、Windows 和 macOS 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。</p>
-<a class="download" href="/download/{apk_name}">下载 Android 安装包</a>
+<a class="download" href="{file_prefix}/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.5/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe">下载 Windows 客户端</a></p><p class="meta">版本 0.1.5，Windows 10/11 x64；修复 Tailscale、UPnP 等探测流量可能导致 VPN Core 退出的问题。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/windows-v0.1.5/Sam-Hysteria2-Windows-0.1.5-x64-setup.exe.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后接受管理员权限请求，再输入激活码和账号名。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 0.1.5，Windows 10/11 x64；修复 Tailscale、UPnP 等探测流量可能导致 VPN Core 退出的问题。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
-<section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>Android 安装方法</h2><ol>
 <li>点击上方按钮下载 APK 安装包。</li>
@@ -4245,8 +4267,8 @@ def make_handler(cfg, master_key, public, runtime=None):
 <p>访问 HTTPS 网站或使用带加密的应用时，网页正文、密码、聊天和文件仍由你与目标服务之间的加密保护。节点没有目标网站或应用的会话密钥，因此仅凭经过节点的数据不能直接解密这些内容。</p>
 <h3>哪些信息仍然可见和记录？</h3>
 <p>VPN 不是隐身模式。节点在技术上仍可能看到你的源 IP、连接时间、目标 IP、流量大小和时序。当前客户端通过节点向 1.1.1.1 发送未加密 DNS 查询，因此节点或 DNS 服务可能看到查询的域名；部分 TLS 连接也可能暴露域名。</p>
-<p>为了完成激活、流量限额和短期运行审计，账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。服务还会把账号、可识别的完整主机名、五分钟聚合时间和估算观测时长保存不超过 24 小时。</p>
-<p>域名记录可能不完整；它不包含 URL 路径、查询参数、网页正文、聊天、密码、DNS 正文或目标 IP。观测时长只是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。</p>
+<p>为了完成激活、流量限额和短期运行审计，账户系统保存账号名、应用随机生成的设备标识、平台、激活及最近在线时间，以及按小时或按月汇总的上传、下载和在线时长。域名观测只采样活动中的代理 TCP 连接，并把账号、可识别的完整主机名、五分钟聚合时间和估算观测时长保存不超过 24 小时。</p>
+<p>域名记录可能不完整：短连接、ECH、UDP/QUIC/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失。系统不保存 URL 路径、查询参数、网页正文、聊天、密码、DNS 正文、目标 IP 或 TLS 明文。观测时长只是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。</p>
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
@@ -4254,7 +4276,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 
 <details><summary>技术信息与源码</summary><div class="details-body">
 <p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
-<p><a href="/download/{source_name}">下载对应源代码</a></p>
+<p><a href="{file_prefix}/{source_name}">下载对应源代码</a></p>
 <p>客户端按 <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0-or-later</a> 提供对应源码。</p>
 </div></details>
 <footer>下载支持断点续传。安装前可核对 APK SHA-256。</footer>
@@ -4384,8 +4406,29 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 download_slots.release()
 
         def route_download(self, head_only=False):
-            if central:
+            if central and self._central_host != cfg["download_host"]:
                 return False
+            if central:
+                if self.path in {"/", "/download/"}:
+                    self.send_download_page(head_only)
+                    return True
+                if self.path == "/download":
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return True
+                if self.path == "/ios":
+                    self.send_response(302)
+                    self.send_header("Location", "/ios/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return True
+                if self.path == "/ios/":
+                    self.send_ios_page(head_only)
+                    return True
+                self.send_json(404, {"error": "not found"}, head_only)
+                return True
             if self.path in {"/", "/download"}:
                 self.send_response(302)
                 self.send_header("Location", "/download/")
@@ -4657,7 +4700,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 return
             if public and self.route_admin_get():
                 return
-            if public and not central and self.route_download():
+            if public and self.route_download():
                 return
             if public and self.route_subscription():
                 return
@@ -4684,7 +4727,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 return
             if public and self.route_admin_get(head_only=True):
                 return
-            if public and not central and self.route_download(head_only=True):
+            if public and self.route_download(head_only=True):
                 return
             if public and self.route_subscription(head_only=True):
                 return
@@ -4742,7 +4785,8 @@ def central_server(cfg):
         raise ValueError("invalid central_port")
     api_host = normalize_http_host(cfg.get("api_host"))
     admin_host = normalize_http_host(cfg.get("admin_host"))
-    if api_host == admin_host:
+    download_host = normalize_http_host(cfg.get("download_host"))
+    if len({api_host, admin_host, download_host}) != 3:
         raise ValueError("central hosts must be distinct")
     if cfg.get("admin_origin") != f"https://{admin_host}":
         raise ValueError("invalid admin_origin")
@@ -4753,6 +4797,7 @@ def central_server(cfg):
         "central_listen": listen,
         "api_host": api_host,
         "admin_host": admin_host,
+        "download_host": download_host,
         "node_key_dir": key_dir,
     }
     server = LimitedHTTPServer(
@@ -7047,6 +7092,7 @@ def self_test():
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
             assert "Sam-Hysteria2-Windows-0.1.5-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
+            assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
             assert "/ios/" in page and "保存不超过 24 小时" in page
             assert "URL 路径" in page and "不是网页停留时间" in page
@@ -7290,6 +7336,7 @@ def self_test():
             output.write(master)
         api_host = "api.central.example"
         admin_host = "admin.central.example"
+        download_host = "download.central.example"
         central_cfg = {
             "db": central_path,
             "master_key": master_path,
@@ -7297,10 +7344,16 @@ def self_test():
             "central_port": 0,
             "api_host": api_host,
             "admin_host": admin_host,
+            "download_host": download_host,
             "admin_origin": f"https://{admin_host}",
             "node_key_dir": key_dir,
             "server": "legacy.example.test:17729-17749",
             "sni": "legacy.example.test",
+            "download_apk": cfg["download_apk"],
+            "download_apk_sha256": cfg["download_apk_sha256"],
+            "download_source": cfg["download_source"],
+            "download_source_sha256": cfg["download_source_sha256"],
+            "download_version": cfg["download_version"],
         }
         try:
             central_server({**central_cfg, "central_listen": "0.0.0.0"})
@@ -7321,10 +7374,10 @@ def self_test():
 
         def central_http(
             method, path, body=None, extra_headers=(), host=api_host,
-            real_ip="198.51.100.9", scheme="https",
+            real_ip="198.51.100.9", scheme="https", server=central,
         ):
             connection = http.client.HTTPConnection(
-                "127.0.0.1", central.server_port, timeout=2
+                "127.0.0.1", server.server_port, timeout=2
             )
             connection.putrequest(method, path, skip_host=True)
             connection.putheader("Host", host)
@@ -7404,6 +7457,33 @@ def self_test():
             assert status == 400
             status, _, _ = central_http("GET", "/download/")
             assert status == 404
+            status, headers, download_page = central_http(
+                "GET", "/", host=download_host
+            )
+            assert status == 200 and headers["cache-control"] == "no-store"
+            assert f'/files/{os.path.basename(cfg["download_apk"])}'.encode() in download_page
+            assert f'/files/{os.path.basename(cfg["download_source"])}'.encode() in download_page
+            assert all(
+                phrase.encode() in download_page
+                for phrase in (
+                    "短连接", "ECH", "UDP/QUIC/HTTP3", "纯 IP",
+                    "Rule 模式直连", "保存不超过 24 小时", "TLS 明文",
+                )
+            )
+            status, headers, download_head = central_http(
+                "HEAD", "/", host=download_host
+            )
+            assert status == 200 and int(headers["content-length"]) > 0
+            assert not download_head
+            assert central_http("GET", "/files/not-served", host=download_host)[0] == 404
+            assert central_http(
+                "GET", "/api/v2/status/auth", host=download_host
+            )[0] == 404
+            assert central_http("GET", "/")[0] == 404
+            assert central_http("GET", "/", host=admin_host)[0] == 421
+            assert central_http(
+                "POST", "/v1/activate", b"{}", host=download_host
+            )[0] == 404
 
             first_time = now_ts() - 1
             snapshot_response, snapshot_canonical, _ = node_http(
@@ -7772,6 +7852,25 @@ def self_test():
             central.server_close()
             central_thread.join()
 
+        missing_downloads = central_server({
+            **central_cfg,
+            "download_apk": os.path.join(tmp, "missing.apk"),
+            "download_source": os.path.join(tmp, "missing-source.zip"),
+        })
+        missing_thread = threading.Thread(target=missing_downloads.serve_forever)
+        missing_thread.start()
+        try:
+            assert central_http(
+                "GET", "/api/v2/status/auth", server=missing_downloads
+            )[0] == 200
+            assert central_http(
+                "GET", "/", host=download_host, server=missing_downloads
+            )[0] == 503
+        finally:
+            missing_downloads.shutdown()
+            missing_downloads.server_close()
+            missing_thread.join()
+
         device_revoke(db_path, request["device_id"])
         assert record_stats(
             db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_012
@@ -7855,8 +7954,10 @@ def main():
             args.config,
             {
                 "db", "master_key", "central_listen", "central_port",
-                "api_host", "admin_host", "admin_origin", "node_key_dir",
-                "server", "sni",
+                "api_host", "admin_host", "download_host", "admin_origin",
+                "node_key_dir", "server", "sni", "download_apk",
+                "download_apk_sha256", "download_source",
+                "download_source_sha256", "download_version",
             },
         )
     elif args.command == "admin-nfc-reset":
