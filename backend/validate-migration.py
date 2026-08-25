@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+import control
+
+
+CORE_TABLES = (
+    "accounts",
+    "devices",
+    "activation_codes",
+    "usage_hourly",
+    "usage_monthly",
+    "domain_observations",
+)
+ADMIN_PRIMARY = {"admin_salt", "admin_hash", "admin_version"}
+ADMIN_STEPUP = {"admin_stepup_salt", "admin_stepup_hash"}
+
+
+class ValidationError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ValidationError(message)
+
+
+def quote_identifier(value):
+    return '"' + value.replace('"', '""') + '"'
+
+
+def user_tables(db):
+    return [
+        row[0]
+        for row in db.execute(
+            """SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name"""
+        )
+    ]
+
+
+def table_columns(db, table):
+    return sorted(row[1] for row in db.execute(
+        f"PRAGMA table_info({quote_identifier(table)})"
+    ))
+
+
+def encode_cell(value):
+    if value is None:
+        return ["null"]
+    if isinstance(value, int):
+        return ["integer", str(value)]
+    if isinstance(value, float):
+        return ["real", value.hex()]
+    if isinstance(value, str):
+        return ["text", value]
+    if isinstance(value, bytes):
+        return ["blob", value.hex()]
+    raise ValidationError("unsupported SQLite value type")
+
+
+def row_digest(db, table, columns, where=None):
+    require(columns, f"no preserved columns in {table}")
+    selected = ", ".join(quote_identifier(column) for column in columns)
+    ordered = ", ".join(quote_identifier(column) for column in columns)
+    sql = f"SELECT {selected} FROM {quote_identifier(table)}"
+    if where:
+        sql += f" WHERE {where}"
+    sql += f" ORDER BY {ordered}"
+    digest = hashlib.sha256()
+    digest.update(json.dumps([table, columns], separators=(",", ":")).encode())
+    for row in db.execute(sql):
+        encoded = json.dumps(
+            [encode_cell(value) for value in row],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def digest_parts(parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        encoded = json.dumps(part, separators=(",", ":")).encode()
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def count_rows(db, table):
+    return db.execute(f"SELECT count(*) FROM {quote_identifier(table)}").fetchone()[0]
+
+
+def meta_rows(db):
+    if "meta" not in user_tables(db):
+        return {}
+    return dict(db.execute("SELECT key, value FROM meta"))
+
+
+def decode_record(value, length):
+    require(isinstance(value, str), "invalid administrator credential metadata")
+    try:
+        decoded = base64.b64decode(value, altchars=b"-_", validate=True)
+    except (ValueError, UnicodeError):
+        raise ValidationError("invalid administrator credential metadata") from None
+    require(len(decoded) == length, "invalid administrator credential metadata")
+
+
+def validate_admin_meta(values, required):
+    primary = ADMIN_PRIMARY.intersection(values)
+    require(not primary or primary == ADMIN_PRIMARY, "partial administrator metadata")
+    require(not required or primary == ADMIN_PRIMARY, "administrator metadata is missing")
+    if primary:
+        decode_record(values["admin_salt"], 16)
+        decode_record(values["admin_hash"], 32)
+        try:
+            version = int(values["admin_version"])
+        except (TypeError, ValueError):
+            raise ValidationError("invalid administrator credential metadata") from None
+        require(version > 0, "invalid administrator credential metadata")
+    stepup = ADMIN_STEPUP.intersection(values)
+    require(not stepup or stepup == ADMIN_STEPUP, "partial administrator step-up metadata")
+    if stepup:
+        decode_record(values["admin_stepup_salt"], 16)
+        decode_record(values["admin_stepup_hash"], 32)
+    if "admin_nfc_hash" in values:
+        decode_record(values["admin_nfc_hash"], 32)
+    return bool(primary)
+
+
+def check_integrity(db, stage):
+    require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+            f"{stage} integrity check failed")
+    require(not db.execute("PRAGMA foreign_key_check").fetchone(),
+            f"{stage} foreign key check failed")
+
+
+def usage_totals(db):
+    result = {}
+    tables = set(user_tables(db))
+    for table, columns in (
+        ("usage_hourly", ("tx", "rx", "online_seconds")),
+        ("usage_monthly", ("tx", "rx")),
+        ("domain_observations", ("observed_seconds",)),
+    ):
+        available = set(table_columns(db, table)) if table in tables else set()
+        for column in columns:
+            result[f"{table}.{column}"] = 0
+            if column in available:
+                result[f"{table}.{column}"] = sum(
+                    row[0] for row in db.execute(
+                        f"SELECT {quote_identifier(column)} FROM {quote_identifier(table)}"
+                    )
+                )
+    return result
+
+
+def activation_state(db):
+    if "activation_codes" not in user_tables(db):
+        return {"total": 0, "unused": 0, "used": 0, "linked_account": 0,
+                "linked_device": 0}
+    columns = set(table_columns(db, "activation_codes"))
+    expressions = ["count(*)"]
+    for column in ("used_at", "account_id", "device_id"):
+        if column in columns:
+            expressions.append(f"coalesce(sum({quote_identifier(column)} IS NOT NULL), 0)")
+        else:
+            expressions.append("0")
+    total, used, linked_account, linked_device = db.execute(
+        f"SELECT {', '.join(expressions)} FROM activation_codes"
+    ).fetchone()
+    return {
+        "total": total,
+        "unused": total - used,
+        "used": used,
+        "linked_account": linked_account,
+        "linked_device": linked_device,
+    }
+
+
+def preservation_plan(db, policy_already_applied):
+    plan = {}
+    for table in user_tables(db):
+        if table == "meta":
+            continue
+        columns = table_columns(db, table)
+        if not policy_already_applied and table in {"accounts", "activation_codes"}:
+            columns = [column for column in columns if column != "quota_bytes"]
+        plan[table] = columns
+    return plan
+
+
+def preserved_digest(db, plan, original_meta):
+    tables = set(user_tables(db))
+    parts = []
+    for table, columns in sorted(plan.items()):
+        require(table in tables, f"table disappeared during migration: {table}")
+        require(set(columns).issubset(table_columns(db, table)),
+                f"legacy columns disappeared from {table}")
+        parts.append([table, columns, count_rows(db, table), row_digest(db, table, columns)])
+    current_meta = meta_rows(db)
+    preserved_meta = {key: current_meta.get(key) for key in original_meta}
+    require(preserved_meta == original_meta, "existing metadata changed during migration")
+    parts.append(["meta", hashlib.sha256(json.dumps(
+        sorted(original_meta.items()), separators=(",", ":")
+    ).encode()).hexdigest()])
+    return digest_parts(parts)
+
+
+def database_digest(db):
+    schema = list(db.execute(
+        """SELECT type, name, tbl_name, sql FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%'
+             ORDER BY type, name"""
+    ))
+    parts = [["schema", schema]]
+    for table in user_tables(db):
+        columns = table_columns(db, table)
+        parts.append([table, columns, count_rows(db, table), row_digest(db, table, columns)])
+    return digest_parts(parts)
+
+
+def verify_quota_policy(db):
+    owner = db.execute(
+        "SELECT count(*) FROM accounts WHERE name = ? AND tag = ? AND quota_bytes = ?",
+        (*control.OWNER_ACCOUNT, control.OWNER_QUOTA_BYTES),
+    ).fetchone()[0]
+    others = db.execute(
+        """SELECT count(*) FROM accounts
+             WHERE NOT (name = ? AND tag = ?) AND quota_bytes = ?""",
+        (*control.OWNER_ACCOUNT, control.DEFAULT_QUOTA_BYTES),
+    ).fetchone()[0]
+    account_count = count_rows(db, "accounts")
+    require(owner == 1, "owner quota is not 2 TB")
+    require(others == account_count - 1, "a non-owner quota is not 200 GB")
+    unused_codes = db.execute(
+        "SELECT count(*) FROM activation_codes WHERE used_at IS NULL"
+    ).fetchone()[0]
+    valid_unused_codes = db.execute(
+        """SELECT count(*) FROM activation_codes
+             WHERE used_at IS NULL AND quota_bytes = ?""",
+        (control.DEFAULT_QUOTA_BYTES,),
+    ).fetchone()[0]
+    require(valid_unused_codes == unused_codes,
+            "an unused activation code quota is not 200 GB")
+    require("quota_policy_200gb_v1" in meta_rows(db), "quota policy marker is missing")
+    return {"owner": owner, "others": others, "unused_codes": unused_codes}
+
+
+def validate(source_path):
+    source_path = os.path.abspath(source_path)
+    require(os.path.isfile(source_path), "source database does not exist")
+    with tempfile.TemporaryDirectory() as temporary:
+        migrated_path = os.path.join(temporary, "control.db")
+        uri = Path(source_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source, closing(
+            sqlite3.connect(migrated_path)
+        ) as target:
+            check_integrity(source, "source")
+            source.backup(target)
+        with closing(sqlite3.connect(migrated_path)) as before:
+            check_integrity(before, "backup")
+            tables = set(user_tables(before))
+            require({"accounts", "devices", "activation_codes"}.issubset(tables),
+                    "source database is missing core tables")
+            original_meta = meta_rows(before)
+            admin_existed = validate_admin_meta(original_meta, False)
+            policy_existed = "quota_policy_200gb_v1" in original_meta
+            plan = preservation_plan(before, policy_existed)
+            before_digest = preserved_digest(before, plan, original_meta)
+            counts = {
+                table: count_rows(before, table) if table in tables else 0
+                for table in CORE_TABLES
+            }
+            before_activation = activation_state(before)
+            before_usage = usage_totals(before)
+            used_code_quota_digest = None
+            if not policy_existed and "quota_bytes" in table_columns(before, "activation_codes"):
+                used_code_quota_digest = row_digest(
+                    before, "activation_codes", ["code_hash", "quota_bytes"],
+                    "used_at IS NOT NULL",
+                )
+
+        generated_password = control.init_db(migrated_path)
+        require((generated_password is None) == admin_existed,
+                "administrator initialization state is inconsistent")
+        generated_password = None
+        with closing(sqlite3.connect(migrated_path)) as after:
+            check_integrity(after, "migrated")
+            migrated_tables = set(user_tables(after))
+            require(preserved_digest(after, plan, original_meta) == before_digest,
+                    "legacy rows or columns changed during migration")
+            for table, count in counts.items():
+                require(table in migrated_tables,
+                        f"core table is missing after migration: {table}")
+                require(count_rows(after, table) == count,
+                        f"row count changed in {table}")
+            require(activation_state(after) == before_activation,
+                    "activation code state changed during migration")
+            require(usage_totals(after) == before_usage,
+                    "usage totals changed during migration")
+            if used_code_quota_digest is not None:
+                require(row_digest(
+                    after, "activation_codes", ["code_hash", "quota_bytes"],
+                    "used_at IS NOT NULL",
+                ) == used_code_quota_digest, "a used activation code quota changed")
+            validate_admin_meta(meta_rows(after), True)
+            quota = verify_quota_policy(after)
+            first_digest = database_digest(after)
+
+        require(control.init_db(migrated_path) is None,
+                "second initialization created new administrator credentials")
+        with closing(sqlite3.connect(migrated_path)) as second:
+            check_integrity(second, "second initialization")
+            require(database_digest(second) == first_digest,
+                    "second initialization was not idempotent")
+
+        return {
+            "activation_codes": before_activation,
+            "admin_meta": "preserved" if admin_existed else "created-in-temporary-copy",
+            "counts": counts,
+            "digests": {"preserved": before_digest, "post_init": first_digest},
+            "integrity": "ok",
+            "quota_policy": quota,
+            "usage_totals": before_usage,
+            "idempotent": True,
+        }
+
+
+def self_test():
+    with tempfile.TemporaryDirectory() as temporary:
+        path = os.path.join(temporary, "fixture.db")
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(
+                """PRAGMA foreign_keys=ON;
+                CREATE TABLE accounts (
+                  id INTEGER PRIMARY KEY, name TEXT NOT NULL, tag TEXT NOT NULL UNIQUE,
+                  quota_bytes INTEGER NOT NULL, enabled INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                  expires_at INTEGER, bonus_period_start INTEGER, bonus_bytes INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE devices (
+                  id TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
+                  platform TEXT NOT NULL, credential_hash BLOB NOT NULL UNIQUE,
+                  enabled INTEGER NOT NULL, activated_at INTEGER NOT NULL, last_seen_at INTEGER);
+                CREATE TABLE activation_codes (
+                  code_hash BLOB PRIMARY KEY, account_id INTEGER REFERENCES accounts(id),
+                  quota_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                  used_at INTEGER, device_id TEXT REFERENCES devices(id));
+                CREATE TABLE usage_hourly (
+                  device_id TEXT NOT NULL REFERENCES devices(id), hour INTEGER NOT NULL,
+                  tx INTEGER NOT NULL, rx INTEGER NOT NULL, online_seconds INTEGER NOT NULL,
+                  PRIMARY KEY (device_id, hour));
+                CREATE TABLE usage_monthly (
+                  account_id INTEGER NOT NULL REFERENCES accounts(id), period_start INTEGER NOT NULL,
+                  tx INTEGER NOT NULL, rx INTEGER NOT NULL, PRIMARY KEY (account_id, period_start));
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
+            )
+            db.executemany(
+                "INSERT INTO accounts VALUES (?, ?, ?, ?, 1, 1, NULL, NULL, 0)",
+                ((1, "sammod", "6738", 1), (2, "alice", "0001", 2)),
+            )
+            db.execute("INSERT INTO devices VALUES ('device-1', 2, 'android', ?, 1, 1, 2)",
+                       (bytes([1]) * 32,))
+            db.executemany(
+                "INSERT INTO activation_codes VALUES (?, 2, ?, 99, ?, ?)",
+                ((bytes([2]) * 32, 3, None, None),
+                 (bytes([3]) * 32, 4, 5, "device-1")),
+            )
+            db.execute("INSERT INTO usage_hourly VALUES ('device-1', 0, 10, 20, 30)")
+            db.execute("INSERT INTO usage_monthly VALUES (2, 0, 10, 20)")
+            db.executemany(
+                "INSERT INTO meta VALUES (?, ?)",
+                (("admin_salt", base64.urlsafe_b64encode(bytes(16)).decode()),
+                 ("admin_hash", base64.urlsafe_b64encode(bytes(32)).decode()),
+                 ("admin_version", "1")),
+            )
+            db.commit()
+        source_digest = hashlib.sha256(Path(path).read_bytes()).digest()
+        result = validate(path)
+        assert hashlib.sha256(Path(path).read_bytes()).digest() == source_digest
+        assert result["counts"] == {
+            "accounts": 2, "devices": 1, "activation_codes": 2,
+            "usage_hourly": 1, "usage_monthly": 1, "domain_observations": 0,
+        }
+        assert result["activation_codes"] == {
+            "total": 2, "unused": 1, "used": 1,
+            "linked_account": 2, "linked_device": 1,
+        }
+        assert result["quota_policy"] == {"owner": 1, "others": 1, "unused_codes": 1}
+        assert result["idempotent"] is True
+    print("self-test: OK")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Validate a control database migration on a temporary copy."
+    )
+    parser.add_argument("source", nargs="?", help="stopped source SQLite database")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        require(args.source is None, "source is not accepted with --self-test")
+        self_test()
+        return
+    require(args.source is not None, "source database is required")
+    print(json.dumps(validate(args.source), sort_keys=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValidationError, sqlite3.Error, ValueError) as error:
+        raise SystemExit(f"migration validation failed: {error}") from None
