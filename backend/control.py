@@ -35,6 +35,7 @@ DEFAULT_QUOTA_BYTES = 200 * 1024 ** 3
 OWNER_QUOTA_BYTES = 2 * 1024 ** 4
 OWNER_ACCOUNT = ("sammod", "6738")
 ACCOUNT_TERM_SECONDS = 30 * 86400
+PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(2)
 ADMIN_USERNAME = "samwangafk"
 ADMIN_SESSION_SECONDS = 8 * 3600
 ADMIN_FAILURE_WINDOW = 15 * 60
@@ -47,8 +48,6 @@ THIRD_PARTY_PORT = 17744
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
 SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -58,8 +57,36 @@ CREATE TABLE IF NOT EXISTS accounts (
   created_at INTEGER NOT NULL,
   expires_at INTEGER,
   bonus_period_start INTEGER,
-  bonus_bytes INTEGER NOT NULL DEFAULT 0 CHECK (bonus_bytes >= 0)
+  bonus_bytes INTEGER NOT NULL DEFAULT 0 CHECK (bonus_bytes >= 0),
+  password_salt BLOB,
+  password_hash BLOB,
+  password_set_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  server_host TEXT NOT NULL,
+  port_start INTEGER NOT NULL CHECK (port_start BETWEEN 1 AND 65535),
+  port_end INTEGER NOT NULL CHECK (port_end BETWEEN port_start AND 65535),
+  sni TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 100 CHECK (priority >= 0),
+  active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  config_version INTEGER NOT NULL DEFAULT 1 CHECK (config_version > 0),
+  key_ref TEXT NOT NULL UNIQUE,
+  probe_credential_hash BLOB CHECK (
+    probe_credential_hash IS NULL OR length(probe_credential_hash) = 32
+  ),
+  probe_device_id TEXT,
+  last_seen_at INTEGER,
+  health_status TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (health_status IN ('unknown', 'ok', 'degraded', 'down')),
+  health_json TEXT,
+  CHECK (active <= enabled),
+  CHECK ((probe_credential_hash IS NULL) = (probe_device_id IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS nodes_one_active
+  ON nodes(active) WHERE active = 1;
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -67,8 +94,13 @@ CREATE TABLE IF NOT EXISTS devices (
   credential_hash BLOB NOT NULL UNIQUE,
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   activated_at INTEGER NOT NULL,
-  last_seen_at INTEGER
+  last_seen_at INTEGER,
+  client_version TEXT,
+  last_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+  last_profile_at INTEGER
 );
+CREATE UNIQUE INDEX IF NOT EXISTS devices_id_account_id
+  ON devices(id, account_id);
 CREATE TABLE IF NOT EXISTS activation_codes (
   code_hash BLOB PRIMARY KEY,
   account_id INTEGER REFERENCES accounts(id),
@@ -105,6 +137,39 @@ CREATE TABLE IF NOT EXISTS domain_observations (
 );
 CREATE INDEX IF NOT EXISTS domain_observations_bucket_start
   ON domain_observations(bucket_start);
+CREATE TABLE IF NOT EXISTS account_sessions (
+  token_hash BLOB PRIMARY KEY CHECK (length(token_hash) = 32),
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  device_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+  FOREIGN KEY (device_id, account_id)
+    REFERENCES devices(id, account_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS account_sessions_account_id
+  ON account_sessions(account_id);
+CREATE TABLE IF NOT EXISTS migration_codes (
+  code_hash BLOB PRIMARY KEY CHECK (length(code_hash) = 32),
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS migration_codes_unused_account
+  ON migration_codes(account_id) WHERE used_at IS NULL;
+CREATE TABLE IF NOT EXISTS node_events (
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  body_hash BLOB NOT NULL CHECK (length(body_hash) = 32),
+  received_at INTEGER NOT NULL,
+  response_status INTEGER NOT NULL,
+  response_body BLOB NOT NULL,
+  PRIMARY KEY (node_id, instance_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS node_events_received_at
+  ON node_events(received_at);
 """
 
 
@@ -189,8 +254,14 @@ def apply_quota_policy(db):
         raise
 
 
-def ensure_current_schema(db):
-    db.executescript(SCHEMA)
+def execute_schema(db):
+    for statement in SCHEMA.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
+def apply_current_schema(db):
+    execute_schema(db)
     account_columns = table_columns(db, "accounts")
     additions = {
         "expires_at": "ALTER TABLE accounts ADD COLUMN expires_at INTEGER",
@@ -199,16 +270,42 @@ def ensure_current_schema(db):
             "ALTER TABLE accounts ADD COLUMN bonus_bytes INTEGER NOT NULL DEFAULT 0 "
             "CHECK (bonus_bytes >= 0)"
         ),
+        "password_salt": "ALTER TABLE accounts ADD COLUMN password_salt BLOB",
+        "password_hash": "ALTER TABLE accounts ADD COLUMN password_hash BLOB",
+        "password_set_at": "ALTER TABLE accounts ADD COLUMN password_set_at INTEGER",
     }
     for name, statement in additions.items():
         if name not in account_columns:
             db.execute(statement)
-    db.executescript(SCHEMA)
+    device_columns = table_columns(db, "devices")
+    device_additions = {
+        "client_version": "ALTER TABLE devices ADD COLUMN client_version TEXT",
+        "last_node_id": (
+            "ALTER TABLE devices ADD COLUMN last_node_id TEXT "
+            "REFERENCES nodes(id) ON DELETE SET NULL"
+        ),
+        "last_profile_at": "ALTER TABLE devices ADD COLUMN last_profile_at INTEGER",
+    }
+    for name, statement in device_additions.items():
+        if name not in device_columns:
+            db.execute(statement)
+
+
+def ensure_current_schema(db):
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        apply_current_schema(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def migrate_db(path):
     db = db_connect(path)
     try:
+        db.execute("PRAGMA journal_mode=WAL")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
             ensure_current_schema(db)
             require_valid_foreign_keys(db)
@@ -269,10 +366,10 @@ def migrate_db(path):
             )
         db.execute("DROP TABLE activation_codes")
         db.execute("ALTER TABLE activation_codes_new RENAME TO activation_codes")
+        apply_current_schema(db)
         require_valid_foreign_keys(db)
         db.commit()
         db.execute("PRAGMA foreign_keys=ON")
-        ensure_current_schema(db)
         require_valid_foreign_keys(db)
         apply_quota_policy(db)
     except Exception:
@@ -289,10 +386,22 @@ def init_db(path):
     return ensure_admin_credentials(path)
 
 
+def password_digest(password, salt):
+    with PASSWORD_HASH_SLOTS:
+        return hashlib.scrypt(
+            password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32
+        )
+
+
 def admin_digest(password, salt):
-    return hashlib.scrypt(
-        password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32
-    )
+    return password_digest(password, salt)
+
+
+def password_record(password):
+    if not isinstance(password, str) or not 1 <= len(password) <= 1024:
+        raise ValueError("invalid password")
+    salt = secrets.token_bytes(16)
+    return salt, password_digest(password, salt)
 
 
 def store_admin_password(db, password):
@@ -368,6 +477,83 @@ def verify_admin_password(db_path, username, password):
     if username != ADMIN_USERNAME or not hmac.compare_digest(candidate, expected):
         return None
     return parsed_version
+
+
+def account_set_password(
+    db_path, account_id, password, timestamp=None, only_if_unset=False
+):
+    timestamp = now_ts() if timestamp is None else timestamp
+    salt, digest = password_record(password)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            condition = (
+                " AND password_salt IS NULL AND password_hash IS NULL "
+                "AND password_set_at IS NULL"
+                if only_if_unset
+                else ""
+            )
+            changed = db.execute(
+                f"""UPDATE accounts
+                       SET password_salt = ?, password_hash = ?, password_set_at = ?
+                     WHERE id = ?{condition}""",
+                (salt, digest, timestamp, account_id),
+            ).rowcount
+            if changed != 1:
+                if db.execute(
+                    "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
+                ).fetchone():
+                    raise ActivationError("password already set")
+                raise ActivationError("account not found")
+            db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
+            db.execute(
+                "DELETE FROM migration_codes WHERE account_id = ? AND used_at IS NULL",
+                (account_id,),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+
+def account_password_reset(db_path, account_id, timestamp=None):
+    password = secrets.token_urlsafe(18)
+    account_set_password(db_path, account_id, password, timestamp)
+    return password
+
+
+def verify_account_password(db_path, name, tag, password):
+    if (
+        not isinstance(name, str)
+        or not isinstance(tag, str)
+        or not isinstance(password, str)
+        or not 1 <= len(password) <= 1024
+    ):
+        return None
+    with closing(db_connect(db_path)) as db:
+        row = db.execute(
+            """SELECT id, enabled, password_salt, password_hash
+                 FROM accounts WHERE name = ? AND tag = ?""",
+            (name, tag),
+        ).fetchone()
+    valid_record = False
+    try:
+        salt = bytes(row["password_salt"])
+        expected = bytes(row["password_hash"])
+        valid_record = len(salt) == 16 and len(expected) == 32
+    except (KeyError, TypeError):
+        salt = bytes(16)
+        expected = bytes(32)
+    candidate = password_digest(password, salt)
+    matches = hmac.compare_digest(candidate, expected)
+    if (
+        not row
+        or not row["enabled"]
+        or not valid_record
+        or not matches
+    ):
+        return None
+    return row["id"]
 
 
 def load_config(path):
@@ -2423,6 +2609,9 @@ def self_test():
             "INSERT INTO devices VALUES ('legacy_device_01', 1, 'shadowrocket', ?, 1, 1, NULL)",
             (secret_hash(legacy_credential),),
         )
+        legacy.execute(
+            "INSERT INTO usage_hourly VALUES ('legacy_device_01', 0, 3, 4, 5)"
+        )
         legacy.commit()
         corrupt_legacy_path = os.path.join(tmp, "corrupt-legacy.db")
         corrupt_legacy = sqlite3.connect(corrupt_legacy_path)
@@ -2438,10 +2627,35 @@ def self_test():
         assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
         with closing(db_connect(legacy_path)) as db:
             account = db.execute(
-                "SELECT id, tag, quota_bytes, expires_at, bonus_period_start, bonus_bytes FROM accounts"
+                """SELECT id, tag, quota_bytes, expires_at, bonus_period_start,
+                          bonus_bytes, password_salt, password_hash, password_set_at
+                     FROM accounts"""
             ).fetchone()
-            assert tuple(account) == (1, "0000", DEFAULT_QUOTA_BYTES, None, None, 0)
+            assert tuple(account) == (
+                1, "0000", DEFAULT_QUOTA_BYTES, None, None, 0, None, None, None
+            )
             assert "quota_bytes" in table_columns(db, "activation_codes")
+            assert {
+                "client_version", "last_node_id", "last_profile_at"
+            }.issubset(table_columns(db, "devices"))
+            assert bytes(db.execute(
+                "SELECT credential_hash FROM devices WHERE id = 'legacy_device_01'"
+            ).fetchone()[0]) == secret_hash(legacy_credential)
+            assert tuple(db.execute(
+                "SELECT tx, rx, online_seconds FROM usage_hourly"
+            ).fetchone()) == (3, 4, 5)
+            assert {"account_sessions", "migration_codes", "nodes", "node_events"}.issubset({
+                row["name"] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            })
+        migrate_db(legacy_path)
+        migrate_db(legacy_path)
+        assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
+        with closing(db_connect(legacy_path)) as db:
+            assert tuple(db.execute(
+                "SELECT tx, rx, online_seconds FROM usage_hourly"
+            ).fetchone()) == (3, 4, 5)
         try:
             migrate_db(corrupt_legacy_path)
             raise AssertionError("corrupt legacy database was migrated")
@@ -2478,6 +2692,12 @@ def self_test():
                 "INSERT INTO devices VALUES ('partial_device_01', 7, 'ios', ?, 1, 1, NULL)",
                 (secret_hash(partial_credential),),
             )
+            atomic_failure_path = os.path.join(tmp, "atomic-failure.db")
+            atomic_failure = sqlite3.connect(atomic_failure_path)
+            db.backup(atomic_failure)
+            atomic_failure.execute("CREATE TABLE node_events (invalid INTEGER)")
+            atomic_failure.commit()
+            atomic_failure.close()
             corrupt_modern_path = os.path.join(tmp, "corrupt-modern.db")
             corrupt_modern = sqlite3.connect(corrupt_modern_path)
             db.backup(corrupt_modern)
@@ -2492,9 +2712,20 @@ def self_test():
         assert authenticate(partial_path, partial_credential, 2) == "partial_device_01"
         with closing(db_connect(partial_path)) as db:
             account = db.execute(
-                "SELECT id, quota_bytes, expires_at, bonus_period_start, bonus_bytes FROM accounts"
+                """SELECT id, quota_bytes, expires_at, bonus_period_start, bonus_bytes,
+                          password_salt, password_hash, password_set_at FROM accounts"""
             ).fetchone()
-            assert tuple(account) == (7, OWNER_QUOTA_BYTES, None, None, 0)
+            assert tuple(account) == (
+                7, OWNER_QUOTA_BYTES, None, None, 0, None, None, None
+            )
+            assert bytes(db.execute(
+                "SELECT credential_hash FROM devices WHERE id = 'partial_device_01'"
+            ).fetchone()[0]) == secret_hash(partial_credential)
+            assert {"account_sessions", "migration_codes", "nodes", "node_events"}.issubset({
+                row["name"] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            })
             assert not db.execute("PRAGMA foreign_key_check").fetchone()
         try:
             migrate_db(corrupt_modern_path)
@@ -2504,7 +2735,22 @@ def self_test():
         with closing(db_connect(corrupt_modern_path)) as db:
             assert "expires_at" not in table_columns(db, "accounts")
             assert not db.execute(
+                """SELECT 1 FROM sqlite_master
+                     WHERE type = 'table' AND name = 'account_sessions'"""
+            ).fetchone()
+            assert not db.execute(
                 "SELECT 1 FROM meta WHERE key = 'quota_policy_200gb_v1'"
+            ).fetchone()
+        try:
+            migrate_db(atomic_failure_path)
+            raise AssertionError("partial schema migration committed")
+        except sqlite3.OperationalError:
+            pass
+        with closing(db_connect(atomic_failure_path)) as db:
+            assert "expires_at" not in table_columns(db, "accounts")
+            assert table_columns(db, "node_events") == {"invalid"}
+            assert not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
             ).fetchone()
 
         policy_path = os.path.join(tmp, "policy.db")
@@ -2832,9 +3078,10 @@ def self_test():
         assert first == activate(db_path, master, cfg, request, 1_002)
         credential = first["connection"]["auth"]
         with closing(db_connect(db_path)) as db:
-            alice_id = db.execute(
-                "SELECT id FROM accounts WHERE name = 'alice'"
-            ).fetchone()["id"]
+            alice = db.execute(
+                "SELECT id, tag FROM accounts WHERE name = 'alice'"
+            ).fetchone()
+            alice_id, alice_tag = alice["id"], alice["tag"]
             assert db.execute(
                 "SELECT expires_at FROM accounts WHERE id = ?", (alice_id,)
             ).fetchone()["expires_at"] == 1_001 + ACCOUNT_TERM_SECONDS
@@ -2843,6 +3090,130 @@ def self_test():
         assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
         assert authenticate(db_path, credential, 1_003) == request["device_id"]
         assert profile(db_path, credential, 1_004)["account"] == first["account"]
+        session_hash = secret_hash("alice-api-session")
+        unused_migration_hash = secret_hash("alice-unused-migration")
+        used_migration_hash = secret_hash("alice-used-migration")
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "INSERT INTO account_sessions VALUES (?, ?, ?, ?, ?)",
+                (session_hash, alice_id, request["device_id"], 1_000, 2_000),
+            )
+            db.execute(
+                "INSERT INTO migration_codes VALUES (?, ?, ?, NULL)",
+                (unused_migration_hash, alice_id, 2_000),
+            )
+            db.execute(
+                "INSERT INTO migration_codes VALUES (?, ?, ?, ?)",
+                (used_migration_hash, alice_id, 2_000, 1_001),
+            )
+        account_set_password(db_path, alice_id, "first-password", 1_010, True)
+        assert verify_account_password(
+            db_path, "alice", alice_tag, "first-password"
+        ) == alice_id
+        assert verify_account_password(db_path, "alice", alice_tag, "wrong") is None
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM account_sessions WHERE account_id = ?", (alice_id,)
+            ).fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM migration_codes WHERE code_hash = ?",
+                (unused_migration_hash,),
+            ).fetchone()
+            assert db.execute(
+                "SELECT used_at FROM migration_codes WHERE code_hash = ?",
+                (used_migration_hash,),
+            ).fetchone()["used_at"] == 1_001
+            assert db.execute(
+                "SELECT 1 FROM activation_codes WHERE code_hash = ?", (secret_hash(code),)
+            ).fetchone()
+        assert authenticate(db_path, credential, 1_011) == request["device_id"]
+        reset_password = account_password_reset(db_path, alice_id, 1_012)
+        assert len(reset_password) == 24
+        assert verify_account_password(
+            db_path, "alice", alice_tag, "first-password"
+        ) is None
+        assert verify_account_password(
+            db_path, "alice", alice_tag, reset_password
+        ) == alice_id
+
+        account_add(db_path, "password-race", timestamp=1_020)
+        with closing(db_connect(db_path)) as db:
+            password_race_account = db.execute(
+                "SELECT id, tag FROM accounts WHERE name = 'password-race'"
+            ).fetchone()
+            try:
+                db.execute(
+                    "INSERT INTO account_sessions VALUES (?, ?, ?, ?, ?)",
+                    (
+                        secret_hash("cross-account-session"),
+                        password_race_account["id"],
+                        request["device_id"],
+                        1_000,
+                        2_000,
+                    ),
+                )
+                raise AssertionError("cross-account session accepted")
+            except sqlite3.IntegrityError:
+                pass
+        password_barrier = threading.Barrier(2)
+        password_results = []
+
+        def set_racing_password(value):
+            password_barrier.wait()
+            try:
+                account_set_password(
+                    db_path, password_race_account["id"], value, 1_021, True
+                )
+                password_results.append(value)
+            except ActivationError:
+                pass
+
+        password_threads = [
+            threading.Thread(target=set_racing_password, args=(value,))
+            for value in ("race-password-a", "race-password-b")
+        ]
+        for thread in password_threads:
+            thread.start()
+        for thread in password_threads:
+            thread.join()
+        assert len(password_results) == 1
+        assert sum(
+            verify_account_password(
+                db_path, "password-race", password_race_account["tag"], value
+            ) is not None
+            for value in ("race-password-a", "race-password-b")
+        ) == 1
+
+        original_scrypt = hashlib.scrypt
+        scrypt_lock = threading.Lock()
+        scrypt_barrier = threading.Barrier(4)
+        scrypt_active = 0
+        scrypt_peak = 0
+
+        def measured_scrypt(_password, **kwargs):
+            nonlocal scrypt_active, scrypt_peak
+            with scrypt_lock:
+                scrypt_active += 1
+                scrypt_peak = max(scrypt_peak, scrypt_active)
+            time.sleep(0.05)
+            with scrypt_lock:
+                scrypt_active -= 1
+            return bytes(kwargs["dklen"])
+
+        def measure_scrypt():
+            scrypt_barrier.wait()
+            password_digest("test", bytes(16))
+
+        hashlib.scrypt = measured_scrypt
+        try:
+            scrypt_threads = [threading.Thread(target=measure_scrypt) for _ in range(4)]
+            for thread in scrypt_threads:
+                thread.start()
+            for thread in scrypt_threads:
+                thread.join()
+        finally:
+            hashlib.scrypt = original_scrypt
+        assert scrypt_peak == 2
         encoded_uri = hysteria_uri(
             {**cfg, "server": "192.0.2.1:10000-10010", "sni": "tls.example"},
             "a:b /?",
