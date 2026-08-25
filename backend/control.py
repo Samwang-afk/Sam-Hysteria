@@ -60,6 +60,8 @@ NODE_HEARTBEAT_FRESH_SECONDS = 45
 THIRD_PARTY_PORT = 17744
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
+LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"
+LEGACY_STATS_DISCARD_META = "legacy_stats_discard_token_v1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
@@ -1960,6 +1962,10 @@ class NodeRuntimeState:
                     "devices": devices,
                 }
 
+    def clear_connections(self, node_id):
+        with self.lock:
+            self.connections.pop(node_id, None)
+
     def account_hostnames(self, node_id, device_ids, timestamp):
         with self.lock:
             current = self.connections.get(node_id)
@@ -2196,7 +2202,9 @@ def _record_domain_event(db, bucket_start, observations, timestamp):
                        (account_id, bucket_start, hostname, observed_seconds)
                      VALUES (?, ?, ?, ?)
                      ON CONFLICT(account_id, bucket_start, hostname) DO UPDATE SET
-                       observed_seconds = observed_seconds + excluded.observed_seconds""",
+                       observed_seconds = MIN(
+                         300, observed_seconds + excluded.observed_seconds
+                       )""",
                 (account_id, bucket_start, hostname, hostnames[hostname]),
             )
         stored += len(selected)
@@ -2274,7 +2282,12 @@ def validate_heartbeat(data, timestamp):
             for value in (data["last_sync_at"], data["last_report_at"])
         )
         or (data["mode"] == "shadow" and data["stats"]["ok"] is not None)
-        or not isinstance(data["connections"], dict)
+        or data["connections"] is not None
+        and (
+            not isinstance(data["connections"], dict)
+            or set(data["connections"]) != {"observed_at", "devices"}
+        )
+        or data["mode"] == "shadow" and data["connections"] is not None
     ):
         raise ValueError
     return data
@@ -2314,6 +2327,7 @@ def node_health_status(agent, probe, timestamp, config_version=None):
         or not bounded_int(agent["last_sync_at"], timestamp - 120, timestamp + 60)
         or config_version is not None
         and agent["cache_config_version"] != config_version
+        or agent["mode"] == "shadow"
         or agent["mode"] == "active" and (
             agent["stats_ok"] is not True
             or agent["last_report_at"] is None
@@ -2418,17 +2432,19 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         return 200, {"ok": True, "stored": stored}, None
     if path == "/internal/v1/heartbeat":
         heartbeat = validate_heartbeat(data, timestamp)
-        observed_at, devices = validate_connections_event(
-            {"observed_at": heartbeat["checked_at"], "devices": heartbeat["connections"]},
-            timestamp,
-            node["probe_device_id"],
-        )
-        known = {row["id"] for row in db.execute("SELECT id FROM devices")}
-        devices = {
-            device_id: hostnames
-            for device_id, hostnames in devices.items()
-            if device_id in known
-        }
+        observed_at, devices = heartbeat["checked_at"], None
+        if heartbeat["connections"] is not None:
+            observed_at, devices = validate_connections_event(
+                heartbeat["connections"],
+                timestamp,
+                node["probe_device_id"],
+            )
+            known = {row["id"] for row in db.execute("SELECT id FROM devices")}
+            devices = {
+                device_id: hostnames
+                for device_id, hostnames in devices.items()
+                if device_id in known
+            }
         try:
             existing = json.loads(node["health_json"] or "{}")
             probe = existing.get("probe") if isinstance(existing, dict) else None
@@ -2458,8 +2474,12 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
                  WHERE id = ?""",
             (timestamp, status, json.dumps(health, separators=(",", ":")), node_id),
         )
-        callback = lambda: runtime.update_connections(
-            node_id, observed_at, devices, timestamp
+        callback = (
+            (lambda: runtime.clear_connections(node_id))
+            if devices is None
+            else lambda: runtime.update_connections(
+                node_id, observed_at, devices, timestamp
+            )
         )
         return 200, {
             "ok": True,
@@ -2566,11 +2586,27 @@ def kick_clients(base_url, secret, device_ids):
 def stats_loop(cfg, stop_event):
     with open(cfg["stats_secret"], "r", encoding="utf-8") as f:
         secret = f.read().strip()
+    discard_path = cfg.get("legacy_stats_discard_path", LEGACY_STATS_DISCARD_PATH)
     while not stop_event.is_set():
         try:
+            discard_token = None
+            try:
+                with open(discard_path, "r", encoding="ascii") as marker:
+                    candidate = marker.read(65).strip()
+                if not re.fullmatch(r"[0-9a-f]{32}", candidate):
+                    raise ValueError("invalid legacy Stats discard token")
+                with closing(db_connect(cfg["db"])) as db:
+                    if meta_value(db, LEGACY_STATS_DISCARD_META) != candidate:
+                        discard_token = candidate
+            except FileNotFoundError:
+                pass
             online = fetch_json(cfg["stats_url"], "/online", secret)
             traffic = fetch_json(cfg["stats_url"], "/traffic?clear=1", secret)
-            if isinstance(traffic, dict) and isinstance(online, dict):
+            if isinstance(traffic, dict) and discard_token is not None:
+                with closing(db_connect(cfg["db"])) as db:
+                    set_meta(db, LEGACY_STATS_DISCARD_META, discard_token)
+                    db.commit()
+            elif isinstance(traffic, dict) and isinstance(online, dict):
                 over_quota = record_stats(cfg["db"], traffic, online)
                 if over_quota:
                     kick_clients(cfg["stats_url"], secret, over_quota)
@@ -5585,6 +5621,7 @@ def self_test():
         with open(stats_secret_path, "w", encoding="utf-8") as secret_file:
             secret_file.write("self-test-secret")
         kick_requests = []
+        stats_traffic_requests = []
         live_stream_payload = {
             "streams": [
                 {
@@ -5620,12 +5657,17 @@ def self_test():
                 self.end_headers()
 
             def do_GET(self):
-                allowed = (
-                    self.path == "/dump/streams"
-                    and self.headers.get("Authorization") == "self-test-secret"
-                )
-                body = json.dumps(live_stream_payload).encode("utf-8") if allowed else b""
-                self.send_response(200 if allowed else 403)
+                authorized = self.headers.get("Authorization") == "self-test-secret"
+                payload = None
+                if authorized and self.path == "/dump/streams":
+                    payload = live_stream_payload
+                elif authorized and self.path == "/online":
+                    payload = {request["device_id"]: 1}
+                elif authorized and self.path == "/traffic?clear=1":
+                    stats_traffic_requests.append(time.monotonic())
+                    payload = {request["device_id"]: {"tx": 321, "rx": 654}}
+                body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+                self.send_response(200 if payload is not None else 403)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -5636,6 +5678,58 @@ def self_test():
         stats_thread.start()
         cfg["stats_url"] = f"http://127.0.0.1:{stats_server.server_port}"
         cfg["stats_secret"] = stats_secret_path
+        discard_marker = os.path.join(tmp, "discard-next-stats")
+        cfg["legacy_stats_discard_path"] = discard_marker
+
+        def alice_billed_bytes():
+            with closing(db_connect(db_path)) as db:
+                return db.execute(
+                    "SELECT COALESCE(SUM(tx + rx), 0) FROM usage_monthly WHERE account_id = ?",
+                    (alice_id,),
+                ).fetchone()[0]
+
+        before_discard = alice_billed_bytes()
+        discard_token = "a" * 32
+        with open(discard_marker, "w", encoding="ascii") as marker:
+            marker.write(discard_token + "\n")
+        discard_stop = threading.Event()
+        discard_thread = threading.Thread(target=stats_loop, args=(cfg, discard_stop))
+        discard_thread.start()
+        for _ in range(100):
+            with closing(db_connect(db_path)) as db:
+                if meta_value(db, LEGACY_STATS_DISCARD_META) == discard_token:
+                    break
+            time.sleep(0.01)
+        discard_stop.set()
+        discard_thread.join(2)
+        with closing(db_connect(db_path)) as db:
+            assert meta_value(db, LEGACY_STATS_DISCARD_META) == discard_token
+        assert os.path.isfile(discard_marker)
+        assert len(stats_traffic_requests) == 1
+        assert alice_billed_bytes() == before_discard
+
+        record_stop = threading.Event()
+        record_thread = threading.Thread(target=stats_loop, args=(cfg, record_stop))
+        record_thread.start()
+        for _ in range(100):
+            if len(stats_traffic_requests) >= 2:
+                break
+            time.sleep(0.01)
+        record_stop.set()
+        record_thread.join(2)
+        assert len(stats_traffic_requests) == 2
+        assert alice_billed_bytes() == before_discard + 975
+
+        with open(discard_marker, "w", encoding="ascii") as marker:
+            marker.write("invalid\n")
+        invalid_stop = threading.Event()
+        invalid_thread = threading.Thread(target=stats_loop, args=(cfg, invalid_stop))
+        invalid_thread.start()
+        time.sleep(0.05)
+        invalid_stop.set()
+        invalid_thread.join(2)
+        assert len(stats_traffic_requests) == 2
+        os.unlink(discard_marker)
 
         deadline_handler = make_handler(cfg, master, True)
         deadline_handler.header_deadline_seconds = 0.25
@@ -6684,12 +6778,26 @@ def self_test():
             assert domain_response[0] == 200
             assert_signed(domain_response, domain_canonical, 6)
             assert node_http("/internal/v1/domains", domains, 6)[0][2] == domain_response[2]
+            split_domains = {
+                "bucket_start": bucket,
+                "observations": {
+                    central_device_1: {"api.example.com": 300},
+                },
+            }
+            assert node_http(
+                "/internal/v1/domains", split_domains, 0,
+                instance="domain_split_0001",
+            )[0][0] == 200
+            assert node_http(
+                "/internal/v1/auth/snapshot", {}, 2,
+                instance="domain_split_0001",
+            )[0][0] == 200
             with closing(db_connect(central_path)) as db:
                 assert [tuple(row) for row in db.execute(
                     """SELECT account_id, hostname, observed_seconds
                          FROM domain_observations ORDER BY account_id, hostname"""
                 )] == [
-                    (1, "api.example.com", 15),
+                    (1, "api.example.com", 300),
                     (2, "api.example.com", 20),
                     (2, "cdn.example.com", 7),
                 ]
@@ -6713,10 +6821,22 @@ def self_test():
                 "last_sync_at": heartbeat_time,
                 "last_report_at": heartbeat_time,
                 "connections": {
-                    central_device_1: ["API.Example.COM."],
-                    central_probe: ["probe.example.com"],
+                    "observed_at": heartbeat_time,
+                    "devices": {
+                        central_device_1: ["API.Example.COM."],
+                        central_probe: ["probe.example.com"],
+                    },
                 },
             }
+            invalid_shadow = {
+                **heartbeat,
+                "mode": "shadow",
+                "stats": {"ok": None},
+            }
+            assert node_http(
+                "/internal/v1/heartbeat", invalid_shadow, 0,
+                instance="shadow_invalid_01",
+            )[0][0] == 400
             heartbeat_response, heartbeat_canonical, _ = node_http(
                 "/internal/v1/heartbeat", heartbeat, 8
             )
@@ -6761,12 +6881,36 @@ def self_test():
             assert stale_cache["status"] == "degraded"
             assert stale_cache["cache_sync"] == "stale"
 
-            empty_heartbeat = {
-                **heartbeat, "checked_at": now_ts(), "connections": {},
-                "last_sync_at": now_ts(), "last_report_at": now_ts(),
+            unavailable_time = now_ts()
+            unavailable_heartbeat = {
+                **heartbeat,
+                "checked_at": unavailable_time,
+                "stats": {"ok": False},
+                "connections": None,
+                "last_sync_at": unavailable_time,
+                "last_report_at": unavailable_time,
             }
             assert node_http(
-                "/internal/v1/heartbeat", empty_heartbeat, 9
+                "/internal/v1/heartbeat", unavailable_heartbeat, 9
+            )[0][0] == 200
+            try:
+                current_account_connections(
+                    central_path, central_cfg, 1, central.runtime
+                )
+                raise AssertionError("unavailable current connections shown as empty")
+            except OSError:
+                pass
+
+            empty_time = now_ts()
+            empty_heartbeat = {
+                **heartbeat,
+                "checked_at": empty_time,
+                "connections": {"observed_at": empty_time, "devices": {}},
+                "last_sync_at": empty_time,
+                "last_report_at": empty_time,
+            }
+            assert node_http(
+                "/internal/v1/heartbeat", empty_heartbeat, 10
             )[0][0] == 200
             assert current_account_connections(
                 central_path, central_cfg, 1, central.runtime
@@ -6786,7 +6930,7 @@ def self_test():
                     (now_ts() - NODE_EVENT_RETENTION_SECONDS - 1, node_instance),
                 )
             assert node_http(
-                "/internal/v1/auth/snapshot", {}, 10
+                "/internal/v1/auth/snapshot", {}, 11
             )[0][0] == 200
             pruned_response, pruned_canonical, _ = node_http(
                 "/internal/v1/auth/snapshot", {}, 1
@@ -6821,10 +6965,10 @@ def self_test():
                 "online": {central_device_2: 1},
             }
             policy_response, policy_canonical, _ = node_http(
-                "/internal/v1/traffic", delayed_policy, 11
+                "/internal/v1/traffic", delayed_policy, 12
             )
             assert policy_response[0] == 200
-            assert_signed(policy_response, policy_canonical, 11)
+            assert_signed(policy_response, policy_canonical, 12)
             assert json.loads(policy_response[2])["blocked_device_ids"] == [
                 central_device_2
             ]
