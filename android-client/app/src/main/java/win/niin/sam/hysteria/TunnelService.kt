@@ -37,9 +37,11 @@ import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
+import kotlinx.coroutines.runBlocking
 import java.net.Inet6Address
 import java.security.KeyStore
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import io.nekohasekai.libbox.NetworkInterface as BoxNetworkInterface
 import java.net.NetworkInterface as JavaNetworkInterface
 
@@ -84,6 +86,8 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private var commandServer: CommandServer? = null
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val profileRefreshRunning = AtomicBoolean(false)
+    @Volatile private var connected = false
     @Volatile private var stopping = false
 
     override fun onCreate() {
@@ -114,33 +118,96 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun startTunnel() {
+        var failure = "VPN 启动失败，请重试"
         try {
-            val session = SessionStore(this).load() ?: error("需要重新激活")
-            val server = CommandServer(this, this)
-            server.start()
-            commandServer = server
-            server.startOrReloadService(SingBoxConfig.build(session.connection), OverrideOptions())
+            val store = SessionStore(this)
+            var session = store.load() ?: error("需要重新激活")
+            session = refreshSession(store, session)
+            val denied = sessionAccessError(session)
+            if (denied != null) {
+                failure = denied
+                error(denied)
+            }
+            try {
+                startCore(session)
+            } catch (firstError: Exception) {
+                closeCore()
+                val retry = refreshSession(store, session)
+                if (!hasNewConnection(session, retry)) throw firstError
+                session = retry
+                sessionAccessError(session)?.let {
+                    failure = it
+                    error(it)
+                }
+                startCore(session)
+            }
+            connected = true
             getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, notification("台湾 TW-04 · 已连接"))
+                .notify(
+                    NOTIFICATION_ID,
+                    notification("${session.connection.nodeId.ifEmpty { "当前节点" }} · 已连接"),
+                )
             TunnelRuntime.update(TunnelStatus.CONNECTED)
         } catch (_: Exception) {
             closeCore()
-            TunnelRuntime.update(TunnelStatus.STOPPED, "VPN 启动失败，请重试")
+            TunnelRuntime.update(TunnelStatus.STOPPED, failure)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun stopTunnel() {
+    private fun startCore(session: ClientSession) {
+        val server = CommandServer(this, this)
+        server.start()
+        commandServer = server
+        server.startOrReloadService(SingBoxConfig.build(session.connection), OverrideOptions())
+    }
+
+    private fun refreshSession(store: SessionStore, current: ClientSession): ClientSession {
+        val refreshed = runCatching {
+            runBlocking {
+                store.update { latest -> ControlApi.refresh(latest, store.deviceId()) }
+            }
+        }
+        return selectRefreshedSession(current, refreshed, store.load())
+    }
+
+    private fun refreshAfterNetworkChange() {
+        if (!connected || !profileRefreshRunning.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val store = SessionStore(this)
+                val current = store.load() ?: return@Thread
+                val refreshed = refreshSession(store, current)
+                sessionAccessError(refreshed)?.let {
+                    stopTunnel(it)
+                    return@Thread
+                }
+                if (hasNewConnection(current, refreshed)) {
+                    commandServer?.startOrReloadService(
+                        SingBoxConfig.build(refreshed.connection),
+                        OverrideOptions(),
+                    )
+                }
+            } catch (_: Exception) {
+                // Keep the running core and last committed session.
+            } finally {
+                profileRefreshRunning.set(false)
+            }
+        }, "vpn-profile-refresh").start()
+    }
+
+    private fun stopTunnel(error: String? = null) {
         if (stopping) return
         stopping = true
         closeCore()
-        TunnelRuntime.update(TunnelStatus.STOPPED)
+        TunnelRuntime.update(TunnelStatus.STOPPED, error)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun closeCore() {
+        connected = false
         runCatching { commandServer?.closeService() }
         fileDescriptor?.close()
         fileDescriptor = null
@@ -269,6 +336,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
             false,
         )
+        refreshAfterNetworkChange()
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
@@ -333,7 +401,33 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun includeAllNetworks(): Boolean = false
     override fun sendNotification(notification: Notification) = Unit
 
-    override fun serviceStop() = stopTunnel()
+    override fun serviceStop() {
+        if (stopping || !connected) return
+        connected = false
+        Thread({ recoverAfterCoreStop() }, "vpn-core-recover").start()
+    }
+
+    private fun recoverAfterCoreStop() {
+        try {
+            closeCore()
+            val store = SessionStore(this)
+            val current = store.load() ?: error("missing session")
+            val refreshed = refreshSession(store, current)
+            sessionAccessError(refreshed)?.let {
+                stopTunnel(it)
+                return
+            }
+            if (stopping || !hasNewConnection(current, refreshed)) {
+                error("no newer node")
+            }
+            startCore(refreshed)
+            connected = true
+            TunnelRuntime.update(TunnelStatus.CONNECTED)
+        } catch (_: Exception) {
+            if (!stopping) stopTunnel("VPN Core 已退出，请重连")
+        }
+    }
+
     override fun serviceReload() = Unit
     override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus().apply {
         available = false

@@ -1,16 +1,22 @@
 use reqwest::blocking::Client;
 #[cfg(target_os = "macos")]
-use security_framework::passwords::{get_generic_password, set_generic_password};
+use security_framework::passwords::{
+    delete_generic_password, get_generic_password, set_generic_password,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "windows")]
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
 #[cfg(target_os = "windows")]
-use std::{collections::VecDeque, io::Read, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    sync::Arc,
+};
 use std::{
     fs,
-    net::TcpListener,
+    net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -43,8 +49,8 @@ use windows::{
     },
 };
 
-const API: &str = "https://hy2.localhost.gs.cn:17748";
-const NODE_IP: &str = "168.93.198.4";
+const ACCOUNT_API: &str = "https://samutcheck.pro";
+const ACCOUNT_AUTH_ERROR: &str = "账号验证失败，旧连接已保留";
 #[cfg(target_os = "windows")]
 const CORE_HASH: &str = "a4476dd768168a77e249050066bb32774addefcc37da123978623e7b2819de28";
 #[cfg(target_os = "windows")]
@@ -76,12 +82,12 @@ const TIPS: &[&str] = &[
     "Global 模式仍保留局域网直连，不会隔离打印机和 NAS。",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Account {
     display_name: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Subscription {
     used_bytes: u64,
     quota_bytes: u64,
@@ -89,23 +95,81 @@ struct Subscription {
     period_end: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Tls {
     sni: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Connection {
     server: String,
     auth: String,
     tls: Tls,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    config_version: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Session {
     account: Account,
     subscription: Subscription,
     connection: Connection,
+    #[serde(default)]
+    account_session: Option<AccountSession>,
+    #[serde(default)]
+    migration: Migration,
+    #[serde(default)]
+    access: Access,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountSession {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Migration {
+    claimed: bool,
+    can_auto_claim: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Access {
+    allowed: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RemoteConnection {
+    server: String,
+    tls: Tls,
+    node_id: String,
+    config_version: u64,
+}
+
+#[derive(Deserialize)]
+struct V2Payload {
+    account: Account,
+    subscription: Subscription,
+    connection: RemoteConnection,
+    #[serde(default)]
+    session: Option<AccountSession>,
+    #[serde(default)]
+    migration: Option<Migration>,
+    access: Access,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +199,11 @@ struct ClientState {
     download_bps: u64,
     upload_bps: u64,
     tip: String,
+    account_mode: bool,
+    migration_claimed: bool,
+    can_auto_claim: bool,
+    migration_error: String,
+    node_id: String,
 }
 
 struct CoreProcess {
@@ -220,6 +289,7 @@ struct Runtime {
     download_bps: u64,
     upload_bps: u64,
     last_traffic: Instant,
+    migration_error: String,
 }
 
 impl Runtime {
@@ -275,6 +345,7 @@ impl Runtime {
             download_bps: 0,
             upload_bps: 0,
             last_traffic: Instant::now(),
+            migration_error: String::new(),
         })
     }
 
@@ -284,11 +355,6 @@ impl Runtime {
             serde_json::to_vec(&self.settings).unwrap(),
         )
         .map_err(|error| error.to_string())
-    }
-
-    fn save_session(&self) -> Result<(), String> {
-        let session = self.session.as_ref().ok_or("missing session")?;
-        store_session(&self.data_dir, session)
     }
 
     fn state(&self) -> ClientState {
@@ -323,27 +389,75 @@ impl Runtime {
                 0
             },
             tip: self.tip.clone(),
+            account_mode: self
+                .session
+                .as_ref()
+                .and_then(|session| session.account_session.as_ref())
+                .is_some(),
+            migration_claimed: self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.migration.claimed),
+            can_auto_claim: self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.migration.can_auto_claim),
+            migration_error: self.migration_error.clone(),
+            node_id: self
+                .session
+                .as_ref()
+                .map(|session| session.connection.node_id.as_str())
+                .filter(|node_id| !node_id.is_empty())
+                .unwrap_or("当前节点")
+                .to_string(),
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn random_hex(bytes: usize) -> Result<String, String> {
+fn random_bytes(bytes: usize) -> Result<Vec<u8>, String> {
     let mut data = vec![0u8; bytes];
     let status = unsafe { BCryptGenRandom(None, &mut data, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.0 < 0 {
         return Err("Windows random generator failed".into());
     }
-    Ok(data.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(data)
 }
 
 #[cfg(target_os = "macos")]
-fn random_hex(bytes: usize) -> Result<String, String> {
+fn random_bytes(bytes: usize) -> Result<Vec<u8>, String> {
     let mut data = vec![0u8; bytes];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut data))
         .map_err(|error| error.to_string())?;
-    Ok(data.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(data)
+}
+
+fn random_hex(bytes: usize) -> Result<String, String> {
+    Ok(random_bytes(bytes)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn random_device_auth() -> Result<String, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let data = random_bytes(32)?;
+    let mut encoded = String::with_capacity(43);
+    for chunk in data.chunks(3) {
+        let value = (chunk[0] as u32) << 16
+            | (chunk.get(1).copied().unwrap_or(0) as u32) << 8
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        encoded.push(TABLE[((value >> 18) & 63) as usize] as char);
+        encoded.push(TABLE[((value >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(TABLE[((value >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            encoded.push(TABLE[(value & 63) as usize] as char);
+        }
+    }
+    Ok(encoded)
 }
 
 #[cfg(target_os = "windows")]
@@ -405,7 +519,7 @@ fn load_session(data_dir: &Path) -> Option<Session> {
 #[cfg(target_os = "windows")]
 fn store_session(data_dir: &Path, session: &Session) -> Result<(), String> {
     let encrypted = protect(&serde_json::to_vec(session).map_err(|error| error.to_string())?)?;
-    fs::write(data_dir.join("session.bin"), encrypted).map_err(|error| error.to_string())
+    atomic_private_write(&data_dir.join("session.bin"), &encrypted)
 }
 
 #[cfg(target_os = "macos")]
@@ -422,6 +536,76 @@ fn store_session(_data_dir: &Path, session: &Session) -> Result<(), String> {
         .map_err(|error| format!("无法保存登录凭据：{error}"))
 }
 
+#[cfg(target_os = "windows")]
+fn load_pending_auth(data_dir: &Path) -> Option<String> {
+    fs::read(data_dir.join("device-auth.bin"))
+        .ok()
+        .and_then(|bytes| unprotect(&bytes).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|value| {
+            value.len() == 43
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn store_pending_auth(data_dir: &Path, value: &str) -> Result<(), String> {
+    atomic_private_write(
+        &data_dir.join("device-auth.bin"),
+        &protect(value.as_bytes())?,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn clear_pending_auth(data_dir: &Path) {
+    let _ = fs::remove_file(data_dir.join("device-auth.bin"));
+}
+
+#[cfg(target_os = "macos")]
+fn load_pending_auth(_data_dir: &Path) -> Option<String> {
+    const ACCOUNT: &str = "pending-device-auth";
+    get_generic_password(KEYCHAIN_SERVICE, ACCOUNT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|value| value.len() == 43)
+}
+
+#[cfg(target_os = "macos")]
+fn store_pending_auth(_data_dir: &Path, value: &str) -> Result<(), String> {
+    const ACCOUNT: &str = "pending-device-auth";
+    set_generic_password(KEYCHAIN_SERVICE, ACCOUNT, value.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn clear_pending_auth(_data_dir: &Path) {
+    let _ = delete_generic_password(KEYCHAIN_SERVICE, "pending-device-auth");
+}
+
+fn pending_credentials(runtime: &mut Runtime) -> Result<(String, String), String> {
+    if let Some(auth) = load_pending_auth(&runtime.data_dir) {
+        return Ok((runtime.settings.device_id.clone(), auth));
+    }
+    let device_id = random_hex(16)?;
+    let auth = random_device_auth()?;
+    runtime.settings.device_id = device_id.clone();
+    runtime.save_settings()?;
+    store_pending_auth(&runtime.data_dir, &auth)?;
+    Ok((device_id, auth))
+}
+
+fn persist_session(
+    data_dir: &Path,
+    current: &mut Option<Session>,
+    candidate: Session,
+) -> Result<(), String> {
+    store_session(data_dir, &candidate)?;
+    *current = Some(candidate);
+    Ok(())
+}
+
 fn api_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(10))
@@ -430,7 +614,7 @@ fn api_client() -> Result<Client, String> {
 }
 
 fn activate_request(code: &str, account_name: &str, device_id: &str) -> Result<Session, String> {
-    api_client()?.post(format!("{API}/v1/activate"))
+    api_client()?.post(format!("{ACCOUNT_API}/v1/activate"))
         .json(&json!({"code": code, "account_name": account_name, "device_id": device_id, "platform": PLATFORM}))
         .send().and_then(|response| response.error_for_status()).map_err(|_| "激活失败".to_string())?
         .json().map_err(|_| "激活失败".to_string())
@@ -438,13 +622,272 @@ fn activate_request(code: &str, account_name: &str, device_id: &str) -> Result<S
 
 fn profile_request(auth: &str) -> Result<Profile, String> {
     api_client()?
-        .get(format!("{API}/v1/profile"))
+        .get(format!("{ACCOUNT_API}/v1/profile"))
         .bearer_auth(auth)
         .send()
         .and_then(|response| response.error_for_status())
         .map_err(|_| "账号资料刷新失败".to_string())?
         .json()
         .map_err(|error| error.to_string())
+}
+
+fn v2_response(request: reqwest::blocking::RequestBuilder) -> Result<V2Payload, String> {
+    let response = request.send().map_err(|error| {
+        if error.is_timeout() {
+            "账号服务连接超时，旧连接已保留".to_string()
+        } else {
+            "暂时无法连接账号服务，旧连接已保留".to_string()
+        }
+    })?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ACCOUNT_AUTH_ERROR.into());
+    }
+    response
+        .error_for_status()
+        .map_err(|_| "账号服务暂时不可用，旧连接已保留".to_string())?
+        .json()
+        .map_err(|_| "账号服务响应无效，旧连接已保留".to_string())
+}
+
+fn upgrade_request(auth: &str, device_id: &str) -> Result<V2Payload, String> {
+    v2_response(
+        api_client()?
+            .post(format!("{ACCOUNT_API}/api/v2/session/upgrade"))
+            .bearer_auth(auth)
+            .json(&json!({
+                "device_id": device_id,
+                "platform": PLATFORM,
+                "client_version": env!("CARGO_PKG_VERSION"),
+            })),
+    )
+}
+
+fn v2_profile_request(token: &str) -> Result<V2Payload, String> {
+    v2_response(
+        api_client()?
+            .get(format!("{ACCOUNT_API}/api/v2/profile"))
+            .bearer_auth(token),
+    )
+}
+
+fn login_request(
+    identity: &str,
+    password: &str,
+    device_id: &str,
+    device_auth: &str,
+) -> Result<V2Payload, String> {
+    v2_response(
+        api_client()?
+            .post(format!("{ACCOUNT_API}/api/v2/session/login"))
+            .json(&json!({
+                "identity": normalize_identity(identity),
+                "password": password,
+                "device_id": device_id,
+                "device_auth": device_auth,
+                "platform": PLATFORM,
+                "client_version": env!("CARGO_PKG_VERSION"),
+            })),
+    )
+}
+
+fn claim_request(token: &str, password: &str) -> Result<V2Payload, String> {
+    v2_response(
+        api_client()?
+            .post(format!("{ACCOUNT_API}/api/v2/account/claim"))
+            .bearer_auth(token)
+            .json(&json!({"password": password})),
+    )
+}
+
+fn migration_request(
+    identity: &str,
+    migration_code: &str,
+    password: &str,
+    device_id: &str,
+    device_auth: &str,
+) -> Result<V2Payload, String> {
+    let mut body = json!({
+        "identity": normalize_identity(identity),
+        "migration_code": migration_code,
+        "device_id": device_id,
+        "device_auth": device_auth,
+        "platform": PLATFORM,
+        "client_version": env!("CARGO_PKG_VERSION"),
+    });
+    if !password.is_empty() {
+        body["password"] = json!(password);
+    }
+    v2_response(
+        api_client()?
+            .post(format!("{ACCOUNT_API}/api/v2/account/claim/migration"))
+            .json(&body),
+    )
+}
+
+fn normalize_identity(value: &str) -> String {
+    value
+        .trim()
+        .rsplit_once('#')
+        .map(|(name, tag)| format!("{}#{}", name.trim(), tag.trim()))
+        .unwrap_or_else(|| value.trim().to_string())
+}
+
+fn parse_server_endpoint(value: &str) -> Result<(String, String), String> {
+    let (host, ports) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, ports) = rest.split_once("]:").ok_or("节点地址无效")?;
+        (host, ports)
+    } else {
+        value.rsplit_once(':').ok_or("节点地址无效")?
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("节点地址无效".into());
+    }
+    let (start, end) = ports.split_once('-').unwrap_or((ports, ports));
+    let start = start.parse::<u16>().map_err(|_| "节点端口无效")?;
+    let end = end.parse::<u16>().map_err(|_| "节点端口无效")?;
+    if start == 0 || end < start {
+        return Err("节点端口无效".into());
+    }
+    Ok((
+        host.to_string(),
+        if start == end {
+            start.to_string()
+        } else {
+            format!("{start}:{end}")
+        },
+    ))
+}
+
+fn merge_v2(
+    current: Option<&Session>,
+    local_auth: &str,
+    response: V2Payload,
+) -> Result<Session, String> {
+    if local_auth.is_empty() || response.connection.config_version == 0 {
+        return Err("账号服务响应无效，旧连接已保留".into());
+    }
+    parse_server_endpoint(&response.connection.server)?;
+    if let Some(old) = current {
+        let versioned = old.account_session.is_some() && !old.connection.node_id.is_empty();
+        if versioned && response.connection.config_version < old.connection.config_version {
+            return Err("节点配置版本回退，旧连接已保留".into());
+        }
+        if versioned
+            && response.connection.config_version == old.connection.config_version
+            && (response.connection.server != old.connection.server
+                || response.connection.tls.sni != old.connection.tls.sni
+                || response.connection.node_id != old.connection.node_id)
+        {
+            return Err("节点配置版本冲突，旧连接已保留".into());
+        }
+    }
+    let account_session = response
+        .session
+        .or_else(|| current.and_then(|session| session.account_session.clone()))
+        .ok_or("账号会话缺失，旧连接已保留")?;
+    Ok(Session {
+        account: response.account,
+        subscription: response.subscription,
+        connection: Connection {
+            server: response.connection.server,
+            auth: local_auth.to_string(),
+            tls: response.connection.tls,
+            node_id: response.connection.node_id,
+            config_version: response.connection.config_version,
+        },
+        account_session: Some(account_session),
+        migration: response
+            .migration
+            .or_else(|| current.map(|session| session.migration.clone()))
+            .unwrap_or_default(),
+        access: response.access,
+    })
+}
+
+fn refresh_candidate(session: &Session, device_id: &str) -> Result<Session, String> {
+    let response = match session.account_session.as_ref() {
+        Some(account_session) => match v2_profile_request(&account_session.token) {
+            Err(error) if should_retry_upgrade(session, &error) => {
+                upgrade_request(&session.connection.auth, device_id)
+            }
+            result => result,
+        },
+        None => upgrade_request(&session.connection.auth, device_id),
+    }?;
+    merge_v2(Some(session), &session.connection.auth, response)
+}
+
+fn should_retry_upgrade(session: &Session, error: &str) -> bool {
+    error == ACCOUNT_AUTH_ERROR && !session.migration.claimed
+}
+
+fn access_error(access: &Access) -> Option<&'static str> {
+    if access.allowed {
+        return None;
+    }
+    Some(match access.reason.as_deref() {
+        Some("expired") => "账号已到期",
+        Some("quota_exhausted") => "本月流量已用完",
+        Some("disabled") => "账号已停用",
+        _ => "账号暂时不可用",
+    })
+}
+
+fn session_error(session: &Session) -> Option<&'static str> {
+    access_error(&session.access).or_else(|| {
+        (session.subscription.used_bytes >= session.subscription.quota_bytes)
+            .then_some("本月流量已用完")
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+
+    let name = path
+        .file_name()
+        .ok_or("私密文件路径缺少文件名")?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", random_hex(16)?));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        restrict_file(&temporary)?;
+        let existing = temporary
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let replacement = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        if unsafe {
+            MoveFileExW(
+                existing.as_ptr(),
+                replacement.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn sha256(path: &Path) -> Result<String, String> {
@@ -550,8 +993,9 @@ fn make_config(
     secret: &str,
     geosite: &Path,
     geoip: &Path,
-) -> Value {
-    json!({
+) -> Result<Value, String> {
+    let (server, server_ports) = parse_server_endpoint(&session.connection.server)?;
+    Ok(json!({
         "log": {"level": "warn", "output": ""},
         "dns": {
             "servers": [
@@ -564,9 +1008,9 @@ fn make_config(
             ],
             "final": "remote-dns", "strategy": "ipv4_only"
         },
-        "inbounds": make_inbounds(proxy_port),
+        "inbounds": make_inbounds(proxy_port, &server),
         "outbounds": [
-            {"type": "hysteria2", "tag": "proxy", "server": NODE_IP, "server_ports": ["17729:17749"], "hop_interval": "30s", "password": session.connection.auth, "tls": {"enabled": true, "server_name": session.connection.tls.sni}},
+            {"type": "hysteria2", "tag": "proxy", "server": server, "server_ports": [server_ports], "hop_interval": "30s", "password": session.connection.auth, "domain_resolver": "cn-dns", "tls": {"enabled": true, "server_name": session.connection.tls.sni}},
             {"type": "direct", "tag": "direct"}
         ],
         "route": {
@@ -585,16 +1029,23 @@ fn make_config(
             "final": "proxy", "auto_detect_interface": true, "default_domain_resolver": "remote-dns"
         },
         "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{api_port}"), "secret": secret, "default_mode": if mode == "global" {"Global"} else {"Rule"}}}
-    })
+    }))
 }
 
 #[cfg(target_os = "windows")]
-fn make_inbounds(_proxy_port: u16) -> Value {
-    json!([{"type": "tun", "tag": "tun-in", "interface_name": "SamHysteria", "address": ["172.19.0.1/30"], "mtu": 1400, "auto_route": true, "strict_route": true, "route_exclude_address": [format!("{NODE_IP}/32")], "stack": "system"}])
+fn make_inbounds(_proxy_port: u16, server: &str) -> Value {
+    let mut inbound = json!({"type": "tun", "tag": "tun-in", "interface_name": "SamHysteria", "address": ["172.19.0.1/30"], "mtu": 1400, "auto_route": true, "strict_route": true, "stack": "system"});
+    if let Ok(address) = server.parse::<IpAddr>() {
+        inbound["route_exclude_address"] = json!([format!(
+            "{address}/{}",
+            if address.is_ipv4() { 32 } else { 128 }
+        )]);
+    }
+    json!([inbound])
 }
 
 #[cfg(target_os = "macos")]
-fn make_inbounds(proxy_port: u16) -> Value {
+fn make_inbounds(proxy_port: u16, _server: &str) -> Value {
     json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": proxy_port}])
 }
 
@@ -1273,26 +1724,124 @@ fn set_status(app: &AppHandle, status: &str) {
     let _ = app.emit("runtime-updated", status);
 }
 
+fn same_session(current: Option<&Session>, expected: Option<&Session>) -> bool {
+    match (current, expected) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => current == expected,
+        _ => false,
+    }
+}
+
+fn persist_if_current(
+    runtime: &mut Runtime,
+    expected: Option<&Session>,
+    candidate: Session,
+) -> Result<(), String> {
+    if !same_session(runtime.session.as_ref(), expected) {
+        return Err("账号状态已变化，请重试".into());
+    }
+    let data_dir = runtime.data_dir.clone();
+    persist_session(&data_dir, &mut runtime.session, candidate)
+        .map_err(|_| "无法保存账号资料，旧连接已保留".to_string())?;
+    runtime.migration_error.clear();
+    Ok(())
+}
+
+fn refresh_account_worker(app: AppHandle) {
+    let (session, device_id) = {
+        let state = app.state::<Mutex<Runtime>>();
+        let Ok(runtime) = state.lock() else {
+            return;
+        };
+        let Some(session) = runtime.session.clone() else {
+            return;
+        };
+        (session, runtime.settings.device_id.clone())
+    };
+    let result = refresh_candidate(&session, &device_id);
+    if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+        if !same_session(runtime.session.as_ref(), Some(&session)) {
+            return;
+        }
+        match result {
+            Ok(candidate) => {
+                let denial = session_error(&candidate).map(str::to_string);
+                if let Err(error) = persist_if_current(&mut runtime, Some(&session), candidate) {
+                    runtime.migration_error = error;
+                }
+                if let Some(error) = denial {
+                    if runtime.core.is_some() {
+                        let _ = stop(&mut runtime);
+                    }
+                    runtime.status = "error".into();
+                    runtime.error = error.clone();
+                    runtime.migration_error = error;
+                }
+            }
+            Err(error) => runtime.migration_error = error,
+        }
+    }
+    let _ = app.emit("runtime-updated", "account");
+}
+
 fn connect_worker(app: AppHandle) -> Result<(), String> {
     set_status(&app, "authenticating");
-    let (mut session, mode, data_dir) = {
+    let (mut session, mode, data_dir, device_id) = {
         let runtime = app.state::<Mutex<Runtime>>();
         let runtime = runtime.lock().map_err(|_| "state lock failed")?;
         (
             runtime.session.clone().ok_or("请先激活")?,
             runtime.settings.mode.clone(),
             runtime.data_dir.clone(),
+            runtime.settings.device_id.clone(),
         )
     };
-    if session.subscription.used_bytes >= session.subscription.quota_bytes {
-        return Err("本月流量已用完".into());
+    let mut refresh_denial = None;
+    match refresh_candidate(&session, &device_id) {
+        Ok(candidate) => {
+            let candidate_denial = session_error(&candidate).map(str::to_string);
+            let state = app.state::<Mutex<Runtime>>();
+            let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+            if same_session(runtime.session.as_ref(), Some(&session)) {
+                match persist_if_current(&mut runtime, Some(&session), candidate.clone()) {
+                    Ok(()) => session = candidate,
+                    Err(error) => {
+                        runtime.migration_error = error;
+                        refresh_denial = candidate_denial;
+                    }
+                }
+            } else if let Some(latest) = runtime.session.clone() {
+                session = latest;
+            }
+        }
+        Err(error) => {
+            if let Ok(profile) = profile_request(&session.connection.auth) {
+                let mut candidate = session.clone();
+                candidate.account = profile.account;
+                candidate.subscription = profile.subscription;
+                let candidate_denial = session_error(&candidate).map(str::to_string);
+                if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                    if persist_if_current(&mut runtime, Some(&session), candidate.clone()).is_ok() {
+                        session = candidate;
+                    } else {
+                        if let Some(latest) = runtime.session.clone() {
+                            session = latest;
+                        }
+                        refresh_denial = candidate_denial;
+                    }
+                    runtime.migration_error = error;
+                }
+            } else if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                runtime.migration_error = error;
+                if let Some(latest) = runtime.session.clone() {
+                    session = latest;
+                }
+            }
+        }
     }
-    if let Ok(profile) = profile_request(&session.connection.auth) {
-        session.account = profile.account;
-        session.subscription = profile.subscription;
+    if let Some(error) = refresh_denial.or_else(|| session_error(&session).map(str::to_string)) {
+        return Err(error);
     }
-    #[cfg(target_os = "macos")]
-    store_session(&data_dir, &session)?;
     set_status(&app, "tunneling");
     let resources = app
         .path()
@@ -1336,7 +1885,7 @@ fn connect_worker(app: AppHandle) -> Result<(), String> {
         &api_secret,
         &geosite,
         &geoip,
-    );
+    )?;
     write_private_file(&config_path, &serde_json::to_vec(&config).unwrap())?;
     set_status(&app, "routing");
     let mut core = spawn_core(&binary, &config_path)?;
@@ -1366,9 +1915,10 @@ fn connect_worker(app: AppHandle) -> Result<(), String> {
     {
         let state = app.state::<Mutex<Runtime>>();
         let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+        if !same_session(runtime.session.as_ref(), Some(&session)) {
+            return Err("账号状态已变化，请重试连接".into());
+        }
         runtime.session = Some(session);
-        #[cfg(target_os = "windows")]
-        runtime.save_session()?;
         runtime.api_port = api_port;
         runtime.api_secret = api_secret;
         runtime.core = Some(core);
@@ -1543,14 +2093,123 @@ fn activate(
     account_name: String,
     state: State<'_, Mutex<Runtime>>,
 ) -> Result<ClientState, String> {
+    let device_id = {
+        let runtime = state.lock().map_err(|_| "state lock failed")?;
+        if runtime.session.is_some() {
+            return Err("客户端已经激活".into());
+        }
+        runtime.settings.device_id.clone()
+    };
+    let session = activate_request(code.trim(), account_name.trim(), &device_id)?;
     let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    let session = activate_request(
-        code.trim(),
-        account_name.trim(),
-        &runtime.settings.device_id,
+    persist_if_current(&mut runtime, None, session)?;
+    clear_pending_auth(&runtime.data_dir);
+    Ok(runtime.state())
+}
+
+#[tauri::command]
+fn refresh_account(state: State<'_, Mutex<Runtime>>) -> Result<ClientState, String> {
+    let (current, device_id) = {
+        let runtime = state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone().ok_or("请先激活或登录")?,
+            runtime.settings.device_id.clone(),
+        )
+    };
+    let candidate = refresh_candidate(&current, &device_id)?;
+    let denial = session_error(&candidate).map(str::to_string);
+    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+    let persisted = persist_if_current(&mut runtime, Some(&current), candidate);
+    if let Some(error) = denial {
+        if runtime.core.is_some() {
+            stop(&mut runtime)?;
+        }
+        return Err(error);
+    }
+    persisted?;
+    Ok(runtime.state())
+}
+
+#[tauri::command]
+fn login_account(
+    identity: String,
+    password: String,
+    state: State<'_, Mutex<Runtime>>,
+) -> Result<ClientState, String> {
+    let (current, device_id, data_dir, auth) = {
+        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+        let current = runtime.session.clone();
+        let (device_id, auth) = match current.as_ref() {
+            Some(session) => (
+                runtime.settings.device_id.clone(),
+                session.connection.auth.clone(),
+            ),
+            None => pending_credentials(&mut runtime)?,
+        };
+        (current, device_id, runtime.data_dir.clone(), auth)
+    };
+    let response = login_request(&identity, &password, &device_id, &auth)?;
+    let candidate = merge_v2(current.as_ref(), &auth, response)?;
+    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+    persist_if_current(&mut runtime, current.as_ref(), candidate)?;
+    clear_pending_auth(&data_dir);
+    Ok(runtime.state())
+}
+
+#[tauri::command]
+fn claim_account(
+    password: String,
+    state: State<'_, Mutex<Runtime>>,
+) -> Result<ClientState, String> {
+    let current = state
+        .lock()
+        .map_err(|_| "state lock failed")?
+        .session
+        .clone()
+        .ok_or("请先升级旧连接")?;
+    let token = current
+        .account_session
+        .as_ref()
+        .ok_or("请先升级旧连接")?
+        .token
+        .clone();
+    let response = claim_request(&token, &password)?;
+    let candidate = merge_v2(Some(&current), &current.connection.auth, response)?;
+    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+    persist_if_current(&mut runtime, Some(&current), candidate)?;
+    Ok(runtime.state())
+}
+
+#[tauri::command]
+fn claim_migration(
+    identity: String,
+    migration_code: String,
+    password: String,
+    state: State<'_, Mutex<Runtime>>,
+) -> Result<ClientState, String> {
+    let (current, device_id, data_dir, auth) = {
+        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+        let current = runtime.session.clone();
+        let (device_id, auth) = match current.as_ref() {
+            Some(session) => (
+                runtime.settings.device_id.clone(),
+                session.connection.auth.clone(),
+            ),
+            None => pending_credentials(&mut runtime)?,
+        };
+        (current, device_id, runtime.data_dir.clone(), auth)
+    };
+    let response = migration_request(
+        &identity,
+        migration_code.trim(),
+        &password,
+        &device_id,
+        &auth,
     )?;
-    runtime.session = Some(session);
-    runtime.save_session()?;
+    let candidate = merge_v2(current.as_ref(), &auth, response)?;
+    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+    persist_if_current(&mut runtime, current.as_ref(), candidate)?;
+    clear_pending_auth(&data_dir);
     Ok(runtime.state())
 }
 
@@ -1663,6 +2322,8 @@ pub fn run() {
             app.manage(Mutex::new(
                 Runtime::load(data_dir).map_err(std::io::Error::other)?,
             ));
+            let account_app = app.handle().clone();
+            thread::spawn(move || refresh_account_worker(account_app));
             let menu = MenuBuilder::new(app)
                 .text("show", "显示主窗口")
                 .separator()
@@ -1689,7 +2350,15 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_state, activate, connect, disconnect, set_mode
+            get_state,
+            activate,
+            refresh_account,
+            login_account,
+            claim_account,
+            claim_migration,
+            connect,
+            disconnect,
+            set_mode
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application");
@@ -1716,6 +2385,32 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    fn test_session(auth: &str) -> Session {
+        Session {
+            account: Account {
+                display_name: "sam #0001".into(),
+            },
+            subscription: Subscription {
+                used_bytes: 0,
+                quota_bytes: 200 * 1024 * 1024 * 1024,
+                period_start: String::new(),
+                period_end: String::new(),
+            },
+            connection: Connection {
+                server: "168.93.198.4:17729-17749".into(),
+                auth: auth.into(),
+                tls: Tls {
+                    sni: "hy2.localhost.gs.cn".into(),
+                },
+                node_id: String::new(),
+                config_version: 0,
+            },
+            account_session: None,
+            migration: Migration::default(),
+            access: Access::default(),
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn dpapi_round_trip() {
@@ -1738,25 +2433,190 @@ mod tests {
     }
 
     #[test]
+    fn legacy_session_fixture_keeps_hy2_credential() {
+        let legacy = r#"{
+            "account":{"display_name":"legacy #0001"},
+            "subscription":{"used_bytes":1,"quota_bytes":2,"period_start":"a","period_end":"b"},
+            "connection":{"server":"168.93.198.4:17729-17749","auth":"legacy-secret","tls":{"sni":"hy2.localhost.gs.cn"}}
+        }"#;
+        let session: Session = serde_json::from_str(legacy).unwrap();
+        assert_eq!(session.connection.auth, "legacy-secret");
+        assert_eq!(session.connection.config_version, 0);
+        assert!(session.account_session.is_none());
+        assert!(!session.migration.claimed);
+        assert!(session.access.allowed);
+    }
+
+    #[test]
+    fn v2_profile_merges_local_credential_and_new_node() {
+        let mut old = test_session("local-only-secret");
+        old.connection.config_version = 10; // legacy /v1 versions were not node versions
+        let response: V2Payload = serde_json::from_value(json!({
+            "account": {"display_name": "sam #0001"},
+            "subscription": {"used_bytes": 3, "quota_bytes": 9, "period_start": "a", "period_end": "b"},
+            "access": {"allowed": true, "reason": null},
+            "connection": {"server": "108.165.155.107:17744", "tls": {"sni": "retard.asia"}, "node_id": "hk-prem", "config_version": 9},
+            "session": {"token": "opaque-session-token", "expires_at": "future"},
+            "migration": {"claimed": false, "can_auto_claim": true}
+        }))
+        .unwrap();
+        let merged = merge_v2(Some(&old), &old.connection.auth, response).unwrap();
+        assert_eq!(merged.connection.auth, "local-only-secret");
+        assert_eq!(merged.connection.server, "108.165.155.107:17744");
+        assert_eq!(merged.connection.config_version, 9);
+        assert_eq!(
+            merged.account_session.unwrap().token,
+            "opaque-session-token"
+        );
+        assert!(merged.migration.can_auto_claim);
+    }
+
+    #[test]
+    fn account_http_failures_do_not_touch_legacy_session() {
+        fn request(status: &str, delay: Duration, timeout: Duration) -> Result<V2Payload, String> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let status = status.to_string();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                thread::sleep(delay);
+                let body = b"{\"error\":\"authentication failed\"}";
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+            });
+            let client = Client::builder().timeout(timeout).build().unwrap();
+            let result = v2_response(client.get(format!("http://{address}/")));
+            server.join().unwrap();
+            result
+        }
+
+        let legacy = test_session("still-present");
+        assert!(
+            request("401 Unauthorized", Duration::ZERO, Duration::from_secs(1))
+                .err()
+                .unwrap()
+                .contains("旧连接已保留")
+        );
+        assert!(request(
+            "200 OK",
+            Duration::from_millis(100),
+            Duration::from_millis(20)
+        )
+        .err()
+        .unwrap()
+        .contains("超时"));
+        assert_eq!(legacy.connection.auth, "still-present");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn session_replacement_is_atomic_and_save_failure_keeps_old() {
+        let root =
+            std::env::temp_dir().join(format!("sam-session-test-{}", random_hex(8).unwrap()));
+        fs::create_dir(&root).unwrap();
+        let old = test_session("old-auth");
+        store_session(&root, &old).unwrap();
+        let mut current = Some(old.clone());
+        let mut replacement = old.clone();
+        replacement.connection.auth = "new-auth".into();
+        persist_session(&root, &mut current, replacement).unwrap();
+        assert_eq!(load_session(&root).unwrap().connection.auth, "new-auth");
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+
+        let not_directory = root.join("not-a-directory");
+        fs::write(&not_directory, b"x").unwrap();
+        let mut failed = current.clone();
+        let mut candidate = old;
+        candidate.connection.auth = "must-not-win".into();
+        assert!(persist_session(&not_directory, &mut failed, candidate).is_err());
+        assert_eq!(failed.unwrap().connection.auth, "new-auth");
+
+        fs::remove_file(not_directory).unwrap();
+        fs::remove_file(root.join("session.bin")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn new_devices_receive_independent_credentials() {
+        let first = random_device_auth().unwrap();
+        let second = random_device_auth().unwrap();
+        assert_eq!(first.len(), 43);
+        assert_eq!(second.len(), 43);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn stale_profile_snapshot_cannot_replace_newer_configuration() {
+        let old = test_session("same-auth");
+        let mut newer = old.clone();
+        newer.connection.config_version = 2;
+        newer.connection.server = "108.165.155.107:17744".into();
+        assert!(same_session(Some(&old), Some(&old)));
+        assert!(!same_session(Some(&newer), Some(&old)));
+    }
+
+    #[test]
+    fn expired_unclaimed_session_can_upgrade_again() {
+        let mut session = test_session("same-auth");
+        session.account_session = Some(AccountSession {
+            token: "expired-token".into(),
+            expires_at: "past".into(),
+        });
+        assert!(should_retry_upgrade(&session, ACCOUNT_AUTH_ERROR));
+        session.migration.claimed = true;
+        assert!(!should_retry_upgrade(&session, ACCOUNT_AUTH_ERROR));
+    }
+
+    #[test]
+    fn denied_profile_stops_before_starting_the_core() {
+        assert_eq!(
+            access_error(&Access {
+                allowed: false,
+                reason: Some("expired".into()),
+            }),
+            Some("账号已到期"),
+        );
+        assert_eq!(access_error(&Access::default()), None);
+        let mut quota = test_session("auth");
+        quota.subscription.used_bytes = quota.subscription.quota_bytes;
+        assert_eq!(session_error(&quota), Some("本月流量已用完"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn missing_session_rotates_device_before_account_migration() {
+        let root = std::env::temp_dir().join(format!("sam-device-test-{}", random_hex(8).unwrap()));
+        let mut runtime = Runtime::load(root.clone()).unwrap();
+        let original_id = runtime.settings.device_id.clone();
+        let first = pending_credentials(&mut runtime).unwrap();
+        let retry = pending_credentials(&mut runtime).unwrap();
+        assert_ne!(first.0, original_id);
+        assert_eq!(first, retry);
+        assert_eq!(load_pending_auth(&root), Some(first.1));
+        clear_pending_auth(&root);
+        assert!(load_pending_auth(&root).is_none());
+        fs::remove_file(root.join("settings.json")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn config_has_distinct_rule_and_global_paths() {
-        let session = Session {
-            account: Account {
-                display_name: "sam #0001".into(),
-            },
-            subscription: Subscription {
-                used_bytes: 0,
-                quota_bytes: 200 * 1024 * 1024 * 1024,
-                period_start: String::new(),
-                period_end: String::new(),
-            },
-            connection: Connection {
-                server: String::new(),
-                auth: "secret".into(),
-                tls: Tls {
-                    sni: "hy2.localhost.gs.cn".into(),
-                },
-            },
-        };
+        assert_eq!(
+            parse_server_endpoint("[2001:db8::1]:17729-17749").unwrap(),
+            ("2001:db8::1".into(), "17729:17749".into())
+        );
+        assert!(parse_server_endpoint("node.example:0").is_err());
+        let session = test_session("secret");
         let config = make_config(
             &session,
             "rule",
@@ -1765,7 +2625,8 @@ mod tests {
             "api-secret",
             Path::new("geosite-cn.srs"),
             Path::new("geoip-cn.srs"),
-        );
+        )
+        .unwrap();
         let text = serde_json::to_string(&config).unwrap();
         #[cfg(target_os = "windows")]
         {
@@ -1776,12 +2637,13 @@ mod tests {
             );
             assert_eq!(
                 config["inbounds"][0]["route_exclude_address"],
-                json!([format!("{NODE_IP}/32")])
+                json!(["168.93.198.4/32"])
             );
         }
         #[cfg(target_os = "macos")]
         assert!(text.contains("mixed-in") && text.contains("19091"));
         assert!(text.contains("clash_mode") && text.contains("geosite-cn"));
+        assert_eq!(config["outbounds"][0]["domain_resolver"], "cn-dns");
         assert!(config["dns"]["servers"][0].get("detour").is_none());
         assert_eq!(config["dns"]["servers"][1]["detour"], "proxy");
         assert_eq!(config["experimental"]["clash_api"]["default_mode"], "Rule");
@@ -1794,7 +2656,8 @@ mod tests {
                 "api-secret",
                 Path::new("a"),
                 Path::new("b")
-            )["experimental"]["clash_api"]["default_mode"],
+            )
+            .unwrap()["experimental"]["clash_api"]["default_mode"],
             "Global"
         );
     }
@@ -1826,24 +2689,7 @@ mod tests {
         let geoip = root.join("rules/geoip-cn.srs");
         verify_core(&binary).unwrap();
         verify_rules(&geosite, &geoip).unwrap();
-        let session = Session {
-            account: Account {
-                display_name: "check #0001".into(),
-            },
-            subscription: Subscription {
-                used_bytes: 0,
-                quota_bytes: 1,
-                period_start: String::new(),
-                period_end: String::new(),
-            },
-            connection: Connection {
-                server: String::new(),
-                auth: "config-check-only".into(),
-                tls: Tls {
-                    sni: "hy2.localhost.gs.cn".into(),
-                },
-            },
-        };
+        let session = test_session("config-check-only");
         #[cfg(target_os = "windows")]
         let proxy_port = 0;
         #[cfg(target_os = "macos")]
@@ -1852,15 +2698,18 @@ mod tests {
             let path = std::env::temp_dir().join(format!("sam-hysteria2-{mode}-check.json"));
             fs::write(
                 &path,
-                serde_json::to_vec(&make_config(
-                    &session,
-                    mode,
-                    19090,
-                    proxy_port,
-                    "api-secret",
-                    &geosite,
-                    &geoip,
-                ))
+                serde_json::to_vec(
+                    &make_config(
+                        &session,
+                        mode,
+                        19090,
+                        proxy_port,
+                        "api-secret",
+                        &geosite,
+                        &geoip,
+                    )
+                    .unwrap(),
+                )
                 .unwrap(),
             )
             .unwrap();

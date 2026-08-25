@@ -70,6 +70,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -133,6 +134,8 @@ fun SamHysteriaApp() {
     val store = remember { SessionStore(context) }
     var session by remember { mutableStateOf(store.load()) }
     var tip by remember { mutableStateOf(if (session != null) store.tipForLaunch() else null) }
+    var showAccountEntry by remember { mutableStateOf(false) }
+    var accountNotice by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val tunnelStatus = TunnelRuntime.status
     var download by remember { mutableStateOf("—") }
@@ -141,17 +144,24 @@ fun SamHysteriaApp() {
     LaunchedEffect(session?.account?.tag) {
         val current = session ?: return@LaunchedEffect
         try {
-            val refreshed = ControlApi.profile(current)
-            store.save(refreshed)
-            session = refreshed
+            session = store.update { ControlApi.refresh(it, store.deviceId()) }
+            accountNotice = null
         } catch (_: AuthorizationException) {
-            TunnelService.stop(context)
-            store.clear()
-            session = null
-            tip = null
+            accountNotice = "账号会话需要登录，本地 VPN 凭据已保留"
+            try {
+                session = store.update(ControlApi::legacyProfile)
+            } catch (_: Exception) {
+                // The last committed session remains usable.
+            }
         } catch (_: Exception) {
-            // Cached profile remains usable while the control API is temporarily unavailable.
+            accountNotice = "控制服务暂时不可用，本地 VPN 凭据已保留"
         }
+    }
+
+    LaunchedEffect(session, tunnelStatus) {
+        val denied = session?.let(::sessionAccessError) ?: return@LaunchedEffect
+        accountNotice = denied
+        if (tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
     }
 
     LaunchedEffect(tunnelStatus) {
@@ -204,16 +214,48 @@ fun SamHysteriaApp() {
         Surface(modifier = Modifier.fillMaxSize(), color = ScreenBackground) {
             val activeSession = session
             if (activeSession == null) {
-                ActivationScreen { code, accountName, onResult ->
-                    scope.launch {
-                        try {
-                            val activated = ControlApi.activate(code, accountName, store.deviceId())
-                            store.save(activated)
-                            tip = store.tipForLaunch()
-                            session = activated
-                            onResult(null)
-                        } catch (error: Exception) {
-                            onResult(error.message ?: "激活失败，请重试")
+                if (showAccountEntry) {
+                    AccountEntryScreen(
+                        onBack = { showAccountEntry = false },
+                        onSubmit = { identity, password, migrationCode, onResult ->
+                            scope.launch {
+                                try {
+                                    val device = store.pendingDevice()
+                                    val loggedIn = if (migrationCode.isEmpty()) {
+                                        ControlApi.login(identity, password, device)
+                                    } else {
+                                        ControlApi.migrationClaim(
+                                            identity,
+                                            migrationCode,
+                                            password.takeIf { it.isNotEmpty() },
+                                            device,
+                                        )
+                                    }
+                                    val committed = store.save(loggedIn, device.id)
+                                    tip = store.tipForLaunch()
+                                    accountNotice = null
+                                    session = committed
+                                    onResult(null)
+                                } catch (error: Exception) {
+                                    onResult(error.message ?: "登录失败，请重试")
+                                }
+                            }
+                        },
+                    )
+                } else {
+                    ActivationScreen(
+                        onShowLogin = { showAccountEntry = true },
+                    ) { code, accountName, onResult ->
+                        scope.launch {
+                            try {
+                                val activated = ControlApi.activate(code, accountName, store.deviceId())
+                                val committed = store.save(activated)
+                                tip = store.tipForLaunch()
+                                session = committed
+                                onResult(null)
+                            } catch (error: Exception) {
+                                onResult(error.message ?: "激活失败，请重试")
+                            }
                         }
                     }
                 }
@@ -223,6 +265,66 @@ fun SamHysteriaApp() {
                     tip = tip.orEmpty(),
                     connection = ConnectionUiState(tunnelStatus, download, upload),
                     error = TunnelRuntime.error,
+                    accountNotice = accountNotice,
+                    onRetryAccount = { onResult ->
+                        scope.launch {
+                            try {
+                                val committed = store.update {
+                                    ControlApi.refresh(it, store.deviceId())
+                                }
+                                accountNotice = null
+                                session = committed
+                                onResult(null)
+                            } catch (error: Exception) {
+                                onResult(error.message ?: "同步失败，请重试")
+                            }
+                        }
+                    },
+                    onClaim = { password, onResult ->
+                        scope.launch {
+                            try {
+                                val committed = store.update { ControlApi.claim(it, password) }
+                                accountNotice = null
+                                session = committed
+                                onResult(null)
+                            } catch (error: Exception) {
+                                onResult(error.message ?: "设置密码失败，请重试")
+                            }
+                        }
+                    },
+                    onLogin = { password, onResult ->
+                        scope.launch {
+                            try {
+                                val committed = store.update {
+                                    ControlApi.login(it, store.deviceId(), password)
+                                }
+                                accountNotice = null
+                                session = committed
+                                onResult(null)
+                            } catch (error: Exception) {
+                                onResult(error.message ?: "登录失败，请重试")
+                            }
+                        }
+                    },
+                    onMigration = { code, password, onResult ->
+                        scope.launch {
+                            try {
+                                val committed = store.update {
+                                    ControlApi.migrationClaim(
+                                        it,
+                                        store.deviceId(),
+                                        code,
+                                        password.takeIf { value -> value.isNotEmpty() },
+                                    )
+                                }
+                                accountNotice = null
+                                session = committed
+                                onResult(null)
+                            } catch (error: Exception) {
+                                onResult(error.message ?: "迁移失败，请重试")
+                            }
+                        }
+                    },
                     onToggle = {
                         when (tunnelStatus) {
                             TunnelStatus.STOPPED -> connect()
@@ -237,7 +339,10 @@ fun SamHysteriaApp() {
 }
 
 @Composable
-private fun ActivationScreen(onActivate: (String, String, (String?) -> Unit) -> Unit) {
+private fun ActivationScreen(
+    onShowLogin: () -> Unit,
+    onActivate: (String, String, (String?) -> Unit) -> Unit,
+) {
     var code by remember { mutableStateOf("") }
     var account by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
@@ -272,7 +377,7 @@ private fun ActivationScreen(onActivate: (String, String, (String?) -> Unit) -> 
         Spacer(Modifier.height(24.dp))
         Text("激活 Sam's Hysteria2", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(8.dp))
-        Text("输入一次性激活码和账号名。每个账号每月包含 2 TB 流量。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Text("输入一次性激活码和账号名。流量额度以账号套餐为准。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(28.dp))
         OutlinedTextField(
             value = code,
@@ -311,6 +416,97 @@ private fun ActivationScreen(onActivate: (String, String, (String?) -> Unit) -> 
                 Text("激活", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
         }
+        TextButton(onClick = onShowLogin, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+            Text("已有账号？登录")
+        }
+    }
+}
+
+@Composable
+private fun AccountEntryScreen(
+    onBack: () -> Unit,
+    onSubmit: (String, String, String, (String?) -> Unit) -> Unit,
+) {
+    var identity by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var migrationCode by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun submit() {
+        if (loading) return
+        if (!Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}#[^#\\s]{4}$").matches(identity) ||
+            (migrationCode.isEmpty() && password.length < 8) ||
+            (migrationCode.isNotEmpty() && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)) ||
+            (password.isNotEmpty() && password.length !in 8..128)
+        ) {
+            error = "请检查账号、密码和迁移码"
+            return
+        }
+        loading = true
+        error = null
+        onSubmit(identity, password, migrationCode) { message ->
+            loading = false
+            error = message
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
+            .navigationBarsPadding().padding(horizontal = 28.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("登录 Sam's Hysteria2", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
+        Spacer(Modifier.height(8.dp))
+        Text("新设备可直接登录；账号尚未设置密码时，填写管理员提供的迁移码。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Spacer(Modifier.height(24.dp))
+        OutlinedTextField(
+            value = identity,
+            onValueChange = { identity = it.trim() },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("账号 name#tag") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("密码（至少 8 位）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = migrationCode,
+            onValueChange = { migrationCode = it.trim() },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("迁移码（可选）") },
+            supportingText = { Text("已有密码的账号留空") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { submit() }),
+        )
+        error?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = { submit() },
+            enabled = !loading,
+            colors = ButtonDefaults.buttonColors(containerColor = GreenInk),
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) {
+            if (loading) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+            else Text(if (migrationCode.isEmpty()) "登录" else "使用迁移码", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+        TextButton(onClick = onBack, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+            Text("返回激活")
+        }
     }
 }
 
@@ -320,6 +516,11 @@ private fun HomeScreen(
     tip: String,
     connection: ConnectionUiState,
     error: String?,
+    accountNotice: String?,
+    onRetryAccount: ((String?) -> Unit) -> Unit,
+    onClaim: (String, (String?) -> Unit) -> Unit,
+    onLogin: (String, (String?) -> Unit) -> Unit,
+    onMigration: (String, String, (String?) -> Unit) -> Unit,
     onToggle: () -> Unit,
 ) {
     Column(
@@ -329,12 +530,149 @@ private fun HomeScreen(
         ProfileHeader(connection, error)
         Spacer(Modifier.height(12.dp))
         ProTipCard(tip)
+        if (session.migration?.claimed != true || accountNotice != null) {
+            Spacer(Modifier.height(12.dp))
+            AccountAccessCard(
+                session,
+                accountNotice,
+                onRetryAccount,
+                onClaim,
+                onLogin,
+                onMigration,
+            )
+        }
         Spacer(Modifier.height(12.dp))
-        ConnectionCard(connection, onToggle)
+        ConnectionCard(connection, session.connection.nodeId.ifEmpty { "当前节点" }, onToggle)
         Spacer(Modifier.height(12.dp))
         TrafficCard(session)
         Spacer(Modifier.height(12.dp))
         SettingsCard()
+    }
+}
+
+@Composable
+private fun AccountAccessCard(
+    session: ClientSession,
+    notice: String?,
+    onRetry: ((String?) -> Unit) -> Unit,
+    onClaim: (String, (String?) -> Unit) -> Unit,
+    onLogin: (String, (String?) -> Unit) -> Unit,
+    onMigration: (String, String, (String?) -> Unit) -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    var migrationCode by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val autoClaim = session.migration?.canAutoClaim == true
+    val migrationRequired = session.migration?.let { !it.claimed && !it.canAutoClaim } == true
+    val finish: (String?) -> Unit = { message ->
+        loading = false
+        error = message
+        if (message == null) {
+            password = ""
+            migrationCode = ""
+        }
+    }
+
+    fun submit() {
+        if (loading) return
+        if ((password.isNotEmpty() && password.length !in 8..128) ||
+            (autoClaim && password.length < 8) ||
+            (migrationRequired && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)) ||
+            (!autoClaim && !migrationRequired && migrationCode.isEmpty() && password.length < 8) ||
+            (migrationCode.isNotEmpty() && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode))
+        ) {
+            error = "请检查密码和迁移码"
+            return
+        }
+        loading = true
+        error = null
+        when {
+            autoClaim -> onClaim(password, finish)
+            migrationCode.isNotEmpty() -> onMigration(migrationCode, password, finish)
+            else -> onLogin(password, finish)
+        }
+    }
+
+    Surface(color = QuietCard, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(18.dp)) {
+            TitleWithIcon(Icons.Outlined.Security, "账号保护")
+            Spacer(Modifier.height(7.dp))
+            Text(
+                notice ?: when {
+                    autoClaim -> "设置登录密码，不会更换当前 VPN 凭据。"
+                    migrationRequired -> "多设备账号需要管理员迁移码才能设置密码。"
+                    else -> "输入账号密码刷新会话，本地 VPN 凭据不会被删除。"
+                },
+                color = Color(0xFF425047),
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+            )
+            if (notice != null) {
+                TextButton(
+                    onClick = {
+                        if (!loading) {
+                            loading = true
+                            error = null
+                            onRetry { message ->
+                                loading = false
+                                error = message
+                            }
+                        }
+                    },
+                    enabled = !loading,
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text("重试账号同步")
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(if (migrationRequired) "新密码" else "密码") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+            )
+            if (!autoClaim) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = migrationCode,
+                    onValueChange = { migrationCode = it.trim() },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("迁移码${if (migrationRequired) "" else "（可选）"}") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+            }
+            error?.let {
+                Spacer(Modifier.height(7.dp))
+                Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                if ((autoClaim || migrationRequired) && password.length in 8..128) {
+                    TextButton(
+                        onClick = {
+                            loading = true
+                            error = null
+                            onLogin(password, finish)
+                        },
+                        enabled = !loading,
+                    ) {
+                        Text("操作已完成？改为登录")
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = { submit() },
+                enabled = !loading,
+                colors = ButtonDefaults.buttonColors(containerColor = GreenInk),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                if (loading) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                else Text(when { autoClaim -> "设置密码"; migrationCode.isNotEmpty() -> "使用迁移码"; else -> "登录" })
+            }
+        }
     }
 }
 
@@ -410,7 +748,7 @@ private fun ProTipCard(tip: String) {
 }
 
 @Composable
-private fun ConnectionCard(state: ConnectionUiState, onToggle: () -> Unit) {
+private fun ConnectionCard(state: ConnectionUiState, nodeId: String, onToggle: () -> Unit) {
     val background by animateColorAsState(
         targetValue = if (state.connected) GreenCard else DisconnectedCard,
         animationSpec = tween(280, easing = FastOutSlowInEasing),
@@ -447,7 +785,7 @@ private fun ConnectionCard(state: ConnectionUiState, onToggle: () -> Unit) {
                 }
             }
             Row(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp)) {
-                DetailRow(Icons.Outlined.LocationOn, "台湾 · TW-04")
+                        DetailRow(Icons.Outlined.LocationOn, nodeId)
                 Spacer(Modifier.width(22.dp))
                 DetailRow(Icons.Outlined.Security, "Hysteria 2")
             }
@@ -628,6 +966,11 @@ private fun Pixel10Preview() {
             tip = SessionStore.FIRST_TIP,
             connection = ConnectionUiState(TunnelStatus.CONNECTED, "18.6", "4.2"),
             error = null,
+            accountNotice = null,
+            onRetryAccount = { _ -> },
+            onClaim = { _, _ -> },
+            onLogin = { _, _ -> },
+            onMigration = { _, _, _ -> },
             onToggle = {},
         )
     }

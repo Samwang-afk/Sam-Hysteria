@@ -52,6 +52,14 @@ button:disabled { cursor: wait; opacity: .58; }
 .segments button { min-width: 84px; padding: 10px 16px; border-radius: 11px; background: transparent; font-weight: 750; transition: background .2s ease, color .2s ease; }
 .segments button.active { background: #6ea8e6; color: #10233d; }
 .runtime-error { min-height: 24px; margin: 12px 4px 0; color: #a32323; font-size: 13px; }
+.account-upgrade { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 14px 24px; margin-top: 18px; padding: 20px 24px; border: 1px solid #bfd7f1; border-radius: 23px; background: #f0f6fd; }
+.account-upgrade p { margin: 6px 0 0; color: #536273; font-size: 13px; }
+.account-upgrade details, .account-upgrade .error { grid-column: 1 / -1; }
+.account-upgrade summary, .alternative summary { cursor: pointer; color: #2d6fac; font-weight: 750; }
+.compact-form { display: grid; gap: 12px; margin-top: 14px; }
+.compact-form label { display: grid; gap: 6px; color: #2d6fac; font-size: 13px; font-weight: 700; }
+.compact-form input, .inline-form input { height: 44px; padding: 0 12px; border: 1px solid #9baabd; border-radius: 10px; background: #fff; color: #10233d; }
+.inline-form { display: flex; gap: 10px; }
 
 .activation { width: min(560px, calc(100% - 48px)); margin: 0 auto; padding: 70px 0 40px; }
 .activation-avatar { width: 90px; height: 90px; }
@@ -66,6 +74,8 @@ button:disabled { cursor: wait; opacity: .58; }
 .primary { min-height: 55px; border-radius: 28px; background: #6ea8e6; color: #10233d; font-weight: 800; }
 .wide { width: 100%; }
 .error { min-height: 22px; margin: -3px 0 0; color: #a32323; font-size: 14px; }
+.alternative { margin-top: 18px; padding-top: 18px; border-top: 1px solid #d5e0eb; }
+.alternative .compact-form { margin-top: 18px; }
 
 @keyframes breathe { to { transform: translateY(-3px) scale(1.035); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }

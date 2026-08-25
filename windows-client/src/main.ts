@@ -17,11 +17,18 @@ interface ClientState {
   downloadBps: number;
   uploadBps: number;
   tip: string;
+  accountMode: boolean;
+  migrationClaimed: boolean;
+  canAutoClaim: boolean;
+  migrationError: string;
+  nodeId: string;
 }
 
 const app = document.querySelector<HTMLElement>("#app")!;
 let state: ClientState | null = null;
 let busy = false;
+let accountError = "";
+let activationError = "";
 const previewMode = import.meta.env.DEV ? new URLSearchParams(location.search).get("preview") : null;
 const preview = previewMode === "main";
 
@@ -42,6 +49,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     activated: true, account: "sammod #6738", usedBytes: 38.4 * 1024 ** 3, quotaBytes: 2 * 1024 ** 4,
     resetAt: 0, mode: "rule", status: "connected", error: "", downloadBps: 2.7 * 1024 ** 2,
     uploadBps: 184 * 1024, tip: "CN2 GIA 线路价格不菲，好用记得去 GitHub/Samwang-afk 支持下作者！",
+    accountMode: true, migrationClaimed: true, canAutoClaim: false, migrationError: "", nodeId: "my-prem",
   } satisfies ClientState;
   if (command === "set_mode" && args?.mode) current.mode = args.mode as Mode;
   return current as T;
@@ -59,24 +67,68 @@ function rate(value: number): string {
   return value > 0 ? `${bytes(value)}/s` : "0 B/s";
 }
 
-function renderActivation(message = ""): void {
+function renderActivation(message = activationError): void {
   const canRecover = /(系统代理|另一个进程|遗留 core)/.test(message);
   app.innerHTML = `
     <section class="activation">
       <img class="avatar activation-avatar" src="${avatar}" alt="" />
       <p class="eyebrow">DESKTOP CLIENT</p>
-      <h1>激活 Sam's Hysteria2</h1>
-      <p class="activation-copy">输入一次性激活码和账号名。普通账号每月包含 200 GB 流量。</p>
-      <form id="activation-form">
-        <label>激活码<input id="code" required minlength="16" maxlength="128" autocomplete="off" spellcheck="false" /></label>
-        <label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false" /><small>1–32 位英文字母、数字、点、下划线或连字符</small></label>
-        <p class="error" role="status">${message}</p>
-        ${canRecover ? '<button id="recovery-button" class="soft wide" type="button">恢复系统代理</button>' : ""}
-        <button class="primary wide" type="submit">激活</button>
+      <h1>登录 Sam's Hysteria2</h1>
+      <p class="activation-copy">使用完整账号（如 sammod#7702）和密码登录。本机会获得独立的设备凭据。</p>
+      <form id="login-form">
+        <label>账号<input id="login-identity" required maxlength="37" autocomplete="username" spellcheck="false" placeholder="name#0000" /></label>
+        <label>密码<input id="login-password" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label>
+        <button class="primary wide" type="submit">登录</button>
       </form>
+      <p class="error" role="status">${message}</p>
+      ${canRecover ? '<button id="recovery-button" class="soft wide" type="button">恢复系统代理</button>' : ""}
+      <details class="alternative"><summary>使用一次性激活码</summary>
+        <form id="activation-form">
+          <label>激活码<input id="code" required minlength="16" maxlength="128" autocomplete="off" spellcheck="false" /></label>
+          <label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false" /><small>1–32 位英文字母、数字、点、下划线或连字符</small></label>
+          <button class="soft wide" type="submit">激活</button>
+        </form>
+      </details>
+      <details class="alternative"><summary>使用管理员迁移码</summary>${migrationForm("activation")}</details>
     </section>`;
+  document.querySelector<HTMLFormElement>("#login-form")!.addEventListener("submit", loginAccount);
   document.querySelector<HTMLFormElement>("#activation-form")!.addEventListener("submit", activate);
+  document.querySelector<HTMLFormElement>("#migration-form-activation")!.addEventListener("submit", claimMigration);
   document.querySelector<HTMLButtonElement>("#recovery-button")?.addEventListener("click", recoverProxy);
+}
+
+function migrationForm(scope: "activation" | "main"): string {
+  return `<form id="migration-form-${scope}" class="compact-form">
+    <label>账号<input id="migration-identity-${scope}" required maxlength="37" autocomplete="username" spellcheck="false" placeholder="name#0000" /></label>
+    <label>迁移码<input id="migration-code-${scope}" required minlength="16" maxlength="128" autocomplete="off" spellcheck="false" /></label>
+    <label>新密码（账号尚未设置时填写）<input id="migration-password-${scope}" type="password" minlength="8" maxlength="128" autocomplete="new-password" /></label>
+    <button class="soft wide" type="submit">完成迁移</button>
+  </form>`;
+}
+
+function accountPanel(): string {
+  if (!state) return "";
+  const message = accountError || state.migrationError;
+  if (state.migrationClaimed && !message) return "";
+  if (state.migrationClaimed) return `<section class="account-upgrade">
+    <div><strong>账号资料未刷新</strong><p>本地 HY2 凭据和节点配置未更改。可重试，会话失效时请重新登录。</p></div>
+    <button id="account-refresh" class="soft" type="button">重试</button>
+    <details><summary>重新登录</summary><form id="login-form-main" class="compact-form"><label>账号<input id="login-identity-main" required maxlength="37" autocomplete="username" placeholder="name#0000" /></label><label>密码<input id="login-password-main" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label><button class="soft wide" type="submit">登录</button></form></details>
+    <p class="error" role="status">${message}</p>
+  </section>`;
+  if (state.canAutoClaim) return `<section class="account-upgrade">
+    <div><strong>设置账号密码</strong><p>旧连接已安全升级，设置密码后可在其他设备登录。</p></div>
+    <form id="claim-form" class="inline-form"><input id="claim-password" aria-label="新密码" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位密码" /><button class="soft" type="submit">设置密码</button></form>
+    ${message ? '<details><summary>密码已设置？重新登录</summary><form id="login-form-main" class="compact-form"><label>账号<input id="login-identity-main" required maxlength="37" autocomplete="username" placeholder="name#0000" /></label><label>密码<input id="login-password-main" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label><button class="soft wide" type="submit">登录</button></form></details>' : ""}
+    <p class="error" role="status">${message}</p>
+  </section>`;
+  return `<section class="account-upgrade">
+    <div><strong>完成账号迁移</strong><p>当前 HY2 凭据已保留。可用已设置的账号密码登录，或使用管理员迁移码。</p></div>
+    <button id="account-refresh" class="soft" type="button">重试自动升级</button>
+    <details><summary>使用账号密码</summary><form id="login-form-main" class="compact-form"><label>账号<input id="login-identity-main" required maxlength="37" autocomplete="username" placeholder="name#0000" /></label><label>密码<input id="login-password-main" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label><button class="soft wide" type="submit">登录并迁移</button></form></details>
+    <details><summary>使用管理员迁移码</summary>${migrationForm("main")}</details>
+    <p class="error" role="status">${message}</p>
+  </section>`;
 }
 
 function renderMain(): void {
@@ -95,7 +147,7 @@ function renderMain(): void {
       <section class="dashboard">
         <article class="card connection ${connected ? "connected" : ""}">
           <div class="card-head"><span>◉&nbsp; 代理连接</span><button id="connection-button" class="soft" ${pending || busy ? "disabled" : ""}>${connected ? "断开" : "连接"}</button></div>
-          <div class="connection-title"><div><strong>${statusText[state.status]}</strong><p>台湾 · TW-04 &nbsp; ◈ Hysteria 2</p></div><span class="face ${pending ? "thinking" : ""}">${face}</span></div>
+          <div class="connection-title"><div><strong>${statusText[state.status]}</strong><p>${state.nodeId} &nbsp; ◈ Hysteria 2</p></div><span class="face ${pending ? "thinking" : ""}">${face}</span></div>
           <div class="metrics"><div><b>—</b><small>延迟</small></div><div><b>↓ ${rate(state.downloadBps)}</b><small>下载</small></div><div><b>↑ ${rate(state.uploadBps)}</b><small>上传</small></div></div>
         </article>
         <article class="card usage">
@@ -106,13 +158,18 @@ function renderMain(): void {
         </article>
       </section>
       <section class="mode-card">
-        <div><strong>代理模式</strong><p>Rule 按规则分流；Global 将客户端接管的流量发送到台湾节点，局域网仍直连。</p></div>
+        <div><strong>代理模式</strong><p>Rule 按规则分流；Global 将客户端接管的流量发送到当前节点，局域网仍直连。</p></div>
         <div class="segments" role="group" aria-label="代理模式"><button data-mode="rule" class="${state.mode === "rule" ? "active" : ""}" ${pending || busy ? "disabled" : ""}>Rule</button><button data-mode="global" class="${state.mode === "global" ? "active" : ""}" ${pending || busy ? "disabled" : ""}>Global</button></div>
       </section>
+      ${accountPanel()}
       <p class="runtime-error" role="status">${state.error}</p>
     </div>`;
   document.querySelector<HTMLButtonElement>("#connection-button")!.addEventListener("click", toggleConnection);
   document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach(button => button.addEventListener("click", () => setMode(button.dataset.mode as Mode)));
+  document.querySelector<HTMLButtonElement>("#account-refresh")?.addEventListener("click", refreshAccount);
+  document.querySelector<HTMLFormElement>("#claim-form")?.addEventListener("submit", claimAccount);
+  document.querySelector<HTMLFormElement>("#login-form-main")?.addEventListener("submit", loginAccount);
+  document.querySelector<HTMLFormElement>("#migration-form-main")?.addEventListener("submit", claimMigration);
 }
 
 async function activate(event: SubmitEvent): Promise<void> {
@@ -123,10 +180,64 @@ async function activate(event: SubmitEvent): Promise<void> {
   const accountName = document.querySelector<HTMLInputElement>("#account")!.value.trim();
   try {
     state = await call<ClientState>("activate", { code, accountName });
+    activationError = "";
     renderMain();
   } catch {
-    renderActivation("激活失败，请检查网络、激活码和账号名后重试");
-  } finally { busy = false; }
+    activationError = "激活失败，请检查网络、激活码和账号名后重试";
+    renderActivation();
+  } finally {
+    busy = false;
+    if (state && !state.accountMode) void refreshAccount();
+  }
+}
+
+async function accountAction(command: string, args: Record<string, unknown>): Promise<void> {
+  if (busy) return;
+  busy = true;
+  try {
+    state = await call<ClientState>(command, args);
+    accountError = "";
+    activationError = "";
+    busy = false;
+    renderMain();
+  } catch (error) {
+    busy = false;
+    if (state) {
+      accountError = String(error);
+      renderMain();
+    } else {
+      activationError = String(error);
+      renderActivation();
+    }
+  }
+}
+
+async function loginAccount(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const main = (event.currentTarget as HTMLFormElement).id.endsWith("-main");
+  const suffix = main ? "-main" : "";
+  const identity = document.querySelector<HTMLInputElement>(`#login-identity${suffix}`)!.value;
+  const password = document.querySelector<HTMLInputElement>(`#login-password${suffix}`)!.value;
+  await accountAction("login_account", { identity, password });
+}
+
+async function claimAccount(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const password = document.querySelector<HTMLInputElement>("#claim-password")!.value;
+  await accountAction("claim_account", { password });
+}
+
+async function claimMigration(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const scope = (event.currentTarget as HTMLFormElement).id.endsWith("-main") ? "main" : "activation";
+  const identity = document.querySelector<HTMLInputElement>(`#migration-identity-${scope}`)!.value;
+  const migrationCode = document.querySelector<HTMLInputElement>(`#migration-code-${scope}`)!.value;
+  const password = document.querySelector<HTMLInputElement>(`#migration-password-${scope}`)!.value;
+  await accountAction("claim_migration", { identity, migrationCode, password });
+}
+
+async function refreshAccount(): Promise<void> {
+  await accountAction("refresh_account", {});
 }
 
 async function recoverProxy(): Promise<void> {
@@ -163,7 +274,7 @@ async function refresh(): Promise<void> {
     const next = await call<ClientState>("get_state");
     const needsRender = JSON.stringify(next) !== JSON.stringify(state);
     state = next;
-    if (needsRender) state.activated ? renderMain() : renderActivation(state.error);
+    if (needsRender) state.activated ? renderMain() : renderActivation(activationError || state.error);
   } catch { /* app startup can briefly race Rust setup */ }
 }
 
