@@ -268,6 +268,7 @@ install -d -m 0755 -o root -g root /etc/systemd/system/hysteria-control.service.
 cat > /etc/systemd/system/hysteria-control.service.d/90-sam-node-agent.conf <<'EOF'
 [Unit]
 ConditionPathExists=!/etc/sam-node-agent/active
+ConditionPathExists=!/var/lib/sam-node-transition/final-snapshot-seal
 EOF
 
 cat > /usr/local/sbin/sam-node-agentctl <<'EOF'
@@ -289,6 +290,7 @@ LEGACY_DB=/var/lib/hysteria-control/control.db
 DISCARD_STATS=/var/lib/sam-node-transition/discard-old-stats
 RESTORE_ACTIVE=/var/lib/sam-node-transition/restore-agent-active
 REMIGRATION_REQUIRED=/var/lib/sam-node-transition/requires-remigration
+FINAL_SNAPSHOT=/var/lib/sam-node-transition/final-snapshot-seal
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "run as root" >&2
@@ -531,6 +533,131 @@ finally:
 PY
 }
 
+final_snapshot() {
+  /usr/bin/python3 - "$LEGACY_DB" "$FINAL_SNAPSHOT" "$1" <<'PY'
+import hashlib, os, sqlite3, stat, sys, tempfile, urllib.parse
+
+database, marker, operation = sys.argv[1:]
+if operation not in ("write", "check"):
+    raise SystemExit("invalid final snapshot operation")
+
+def check_journals():
+    for suffix in ("-wal", "-journal"):
+        try:
+            if os.path.getsize(database + suffix):
+                raise SystemExit("legacy DB has an uncheckpointed journal")
+        except FileNotFoundError:
+            pass
+
+check_journals()
+if operation == "write":
+    uri = "file:" + urllib.parse.quote(database, safe="/") + "?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True, timeout=1) as db:
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise SystemExit("legacy DB quick_check failed")
+else:
+    details = os.lstat(marker)
+    if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o600:
+        raise SystemExit("invalid final snapshot seal")
+    with open(marker, "rb") as source:
+        sealed = source.read(80)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(database, flags)
+try:
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode):
+        raise SystemExit("legacy DB is not a regular file")
+    digest = hashlib.sha256()
+    while chunk := os.read(fd, 1024 * 1024):
+        digest.update(chunk)
+    after = os.fstat(fd)
+finally:
+    os.close(fd)
+identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+if identity(before) != identity(after):
+    raise SystemExit("legacy DB changed while sealing")
+check_journals()
+record = ("sha256:" + digest.hexdigest() + "\n").encode("ascii")
+
+if operation == "check":
+    if sealed != record:
+        raise SystemExit("final snapshot seal no longer matches the legacy DB")
+    raise SystemExit(0)
+
+fd, temporary = tempfile.mkstemp(prefix=".final-snapshot.", dir=os.path.dirname(marker))
+try:
+    with os.fdopen(fd, "wb") as output:
+        output.write(record)
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, 0o600)
+    os.chown(temporary, 0, 0)
+    os.replace(temporary, marker)
+    directory = os.open(os.path.dirname(marker), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+finally:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+PY
+}
+
+write_final_snapshot() { final_snapshot write; }
+final_snapshot_matches() { final_snapshot check; }
+
+sealed_legacy_ready() {
+  ! systemctl is-active --quiet "$OLD" && \
+    ! check_listener 18080 >/dev/null 2>&1 && final_snapshot_matches
+}
+
+legacy_source_ready() {
+  old_state_healthy || sealed_legacy_ready
+}
+
+legacy_switch_ready() {
+  systemctl is-active --quiet "$OLD" || sealed_legacy_ready
+}
+
+invalidate_final_snapshot() {
+  if [ -e "$FINAL_SNAPSHOT" ]; then
+    write_marker "$REMIGRATION_REQUIRED" || return 1
+    clear_marker "$FINAL_SNAPSHOT"
+  fi
+}
+
+seal_final_snapshot() {
+  [ ! -e "$ACTIVE" ] && [ ! -e "$RESTORE_ACTIVE" ] && \
+    [ ! -e /etc/sam-node-agent/rollback ] || {
+      echo "cannot seal during an Auth transition" >&2
+      return 1
+    }
+  ! systemctl is-active --quiet "$OLD" || {
+    echo "stop $OLD before sealing the final snapshot" >&2
+    return 1
+  }
+  ! check_listener 18080 >/dev/null 2>&1 || {
+    echo "Auth port 18080 is still listening" >&2
+    return 1
+  }
+  systemctl is-active --quiet "$AGENT" && check_mode shadow && check_cache && \
+    agent check-auth >/dev/null && legacy_discard_ready || {
+      echo "node Agent must be healthy, fresh, and shadow before sealing" >&2
+      return 1
+    }
+  write_final_snapshot
+  if ! sealed_legacy_ready || ! check_mode shadow || ! check_cache; then
+    clear_marker "$FINAL_SNAPSHOT" || true
+    echo "final snapshot state changed while sealing" >&2
+    return 1
+  fi
+  echo "final legacy snapshot sealed; migrate this exact DB before switch-auth"
+}
+
 write_active() {
   write_marker "$ACTIVE"
 }
@@ -641,6 +768,7 @@ recover_old() {
       check_mode shadow || return 1
     fi
   fi
+  invalidate_final_snapshot || return 1
   old_was_healthy=0
   old_auth_healthy && old_was_healthy=1
   if [ "$old_was_healthy" -eq 0 ]; then
@@ -686,6 +814,17 @@ recover_old() {
 
 reconcile() {
   if [ ! -e "$ACTIVE" ]; then
+    if [ -e "$FINAL_SNAPSHOT" ]; then
+      [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready || {
+        echo "warning: final snapshot seal is invalid; old Auth remains stopped" >&2
+        return 1
+      }
+      set_port 18081 && persist_shadow && check_cache || return 1
+      if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+        stop_service "$COMPAT" || return 1
+      fi
+      return
+    fi
     agent_safe=1
     preserve_active=0
     if [ -e "$RESTORE_ACTIVE" ]; then
@@ -896,6 +1035,10 @@ rollback_auth() {
     }
   fi
   trap 'rollback_failed || true; exit 1' HUP INT TERM
+  invalidate_final_snapshot || {
+    rollback_failed
+    return 1
+  }
   agent_ready=1
   systemctl restart "$AGENT" || agent_ready=0
   if [ "$agent_ready" -eq 1 ]; then
@@ -943,6 +1086,7 @@ switch_auth() {
     return 2
   fi
   if verify_active; then
+    clear_marker "$FINAL_SNAPSHOT" || return 1
     if [ "$remigration_ack" -eq 1 ]; then
       clear_active_restore || return 1
       clear_marker "$REMIGRATION_REQUIRED" || return 1
@@ -953,6 +1097,7 @@ switch_auth() {
   if verify_agent_active; then
     systemctl start "$COMPAT" >/dev/null 2>&1 || true
     if wait_active; then
+      clear_marker "$FINAL_SNAPSHOT" || return 1
       if [ "$remigration_ack" -eq 1 ]; then
         clear_active_restore || return 1
         clear_marker "$REMIGRATION_REQUIRED" || return 1
@@ -964,7 +1109,7 @@ switch_auth() {
     return 1
   fi
   if [ "$remigration_ack" -eq 1 ]; then
-    [ ! -e "$RESTORE_ACTIVE" ] && old_state_healthy || {
+    [ ! -e "$RESTORE_ACTIVE" ] && legacy_source_ready || {
       echo "remigration cannot be confirmed during an Auth transition" >&2
       return 1
     }
@@ -985,7 +1130,10 @@ switch_auth() {
   }
   if [ ! -e "$ACTIVE" ]; then
     systemctl is-active --quiet "$AGENT"
-    systemctl is-active --quiet "$OLD"
+    legacy_switch_ready || {
+      echo "old Auth must be running or the final snapshot seal must match" >&2
+      return 1
+    }
     persist_shadow >/dev/null
     check_cache
     agent check-auth >/dev/null
@@ -1007,6 +1155,10 @@ switch_auth() {
   systemctl restart "$AGENT"
   wait_active
   trap - EXIT HUP INT TERM
+  clear_marker "$FINAL_SNAPSHOT" || {
+    echo "warning: active, but the final snapshot seal could not be cleared" >&2
+    return 1
+  }
   clear_active_restore || \
     echo "warning: remove $RESTORE_ACTIVE manually" >&2
   if [ "$remigration_ack" -eq 1 ]; then
@@ -1020,10 +1172,11 @@ switch_auth() {
 
 case "${1:-}" in
   reconcile) reconcile ;;
+  seal-final-snapshot) seal_final_snapshot ;;
   switch-auth) switch_auth "${2:-}" ;;
   rollback-auth) rollback_auth ;;
   status) agent status ;;
-  *) echo "usage: sam-node-agentctl {status|switch-auth [remigration-complete]|rollback-auth}" >&2; exit 2 ;;
+  *) echo "usage: sam-node-agentctl {status|seal-final-snapshot|switch-auth [remigration-complete]|rollback-auth}" >&2; exit 2 ;;
 esac
 EOF
 chmod 0750 /usr/local/sbin/sam-node-agentctl
