@@ -23,6 +23,12 @@ if [ ! -s "$SOURCE_DIR/control.py" ]; then
   echo "control.py must be next to install.sh" >&2
   exit 1
 fi
+if [ ! -s "$SOURCE_DIR/static/admin/tabler.min.css" ] || \
+   [ ! -s "$SOURCE_DIR/static/admin/manrope-latin.woff2" ] || \
+   [ ! -s "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" ]; then
+  echo "administrator static assets and notices are missing" >&2
+  exit 1
+fi
 if [ ! -s "$SOURCE_DIR/$APK_NAME" ] || [ ! -s "$SOURCE_DIR/$SOURCE_NAME" ]; then
   echo "APK and corresponding source archive must be next to install.sh" >&2
   exit 1
@@ -38,6 +44,7 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root "$APP_DIR"
+install -d -m 0755 -o root -g root "$APP_DIR/static/admin"
 install -d -m 0755 -o root -g root "$DOWNLOAD_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
@@ -58,6 +65,12 @@ if [ -s "$APP_DIR/control.py" ]; then
   cp -p "$APP_DIR/control.py" "$BACKUP_DIR/control.py.$backup_stamp.bak"
 fi
 install -m 0755 -o root -g root "$SOURCE_DIR/control.py" "$APP_DIR/control.py"
+install -m 0644 -o root -g root "$SOURCE_DIR/static/admin/tabler.min.css" \
+  "$APP_DIR/static/admin/tabler.min.css"
+install -m 0644 -o root -g root "$SOURCE_DIR/static/admin/manrope-latin.woff2" \
+  "$APP_DIR/static/admin/manrope-latin.woff2"
+install -m 0644 -o root -g root "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" \
+  "$APP_DIR/THIRD-PARTY-NOTICES.md"
 install -m 0644 -o root -g root "$SOURCE_DIR/$APK_NAME" "$DOWNLOAD_DIR/$APK_NAME"
 install -m 0644 -o root -g root "$SOURCE_DIR/$SOURCE_NAME" "$DOWNLOAD_DIR/$SOURCE_NAME"
 

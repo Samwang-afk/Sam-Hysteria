@@ -47,7 +47,21 @@ MIGRATION_CODE_SECONDS = 24 * 3600
 PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(2)
 ADMIN_USERNAME = "samwangafk"
 ADMIN_SESSION_SECONDS = 8 * 3600
+ADMIN_PENDING_SECONDS = 2 * 60
 ADMIN_FAILURE_WINDOW = 15 * 60
+ADMIN_NFC_FALLBACK = "https://bonjour.bio/zmjjkk"
+ADMIN_STATIC_FILES = {
+    "/admin/static/tabler-1.4.0.min.css": (
+        "tabler.min.css",
+        "text/css; charset=utf-8",
+        "7ef750bd10546a695d0b12767ad8048bd8f3ec5de7daefb1067f9d0daa3d1c9a",
+    ),
+    "/admin/static/manrope-v20-latin.woff2": (
+        "manrope-latin.woff2",
+        "font/woff2",
+        "a30ddcd349703aff7464c34bef3fffdff405ee50c113440d7c8693c02d210972",
+    ),
+}
 DOMAIN_RETENTION_SECONDS = 24 * 3600
 DOMAIN_BUCKET_HOST_LIMIT = 256
 DOMAIN_ADMIN_ROW_LIMIT = 5000
@@ -429,6 +443,16 @@ def password_record(password):
 
 def store_admin_password(db, password):
     salt = secrets.token_bytes(16)
+    stepup_salt = meta_value(db, "admin_stepup_salt")
+    stepup_hash = meta_value(db, "admin_stepup_hash")
+    if stepup_salt and stepup_hash:
+        try:
+            other_salt = base64.urlsafe_b64decode(stepup_salt.encode("ascii"))
+            other_hash = base64.urlsafe_b64decode(stepup_hash.encode("ascii"))
+        except (UnicodeError, ValueError):
+            raise ValueError("invalid administrator step-up record") from None
+        if hmac.compare_digest(admin_digest(password, other_salt), other_hash):
+            raise ValueError("administrator passwords must differ")
     try:
         version = int(meta_value(db, "admin_version") or "0") + 1
     except ValueError:
@@ -468,6 +492,111 @@ def reset_admin_password(db_path):
         store_admin_password(db, password)
         db.commit()
     return password
+
+
+def store_admin_stepup_password(db, password):
+    salt, digest = password_record(password)
+    primary_salt = meta_value(db, "admin_salt")
+    primary_hash = meta_value(db, "admin_hash")
+    try:
+        primary_salt = base64.urlsafe_b64decode(primary_salt.encode("ascii"))
+        primary_hash = base64.urlsafe_b64decode(primary_hash.encode("ascii"))
+    except (AttributeError, UnicodeError, ValueError):
+        raise ValueError("administrator primary password is not configured") from None
+    if hmac.compare_digest(admin_digest(password, primary_salt), primary_hash):
+        raise ValueError("administrator passwords must differ")
+    set_meta(db, "admin_stepup_salt", base64.urlsafe_b64encode(salt).decode("ascii"))
+    set_meta(db, "admin_stepup_hash", base64.urlsafe_b64encode(digest).decode("ascii"))
+    set_meta(db, "admin_version", int(meta_value(db, "admin_version") or "0") + 1)
+
+
+def reset_admin_stepup_password(db_path):
+    password = secrets.token_urlsafe(18)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        store_admin_stepup_password(db, password)
+        db.commit()
+    return password
+
+
+def verify_admin_stepup_password(db_path, password):
+    if not isinstance(password, str) or not 1 <= len(password) <= 1024:
+        return None
+    with closing(db_connect(db_path)) as db:
+        values = {
+            row["key"]: row["value"]
+            for row in db.execute(
+                """SELECT key, value FROM meta
+                    WHERE key IN ('admin_stepup_salt','admin_stepup_hash','admin_version')"""
+            )
+        }
+    try:
+        salt = base64.urlsafe_b64decode(values["admin_stepup_salt"].encode("ascii"))
+        expected = base64.urlsafe_b64decode(values["admin_stepup_hash"].encode("ascii"))
+        version = int(values["admin_version"])
+    except (AttributeError, KeyError, UnicodeError, ValueError):
+        return None
+    return version if hmac.compare_digest(admin_digest(password, salt), expected) else None
+
+
+def store_admin_nfc_token(db, token):
+    if not DEVICE_AUTH_RE.fullmatch(token):
+        raise ValueError("invalid administrator NFC token")
+    set_meta(db, "admin_nfc_hash", base64.urlsafe_b64encode(secret_hash(token)).decode("ascii"))
+    set_meta(db, "admin_version", int(meta_value(db, "admin_version") or "0") + 1)
+
+
+def reset_admin_nfc_token(db_path):
+    token = secrets.token_urlsafe(32)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        store_admin_nfc_token(db, token)
+        db.commit()
+    return token
+
+
+def reset_admin_nfc_to_file(db_path, admin_host, output_path):
+    host = normalize_http_host(admin_host)
+    path = os.path.abspath(output_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        payload = f"https://{host}/nfc/{token}\n".encode("ascii")
+        if os.write(fd, payload) != len(payload):
+            raise OSError("short administrator NFC file write")
+        os.fsync(fd)
+        with closing(db_connect(db_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            store_admin_nfc_token(db, token)
+            db.commit()
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+    return path
+
+
+def verify_admin_nfc_token(db_path, token):
+    if not isinstance(token, str) or not DEVICE_AUTH_RE.fullmatch(token):
+        return None
+    with closing(db_connect(db_path)) as db:
+        encoded = meta_value(db, "admin_nfc_hash")
+        version = meta_value(db, "admin_version")
+    try:
+        expected = base64.urlsafe_b64decode(encoded.encode("ascii"))
+        version = int(version)
+    except (AttributeError, UnicodeError, ValueError):
+        return None
+    return version if hmac.compare_digest(secret_hash(token), expected) else None
 
 
 def admin_credential_version(db_path):
@@ -1644,6 +1773,18 @@ def account_topup(db_path, account_id, amount_bytes, timestamp=None):
             raise ValueError("account not found")
 
 
+def account_set_quota(db_path, account_id, quota_bytes):
+    if (not isinstance(account_id, int) or account_id < 1
+            or not 1024 ** 3 <= quota_bytes <= 10240 * 1024 ** 3):
+        raise ValueError("invalid account quota")
+    with closing(db_connect(db_path)) as db:
+        if db.execute(
+            "UPDATE accounts SET quota_bytes = ? WHERE id = ?",
+            (quota_bytes, account_id),
+        ).rowcount != 1:
+            raise ValueError("account not found")
+
+
 def account_set_expiry(db_path, account_id, expires_at):
     if (not isinstance(account_id, int) or account_id < 1
             or not isinstance(expires_at, int) or expires_at < 1):
@@ -2619,8 +2760,31 @@ class AdminState:
     def __init__(self):
         self.lock = threading.Lock()
         self.sessions = {}
+        self.pending = {}
         self.failures_by_ip = {}
         self.global_failures = []
+
+    def _prune_sessions(self, timestamp):
+        for token, session in list(self.sessions.items()):
+            if session["expires"] <= timestamp:
+                del self.sessions[token]
+        for token, pending in list(self.pending.items()):
+            if pending["expires"] <= timestamp:
+                del self.pending[token]
+
+    def _create_session(self, version, timestamp):
+        if len(self.sessions) >= 32:
+            oldest = min(self.sessions, key=lambda token: self.sessions[token]["created"])
+            del self.sessions[oldest]
+        token = secrets.token_urlsafe(32)
+        self.sessions[token] = {
+            "created": timestamp,
+            "expires": timestamp + ADMIN_SESSION_SECONDS,
+            "version": version,
+            "csrf": secrets.token_urlsafe(32),
+            "flash": None,
+        }
+        return token, dict(self.sessions[token])
 
     def _prune_failures(self, timestamp):
         cutoff = timestamp - ADMIN_FAILURE_WINDOW
@@ -2648,30 +2812,69 @@ class AdminState:
 
     def create_session(self, version, timestamp):
         with self.lock:
-            for token, session in list(self.sessions.items()):
-                if session["expires"] <= timestamp:
-                    del self.sessions[token]
-            if len(self.sessions) >= 32:
-                oldest = min(self.sessions, key=lambda token: self.sessions[token]["created"])
-                del self.sessions[oldest]
-            token = secrets.token_urlsafe(32)
-            self.sessions[token] = {
-                "created": timestamp,
-                "expires": timestamp + ADMIN_SESSION_SECONDS,
-                "version": version,
-                "csrf": secrets.token_urlsafe(32),
-                "flash": None,
-            }
-            return token, dict(self.sessions[token])
+            self._prune_sessions(timestamp)
+            return self._create_session(version, timestamp)
+
+    def create_pending(self, version, stage, timestamp):
+        if stage not in {"choice", "nfc"}:
+            raise ValueError("invalid pending stage")
+        with self.lock:
+            self._prune_sessions(timestamp)
+            if len(self.pending) >= 32:
+                oldest = min(self.pending, key=lambda token: self.pending[token]["created"])
+                del self.pending[oldest]
+            return self._create_pending_locked(version, stage, timestamp)
+
+    def pending_session(self, token, version, stage, timestamp):
+        if not token or version is None:
+            return None
+        with self.lock:
+            self._prune_sessions(timestamp)
+            pending = self.pending.get(token)
+            if not pending or pending["version"] != version or pending["stage"] != stage:
+                return None
+            return dict(pending)
+
+    def transition_pending(self, token, version, source, target, timestamp):
+        if target != "nfc":
+            raise ValueError("invalid pending transition")
+        with self.lock:
+            self._prune_sessions(timestamp)
+            pending = self.pending.get(token)
+            if not pending or pending["version"] != version or pending["stage"] != source:
+                return None
+            del self.pending[token]
+            return self._create_pending_locked(version, target, timestamp)
+
+    def _create_pending_locked(self, version, stage, timestamp):
+        token = secrets.token_urlsafe(32)
+        self.pending[token] = {
+            "created": timestamp,
+            "expires": timestamp + ADMIN_PENDING_SECONDS,
+            "version": version,
+            "stage": stage,
+            "csrf": secrets.token_urlsafe(32),
+        }
+        return token, dict(self.pending[token])
+
+    def promote_pending(self, token, version, stage, timestamp):
+        with self.lock:
+            self._prune_sessions(timestamp)
+            pending = self.pending.get(token)
+            if not pending or pending["version"] != version or pending["stage"] != stage:
+                return None
+            del self.pending[token]
+            return self._create_session(version, timestamp)
 
     def session(self, token, version, timestamp):
         if not token or version is None:
             return None
         with self.lock:
+            self._prune_sessions(timestamp)
             session = self.sessions.get(token)
             if not session:
                 return None
-            if session["expires"] <= timestamp or session["version"] != version:
+            if session["version"] != version:
                 del self.sessions[token]
                 return None
             return dict(session)
@@ -2756,8 +2959,13 @@ def admin_overview(db_path, timestamp=None):
             db.execute(
                 """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx,
                           (SELECT COUNT(*) FROM devices d
-                            WHERE d.account_id = a.id AND d.enabled = 1
-                              AND d.last_seen_at >= ?) AS recent_devices
+                             WHERE d.account_id = a.id AND d.enabled = 1
+                              AND d.last_seen_at >= ?) AS recent_devices,
+                          (SELECT COUNT(*) FROM devices d
+                             WHERE d.account_id = a.id AND d.enabled = 1) AS total_devices,
+                          (SELECT COUNT(*) FROM devices d
+                             WHERE d.account_id = a.id AND d.enabled = 1
+                               AND d.last_profile_at IS NOT NULL) AS migrated_devices
                      FROM accounts a
                 LEFT JOIN usage_monthly u
                        ON u.account_id = a.id AND u.period_start = ?
@@ -2770,7 +2978,34 @@ def admin_overview(db_path, timestamp=None):
                  FROM usage_hourly WHERE hour >= ?""",
             (hour_start,),
         ).fetchone()
+        node_rows = list(db.execute(
+            """SELECT id, display_name, active, config_version, last_seen_at,
+                      health_status, health_json
+                 FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
+        ))
     accounts = [account_admin_view(row, period_start, timestamp) for row in rows]
+    for item in accounts:
+        if item["password_set_at"] is None:
+            item["migration"] = "待认领"
+        elif item["migrated_devices"] < item["total_devices"]:
+            item["migration"] = f"进行中 {item['migrated_devices']}/{item['total_devices']}"
+        else:
+            item["migration"] = "已迁移"
+    nodes = []
+    for row in node_rows:
+        try:
+            agent = json.loads(row["health_json"] or "{}").get("agent", {})
+        except (TypeError, ValueError, json.JSONDecodeError):
+            agent = {}
+        status = row["health_status"]
+        if not row["last_seen_at"] or row["last_seen_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS:
+            status = "down"
+        nodes.append({
+            **dict(row),
+            "status": status,
+            "agent_version": agent.get("agent_version") if isinstance(agent, dict) else None,
+            "mode": agent.get("mode") if isinstance(agent, dict) else None,
+        })
     stats_fresh = last_stats >= timestamp - 120
     return {
         "accounts": accounts,
@@ -2785,6 +3020,7 @@ def admin_overview(db_path, timestamp=None):
         "recent_traffic": recent["tx"] + recent["rx"],
         "last_stats": last_stats,
         "stats_fresh": stats_fresh,
+        "nodes": nodes,
     }
 
 
@@ -2792,7 +3028,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     period_start, _ = month_bounds(timestamp)
     current_hour = timestamp - timestamp % 3600
-    first_hour = current_hour - 23 * 3600
+    first_hour = current_hour - (90 * 24 - 1) * 3600
     with closing(db_connect(db_path)) as db:
         row = db.execute(
             """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx
@@ -2806,7 +3042,8 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             raise ValueError("account not found")
         devices = list(
             db.execute(
-                """SELECT id, platform, enabled, activated_at, last_seen_at
+                """SELECT id, platform, enabled, activated_at, last_seen_at,
+                          client_version, last_profile_at
                      FROM devices WHERE account_id = ? ORDER BY activated_at DESC""",
                 (account_id,),
             )
@@ -2841,6 +3078,12 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             last_domain = int(meta_value(db, "last_domain_stats_at") or "0")
         except ValueError:
             last_domain = 0
+        pending_migration_codes = db.execute(
+            """SELECT COUNT(*) AS count, MAX(expires_at) AS expires_at
+                 FROM migration_codes
+                WHERE account_id = ? AND used_at IS NULL AND expires_at > ?""",
+            (account_id, timestamp),
+        ).fetchone()
     domains = {}
     for item in domain_rows:
         date = datetime.datetime.fromtimestamp(
@@ -2872,14 +3115,20 @@ def admin_account_detail(db_path, account_id, timestamp=None):
         "stats_fresh": last_stats >= timestamp - 120,
         "last_domain": last_domain,
         "domain_fresh": last_domain >= timestamp - 15,
+        "migration": {
+            "claimed": row["password_set_at"] is not None,
+            "pending_codes": pending_migration_codes["count"],
+            "latest_code_expiry": pending_migration_codes["expires_at"],
+        },
     }
 
 
 ADMIN_CSS = """
+@font-face{font-family:Manrope;src:url('/admin/static/manrope-v20-latin.woff2') format('woff2');font-style:normal;font-weight:200 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 :root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#536057;--accent:#164f36;--accent2:#eef4ec;--line:#d7ddd7;--field:#fff;--danger:#9d2929;--good:#17683f}
 @media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent2:#1b261e;--line:#36423a;--field:#182019;--danger:#ff9c9c;--good:#8bd4a5}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1080px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(460px,100%);margin:10vh auto 0}.login form{display:grid;gap:18px;margin-top:30px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
-@media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split{grid-template-columns:1fr}.primary{color:var(--bg)}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Manrope,system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1180px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800;letter-spacing:.02em}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:18px;margin-bottom:16px}.section-head h2{margin:0}.search{width:min(280px,100%)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--field) 80%,transparent)}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--field)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split,.stepup-options{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(620px,100%);margin:8vh auto 0}.login form{display:grid;gap:18px;margin-top:24px}.stepup-options section{margin-top:24px;padding:22px;border:1px solid var(--line);border-radius:9px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+@media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split,.stepup-options{grid-template-columns:1fr}.section-head{align-items:stretch;flex-direction:column}.nfc-step{order:-1}.primary{color:var(--bg)}}
 @media(max-width:430px){.metrics{grid-template-columns:1fr}.button,button{min-height:46px}}
 """
 
@@ -2889,14 +3138,14 @@ def admin_page(title, lead, content, csrf=None, flash=None, login=False):
     lead_text = html.escape(str(lead))
     if login:
         navigation = ""
-        main_class = ' class="login"'
+        main_class = ' class="container-xl login"'
         footer = ""
     else:
         csrf_value = html.escape(csrf or "", quote=True)
         navigation = f"""<nav class="nav"><a class="button" href="/admin/">总览</a>
 <a class="button" href="">刷新</a><form action="/admin/logout" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><button type="submit">退出</button></form></nav>"""
-        main_class = ""
+        main_class = ' class="container-xl"'
         footer = f"<footer>管理员：{ADMIN_USERNAME} · 时间与流量月份均按北京时间（UTC+8）计算。</footer>"
     flash_html = ""
     if flash:
@@ -2905,7 +3154,8 @@ def admin_page(title, lead, content, csrf=None, flash=None, login=False):
         flash_html = f'<div class="{class_name}" role="status">{html.escape(str(message))}</div>'
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
-<link rel="icon" href="data:,"><title>{title_text} · Sam’s Hysteria2</title><style>{ADMIN_CSS}</style></head>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="/admin/static/tabler-1.4.0.min.css">
+<title>{title_text} · Sam’s Hysteria2</title><style>{ADMIN_CSS}</style></head>
 <body><main{main_class}><header class="top"><div><p class="brand">Sam’s Hysteria2 管理</p><h1>{title_text}</h1>
 <p class="lead">{lead_text}</p></div>{navigation}</header>{flash_html}{content}
 {footer}</main></body></html>""".encode("utf-8")
@@ -2916,8 +3166,38 @@ def admin_login_page(message=None):
     content = f"""{error}<form action="/admin/login" method="post">
 <label>管理员账号<input name="username" autocomplete="username" required maxlength="128"></label>
 <label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
-<button class="primary" type="submit">登录</button></form>"""
-    return admin_page("管理员登录", "输入后台账号和密码。", content, login=True)
+<button class="primary" type="submit">继续安全验证</button></form>"""
+    return admin_page("管理员登录", "先验证主密码，再使用二级密码或 NFC 名片。", content, login=True)
+
+
+def admin_stepup_page(csrf, message=None):
+    csrf_value = html.escape(csrf, quote=True)
+    error = "" if not message else f'<div class="flash error" role="alert">{html.escape(message)}</div>'
+    content = f"""{error}<div class="stepup-options">
+<section class="password-step"><h2>电脑：二级密码</h2><form action="/admin/step-up/password" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}">
+<input type="hidden" name="username" value="{html.escape(ADMIN_USERNAME, quote=True)}" autocomplete="username">
+<label>二级密码<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+<button class="primary" type="submit">进入后台</button></form></section>
+<section class="nfc-step"><h2>手机：NFC 名片</h2><p>请在同一默认浏览器中继续，然后碰一下已登记的 NFC 名片。</p>
+<form action="/admin/step-up/nfc" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
+<button type="submit">开始 NFC 验证</button></form>
+<p class="hint">静态 NFC 标签可被近距离复制，因此它只能与刚才的主密码组合使用。</p></section></div>"""
+    return admin_page("二次验证", "选择适合当前设备的验证方式。", content, login=True)
+
+
+def admin_nfc_wait_page():
+    content = """<section><h2>等待碰卡</h2><p>两分钟内，用这台手机碰一下 NFC 名片，并允许系统在当前默认浏览器打开链接。</p>
+<p class="hint">若系统打开了另一个浏览器或隔离 WebView，验证会被拒绝并打开普通数字名片。</p>
+<p><a class="button" href="/admin/login">重新登录</a></p></section>"""
+    return admin_page("NFC 验证", "验证只在当前浏览器中有效。", content, login=True)
+
+
+def admin_nfc_result_page(target):
+    target_json = json.dumps(target)
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>正在继续</title></head><body><p>正在继续…</p><script>location.replace({target_json})</script></body></html>""".encode("utf-8")
 
 
 def admin_overview_page(data, csrf, flash=None):
@@ -2927,17 +3207,36 @@ def admin_overview_page(data, csrf, flash=None):
     rows = []
     for item in data["accounts"]:
         identity = html.escape(f"{item['name']} #{item['tag']}")
-        account_online = "暂不可确认" if not data["stats_fresh"] else str(item["recent_devices"])
+        account_online = (
+            f"暂不可确认 / {item['total_devices']}"
+            if not data["stats_fresh"]
+            else f"{item['recent_devices']} / {item['total_devices']}"
+        )
         status_class = "status good" if item["status"] == "正常" else "status"
         rows.append(
-            f"""<tr><td><a href="/admin/account/{item['id']}">{identity}</a></td>
+            f"""<tr data-account-row data-search="{identity.lower()}"><td><a href="/admin/account/{item['id']}">{identity}</a></td>
 <td>{account_online}</td><td>{format_bytes(item['used'])}</td><td>{format_bytes(item['remaining'])}</td>
 <td>{format_bytes(item['bonus'])}</td><td>{format_cn_time(item['expires_at'])}</td>
-<td class="{status_class}">{item['status']}</td></tr>"""
+<td class="{status_class}">{item['status']}</td><td>{html.escape(item['migration'])}</td></tr>"""
         )
     if not rows:
-        rows.append('<tr><td colspan="7" class="empty">暂无账号</td></tr>')
+        rows.append('<tr><td colspan="8" class="empty">暂无账号</td></tr>')
+    node_rows = []
+    status_labels = {"ok": "正常", "degraded": "降级", "down": "离线", "unknown": "未知"}
+    for node in data["nodes"]:
+        status = status_labels.get(node["status"], "未知")
+        status_class = "status good" if node["status"] == "ok" else "status"
+        node_rows.append(
+            f"<tr><td>{html.escape(node['display_name'])}</td><td class=\"{status_class}\">{status}</td>"
+            f"<td>{'主节点' if node['active'] else '备用'}</td><td>{html.escape(node['mode'] or '—')}</td>"
+            f"<td>{html.escape(node['agent_version'] or '—')}</td><td>{node['config_version']}</td>"
+            f"<td>{format_cn_time(node['last_seen_at']) if node['last_seen_at'] else '从未'}</td></tr>"
+        )
+    if not node_rows:
+        node_rows.append('<tr><td colspan="7" class="empty">尚未登记节点</td></tr>')
     content = f"""
+<section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>Auth 状态</th><th>角色</th><th>模式</th><th>Agent 版本</th><th>配置版本</th><th>最后上报</th></tr></thead>
+<tbody>{''.join(node_rows)}</tbody></table></div></section>
 <section><h2>服务概况</h2><div class="metrics">
 <div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
 <div class="metric"><strong>{online}</strong><span>在线设备</span></div>
@@ -2950,8 +3249,10 @@ def admin_overview_page(data, csrf, flash=None):
 <label>每月基础额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="200" required></label>
 <label>兑换有效期（小时）<input name="ttl_hours" type="number" min="1" max="168" value="24" required></label>
 <button class="primary" type="submit">创建激活码</button></form></section>
-<section><h2>账号</h2><div class="table-wrap"><table><thead><tr><th>账号</th><th>在线设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th></tr></thead>
-<tbody>{''.join(rows)}</tbody></table></div></section>"""
+<section><div class="section-head"><h2>账号</h2><label class="search">搜索账号<input id="account-search" type="search" autocomplete="off" placeholder="名称或编号"></label></div>
+<div class="table-wrap"><table><thead><tr><th>账号</th><th>在线 / 总设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th><th>迁移</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div></section>
+<script>(()=>{{const input=document.getElementById("account-search"),rows=[...document.querySelectorAll("[data-account-row]")];input?.addEventListener("input",()=>{{const query=input.value.trim().toLowerCase();rows.forEach(row=>row.hidden=!row.dataset.search.includes(query))}})}})();</script>"""
     return admin_page("管理总览", "查看账号、流量和设备状态。", content, csrf, flash)
 
 
@@ -2983,10 +3284,12 @@ def admin_account_page(data, csrf, flash=None):
 <button class="danger" type="submit">撤销</button></form>"""
         device_rows.append(
             f"<tr><td><code>{device_id}</code></td><td>{html.escape(device['platform'])}</td>"
-            f"<td>{state}</td><td>{format_cn_time(device['last_seen_at']) if device['last_seen_at'] else '从未'}</td><td>{action}</td></tr>"
+            f"<td>{state}</td><td>{html.escape(device['client_version'] or '—')}</td>"
+            f"<td>{'已升级' if device['last_profile_at'] else '旧客户端/未联系'}</td>"
+            f"<td>{format_cn_time(device['last_seen_at']) if device['last_seen_at'] else '从未'}</td><td>{action}</td></tr>"
         )
     if not device_rows:
-        device_rows.append('<tr><td colspan="5" class="empty">暂无设备</td></tr>')
+        device_rows.append('<tr><td colspan="7" class="empty">暂无设备</td></tr>')
     hourly_rows = []
     for item in data["hourly"]:
         hour = datetime.datetime.fromtimestamp(item["hour"], BEIJING_TZ).strftime(
@@ -3003,6 +3306,12 @@ def admin_account_page(data, csrf, flash=None):
     if not domain_rows:
         domain_rows.append('<tr><td colspan="3" class="empty">最近 24 小时没有可识别的域名记录</td></tr>')
     domain_updated = "尚无成功记录" if not data["last_domain"] else format_cn_time(data["last_domain"])
+    migration = data["migration"]
+    migration_state = "已设置账号密码" if migration["claimed"] else "待迁移认领"
+    code_state = (
+        f"{migration['pending_codes']} 个未使用，最近到期 {format_cn_time(migration['latest_code_expiry'])}"
+        if migration["pending_codes"] else "没有未使用迁移码"
+    )
     content = f"""
 <section><p><a href="/admin/">← 返回总览</a></p><div class="metrics">
 <div class="metric"><strong>{format_bytes(account['quota_bytes'])}</strong><span>基础月额度</span></div>
@@ -3010,15 +3319,22 @@ def admin_account_page(data, csrf, flash=None):
 <div class="metric"><strong>{format_bytes(account['used'])}</strong><span>本月已用</span></div>
 <div class="metric"><strong>{format_bytes(account['remaining'])}</strong><span>本月剩余</span></div></div>
 <p class="hint">状态：{account['status']} · 到期：{format_cn_time(account['expires_at'])}</p></section>
-<section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
+<section><h2>迁移与登录</h2><div class="notice">状态：{migration_state} · {code_state}。迁移码和重置密码只在操作成功后显示一次。</div>
+<div class="split"><div class="panel"><form action="/admin/account/{account['id']}/migration-code" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}"><button class="primary" type="submit">生成迁移码</button></form></div>
+<div class="panel"><form action="/admin/account/{account['id']}/password-reset" method="post" onsubmit="return confirm('确认重置账号密码并注销现有登录会话？')">
+<input type="hidden" name="csrf" value="{csrf_value}"><button class="danger" type="submit">重置账号密码</button></form></div></div></section>
+<section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/quota" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}"><label>基础月额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="{account['quota_bytes'] // 1024 ** 3}" required></label>
+<button class="primary" type="submit">保存基础额度</button></form></div><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><label>追加一次性流量（GB）<input name="amount_gb" type="number" min="1" max="10240" required></label>
 <p class="hint">只在当前北京时间自然月有效，可多次累加。</p><button class="primary" type="submit">追加流量</button></form></div>
 <div class="panel"><form action="/admin/account/{account['id']}/expiry" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
 <label>到期时间（北京时间）<input name="expires_at" type="datetime-local" value="{expiry_value}" required></label>
 <p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
-<div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
-<section><h2>最近 24 小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
+<div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
+<section><h2>最近 90 天小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
 <div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
@@ -3112,6 +3428,8 @@ def make_handler(cfg, master_key, public, runtime=None):
     download_slots = threading.BoundedSemaphore(4)
     admin_state = AdminState() if public else None
     admin_login_slot = threading.BoundedSemaphore(1) if public else None
+    admin_stepup_failures = AdminState() if public else None
+    admin_stepup_slot = threading.BoundedSemaphore(1) if public else None
     account_ip_failures = AdminState() if public else None
     account_identity_failures = AdminState() if public else None
     account_login_slots = threading.BoundedSemaphore(2) if public else None
@@ -3119,6 +3437,16 @@ def make_handler(cfg, master_key, public, runtime=None):
         "admin_origin",
         f"https://{cfg['sni']}:{int(cfg.get('public_port', 17748))}",
     )
+    admin_assets = {}
+    if public:
+        asset_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "admin")
+        for route, (filename, content_type, expected_hash) in ADMIN_STATIC_FILES.items():
+            path = os.path.join(asset_dir, filename)
+            with open(path, "rb") as source:
+                body = source.read()
+            if hashlib.sha256(body).hexdigest() != expected_hash:
+                raise ValueError(f"administrator asset checksum mismatch: {filename}")
+            admin_assets[route] = (body, content_type)
     artifacts = {} if central else {
         "/download/" + os.path.basename(cfg["download_apk"]): (
             cfg["download_apk"],
@@ -3316,6 +3644,12 @@ def make_handler(cfg, master_key, public, runtime=None):
             self.end_headers()
             self.wfile.write(body)
 
+        def send_cookies(self, cookies):
+            if isinstance(cookies, str):
+                cookies = (cookies,)
+            for cookie in cookies or ():
+                self.send_header("Set-Cookie", cookie)
+
         def send_admin_html(self, status, body, head_only=False, cookie=None, retry_after=None):
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -3326,12 +3660,12 @@ def make_handler(cfg, master_key, public, runtime=None):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                "img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; "
+                "default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; "
+                "script-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
+                "form-action 'self'; base-uri 'none'; "
                 "object-src 'none'; frame-ancestors 'none'",
             )
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
+            self.send_cookies(cookie)
             if retry_after is not None:
                 self.send_header("Retry-After", str(retry_after))
             self.end_headers()
@@ -3343,9 +3677,38 @@ def make_handler(cfg, master_key, public, runtime=None):
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
+            self.send_cookies(cookie)
             self.end_headers()
+
+        def send_nfc_result(self, target, cookies=(), head_only=False):
+            body = admin_nfc_result_page(target)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; "
+                "object-src 'none'; frame-ancestors 'none'",
+            )
+            self.send_cookies(cookies)
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def send_admin_asset(self, body, content_type, head_only=False):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
 
         def read_form(self):
             media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -3367,10 +3730,10 @@ def make_handler(cfg, master_key, public, runtime=None):
                 raise ValueError("invalid form")
             return {key: value[0] for key, value in values.items()}
 
-        def admin_cookie_token(self):
+        def admin_cookie_token(self, name="sam_admin"):
             try:
                 cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
-                token = cookie["sam_admin"].value
+                token = cookie[name].value
             except (http.cookies.CookieError, KeyError):
                 return None
             return token if re.fullmatch(r"[A-Za-z0-9_-]{40,128}", token) else None
@@ -3379,6 +3742,11 @@ def make_handler(cfg, master_key, public, runtime=None):
             token = self.admin_cookie_token()
             version = admin_credential_version(cfg["db"])
             return token, admin_state.session(token, version, now_ts())
+
+        def admin_pending_session(self, cookie_name, stage):
+            token = self.admin_cookie_token(cookie_name)
+            version = admin_credential_version(cfg["db"])
+            return token, admin_state.pending_session(token, version, stage, now_ts())
 
         def bearer(self):
             value = self.headers.get("Authorization", "")
@@ -3405,12 +3773,42 @@ def make_handler(cfg, master_key, public, runtime=None):
                 head_only,
             )
 
+        def route_nfc_get(self, head_only=False):
+            target = urllib.parse.urlsplit(self.path)
+            if target.path != "/nfc" and not target.path.startswith("/nfc/"):
+                return False
+            if head_only or target.query or target.fragment:
+                self.send_nfc_result(ADMIN_NFC_FALLBACK, head_only=head_only)
+                return True
+            match = re.fullmatch(r"/nfc/([A-Za-z0-9_-]{43})", target.path)
+            pending_token = self.admin_cookie_token("sam_admin_nfc")
+            version = verify_admin_nfc_token(cfg["db"], match.group(1)) if match else None
+            promoted = (
+                admin_state.promote_pending(pending_token, version, "nfc", now_ts())
+                if version is not None else None
+            )
+            if not promoted:
+                self.send_nfc_result(ADMIN_NFC_FALLBACK)
+                return True
+            formal_token, _ = promoted
+            cookies = (
+                "sam_admin_nfc=; Path=/nfc/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                f"sam_admin={formal_token}; Path=/; Max-Age={ADMIN_SESSION_SECONDS}; Secure; HttpOnly; SameSite=Strict",
+            )
+            self.send_nfc_result("/admin/", cookies)
+            return True
+
         def route_admin_get(self, head_only=False):
             target = urllib.parse.urlsplit(self.path)
             if not target.path.startswith("/admin"):
                 return False
             if target.query or target.fragment:
                 self.send_admin_not_found(head_only)
+                return True
+            asset = admin_assets.get(target.path)
+            if asset:
+                self.send_admin_asset(*asset, head_only=head_only)
                 return True
             if target.path == "/admin":
                 self.admin_redirect("/admin/", status=302)
@@ -3422,6 +3820,27 @@ def make_handler(cfg, master_key, public, runtime=None):
                 else:
                     self.send_admin_html(200, admin_login_page(), head_only)
                 return True
+            if target.path == "/admin/step-up":
+                if session:
+                    self.admin_redirect("/admin/", status=302)
+                    return True
+                pending_token, pending = self.admin_pending_session(
+                    "sam_admin_step", "choice"
+                )
+                if not pending:
+                    expired = "sam_admin_step=; Path=/admin/step-up; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
+                    self.admin_redirect("/admin/login", cookie=expired, status=302)
+                    return True
+                self.send_admin_html(
+                    200, admin_stepup_page(pending["csrf"]), head_only
+                )
+                return True
+            if target.path == "/admin/nfc-wait":
+                if session:
+                    self.admin_redirect("/admin/", status=302)
+                else:
+                    self.send_admin_html(200, admin_nfc_wait_page(), head_only)
+                return True
             match = re.fullmatch(r"/admin/account/([1-9][0-9]*)", target.path)
             connections_match = re.fullmatch(
                 r"/admin/account/([1-9][0-9]*)/connections", target.path
@@ -3430,7 +3849,10 @@ def make_handler(cfg, master_key, public, runtime=None):
                 self.send_admin_not_found(head_only)
                 return True
             if not session:
-                expired = "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
+                expired = (
+                    "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                    "sam_admin=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                )
                 self.admin_redirect("/admin/login", cookie=expired, status=302)
                 return True
             if connections_match:
@@ -3537,23 +3959,106 @@ def make_handler(cfg, master_key, public, runtime=None):
                         print(f"admin login failed source={address}", file=sys.stderr, flush=True)
                         self.send_admin_html(401, admin_login_page("账号或密码错误"))
                         return True
-                    token, _ = admin_state.create_session(version, timestamp)
+                    token, _ = admin_state.create_pending(version, "choice", timestamp)
                     cookie = (
-                        f"sam_admin={token}; Path=/admin; Max-Age={ADMIN_SESSION_SECONDS}; "
+                        f"sam_admin_step={token}; Path=/admin/step-up; Max-Age={ADMIN_PENDING_SECONDS}; "
                         "Secure; HttpOnly; SameSite=Strict"
                     )
-                    print(f"admin login succeeded source={address}", file=sys.stderr, flush=True)
-                    self.admin_redirect("/admin/", cookie=cookie)
+                    print(f"admin primary login succeeded source={address}", file=sys.stderr, flush=True)
+                    self.admin_redirect("/admin/step-up", cookie=cookie)
                     return True
                 finally:
                     admin_login_slot.release()
+
+            if target.path in {"/admin/step-up/password", "/admin/step-up/nfc"}:
+                pending_token, pending = self.admin_pending_session(
+                    "sam_admin_step", "choice"
+                )
+                if not pending:
+                    self.admin_redirect("/admin/login", status=303)
+                    return True
+                if self.headers.get("Origin") != admin_origin:
+                    self.send_admin_html(
+                        403, admin_stepup_page(pending["csrf"], "验证失败，请重试")
+                    )
+                    return True
+                try:
+                    form = self.read_form()
+                except RequestReadAborted:
+                    return True
+                except (ValueError, UnicodeError):
+                    self.send_admin_html(
+                        400, admin_stepup_page(pending["csrf"], "验证失败，请重试")
+                    )
+                    return True
+                if not hmac.compare_digest(form.get("csrf", ""), pending["csrf"]):
+                    self.send_admin_html(
+                        403, admin_stepup_page(pending["csrf"], "验证失败，请重试")
+                    )
+                    return True
+                if target.path.endswith("/nfc"):
+                    version = admin_credential_version(cfg["db"])
+                    transitioned = admin_state.transition_pending(
+                        pending_token, version, "choice", "nfc", timestamp
+                    )
+                    if not transitioned:
+                        self.admin_redirect("/admin/login", status=303)
+                        return True
+                    nfc_token, _ = transitioned
+                    cookies = (
+                        "sam_admin_step=; Path=/admin/step-up; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                        f"sam_admin_nfc={nfc_token}; Path=/nfc/; Max-Age={ADMIN_PENDING_SECONDS}; Secure; HttpOnly; SameSite=Strict",
+                    )
+                    self.admin_redirect("/admin/nfc-wait", cookie=cookies)
+                    return True
+                if admin_stepup_failures.rate_limited(address, timestamp):
+                    self.send_admin_html(
+                        429,
+                        admin_stepup_page(pending["csrf"], "验证失败，请重试"),
+                        retry_after=ADMIN_FAILURE_WINDOW,
+                    )
+                    return True
+                if not admin_stepup_slot.acquire(blocking=False):
+                    self.send_admin_html(
+                        429,
+                        admin_stepup_page(pending["csrf"], "验证失败，请重试"),
+                        retry_after=ADMIN_FAILURE_WINDOW,
+                    )
+                    return True
+                try:
+                    version = verify_admin_stepup_password(cfg["db"], form.get("password"))
+                    if version is None:
+                        admin_stepup_failures.record_failure(address, timestamp)
+                        print(f"admin step-up failed source={address}", file=sys.stderr, flush=True)
+                        self.send_admin_html(
+                            401, admin_stepup_page(pending["csrf"], "验证失败，请重试")
+                        )
+                        return True
+                    promoted = admin_state.promote_pending(
+                        pending_token, version, "choice", timestamp
+                    )
+                    if not promoted:
+                        self.admin_redirect("/admin/login", status=303)
+                        return True
+                    formal_token, _ = promoted
+                    cookies = (
+                        "sam_admin_step=; Path=/admin/step-up; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                        "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                        f"sam_admin={formal_token}; Path=/; Max-Age={ADMIN_SESSION_SECONDS}; Secure; HttpOnly; SameSite=Strict",
+                    )
+                    print(f"admin step-up succeeded source={address}", file=sys.stderr, flush=True)
+                    self.admin_redirect("/admin/", cookie=cookies)
+                    return True
+                finally:
+                    admin_stepup_slot.release()
 
             valid_paths = {
                 "/admin/logout",
                 "/admin/codes",
             }
             account_action = re.fullmatch(
-                r"/admin/account/([1-9][0-9]*)/(topup|expiry)", target.path
+                r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset)",
+                target.path,
             )
             device_action = re.fullmatch(
                 r"/admin/device/([A-Za-z0-9_-]{16,128})/revoke", target.path
@@ -3595,7 +4100,13 @@ def make_handler(cfg, master_key, public, runtime=None):
                     flush=True,
                 )
                 expired = "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
-                self.admin_redirect("/admin/login", cookie=expired)
+                self.admin_redirect(
+                    "/admin/login",
+                    cookie=(
+                        expired,
+                        "sam_admin=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+                    ),
+                )
                 return True
             try:
                 if target.path == "/admin/codes":
@@ -3609,6 +4120,14 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = "/admin/"
                     action_name = "code-created"
                     action_target = "new"
+                elif account_action and account_action.group(2) == "quota":
+                    account_id = int(account_action.group(1))
+                    quota_gb = int(form.get("quota_gb", ""))
+                    account_set_quota(cfg["db"], account_id, quota_gb * 1024 ** 3)
+                    admin_state.set_flash(token, "success", f"基础月额度已改为 {quota_gb} GB")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "account-quota"
+                    action_target = account_id
                 elif account_action and account_action.group(2) == "topup":
                     account_id = int(account_action.group(1))
                     amount_gb = int(form.get("amount_gb", ""))
@@ -3617,7 +4136,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-topup"
                     action_target = account_id
-                elif account_action:
+                elif account_action and account_action.group(2) == "expiry":
                     account_id = int(account_action.group(1))
                     value = form.get("expires_at", "")
                     if not re.fullmatch(
@@ -3633,6 +4152,20 @@ def make_handler(cfg, master_key, public, runtime=None):
                     admin_state.set_flash(token, "success", "到期时间已更新")
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-expiry"
+                    action_target = account_id
+                elif account_action and account_action.group(2) == "migration-code":
+                    account_id = int(account_action.group(1))
+                    migration_code = migration_code_create(cfg["db"], account_id)
+                    admin_state.set_flash(token, "success", f"迁移码（24 小时内使用）：{migration_code}")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "migration-code-created"
+                    action_target = account_id
+                elif account_action and account_action.group(2) == "password-reset":
+                    account_id = int(account_action.group(1))
+                    password = account_password_reset(cfg["db"], account_id)
+                    admin_state.set_flash(token, "success", f"新账号密码（仅显示一次）：{password}")
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "account-password-reset"
                     action_target = account_id
                 else:
                     device_id = urllib.parse.unquote(device_action.group(1))
@@ -3655,11 +4188,14 @@ def make_handler(cfg, master_key, public, runtime=None):
                 if target.path == "/admin/codes":
                     message = "创建失败：激活码已存在，或格式、额度、有效期不正确"
                     redirect = "/admin/"
-                elif account_action and account_action.group(2) == "topup":
+                elif account_action and account_action.group(2) in {"quota", "topup"}:
                     message = "追加失败：额度必须为 1–10240 GB"
                     redirect = f"/admin/account/{account_action.group(1)}"
-                elif account_action:
+                elif account_action and account_action.group(2) == "expiry":
                     message = "保存失败：请选择有效的北京时间"
+                    redirect = f"/admin/account/{account_action.group(1)}"
+                elif account_action:
+                    message = "操作失败：账号不存在或迁移状态已变化"
                     redirect = f"/admin/account/{account_action.group(1)}"
                 else:
                     message = "撤销失败：设备不存在"
@@ -4117,6 +4653,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
         def do_GET(self):
             if not self.central_guard():
                 return
+            if public and self.route_nfc_get():
+                return
             if public and self.route_admin_get():
                 return
             if public and not central and self.route_download():
@@ -4141,6 +4679,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
 
         def do_HEAD(self):
             if not self.central_guard():
+                return
+            if public and self.route_nfc_get(head_only=True):
                 return
             if public and self.route_admin_get(head_only=True):
                 return
@@ -4871,9 +5411,37 @@ def self_test():
         admin_password = init_db(db_path)
         assert isinstance(admin_password, str) and len(admin_password) == 24
         assert init_db(db_path) is None
-        admin_version = verify_admin_password(db_path, ADMIN_USERNAME, admin_password)
-        assert isinstance(admin_version, int)
+        initial_admin_version = verify_admin_password(
+            db_path, ADMIN_USERNAME, admin_password
+        )
+        assert isinstance(initial_admin_version, int)
         assert verify_admin_password(db_path, ADMIN_USERNAME, "wrong") is None
+        admin_stepup_password = reset_admin_stepup_password(db_path)
+        assert len(admin_stepup_password) == 24
+        admin_version = verify_admin_password(db_path, ADMIN_USERNAME, admin_password)
+        assert admin_version > initial_admin_version
+        assert verify_admin_stepup_password(db_path, admin_stepup_password) == admin_version
+        assert verify_admin_stepup_password(db_path, "wrong") is None
+        with closing(db_connect(db_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                store_admin_stepup_password(db, admin_password)
+                raise AssertionError("identical administrator passwords were accepted")
+            except ValueError:
+                db.rollback()
+        nfc_file = os.path.join(tmp, "administrator-nfc.txt")
+        assert reset_admin_nfc_to_file(
+            db_path, "admin.example.test", nfc_file
+        ) == os.path.abspath(nfc_file)
+        with open(nfc_file, encoding="ascii") as source:
+            admin_nfc_url = source.read().strip()
+        admin_nfc_token = admin_nfc_url.rsplit("/", 1)[1]
+        admin_version = verify_admin_nfc_token(db_path, admin_nfc_token)
+        assert isinstance(admin_version, int)
+        with closing(db_connect(db_path)) as db:
+            assert admin_nfc_token not in "\n".join(
+                row["value"] for row in db.execute("SELECT value FROM meta")
+            )
         master = secrets.token_bytes(32)
         apk_path = os.path.join(tmp, "Sam-Hysteria-test-arm64.apk")
         source_path = os.path.join(tmp, "Sam-Hysteria-test-source.zip")
@@ -5800,9 +6368,14 @@ def self_test():
             )
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
+            header_pairs = response.getheaders()
+            response_headers = dict(header_pairs)
+            response_headers["Set-Cookie-All"] = [
+                value for name, value in header_pairs if name.lower() == "set-cookie"
+            ]
             result = (
                 response.status,
-                dict(response.getheaders()),
+                response_headers,
                 response.read(),
             )
             connection.close()
@@ -5813,6 +6386,21 @@ def self_test():
         assert headers["Cache-Control"] == "no-store"
         assert headers["Referrer-Policy"] == "same-origin"
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        assert "style-src 'self' 'unsafe-inline'" in headers["Content-Security-Policy"]
+        assert "font-src 'self'" in headers["Content-Security-Policy"]
+        status, headers, css = public_request(
+            "GET", "/admin/static/tabler-1.4.0.min.css"
+        )
+        assert status == 200 and hashlib.sha256(css).hexdigest() == ADMIN_STATIC_FILES[
+            "/admin/static/tabler-1.4.0.min.css"
+        ][2]
+        assert headers["Content-Type"].startswith("text/css")
+        assert "immutable" in headers["Cache-Control"]
+        status, headers, font_head = public_request(
+            "HEAD", "/admin/static/manrope-v20-latin.woff2"
+        )
+        assert status == 200 and headers["Content-Type"] == "font/woff2" and not font_head
+        assert public_request("GET", "/admin/static/unknown.css")[0] == 404
         login_body = urllib.parse.urlencode(
             {"username": ADMIN_USERNAME, "password": admin_password}
         )
@@ -5835,24 +6423,86 @@ def self_test():
                 "Origin": "https://example.com:17748",
             },
         )
-        assert status == 303 and headers["Location"] == "/admin/"
-        cookie = headers["Set-Cookie"]
+        assert status == 303 and headers["Location"] == "/admin/step-up"
+        pending_cookie = headers["Set-Cookie"]
         assert all(
-            value in cookie
+            value in pending_cookie
             for value in (
                 "Secure",
                 "HttpOnly",
                 "SameSite=Strict",
-                "Path=/admin",
-                f"Max-Age={ADMIN_SESSION_SECONDS}",
+                "Path=/admin/step-up",
+                f"Max-Age={ADMIN_PENDING_SECONDS}",
             )
         )
-        cookie_pair = cookie.split(";", 1)[0]
+        pending_pair = pending_cookie.split(";", 1)[0]
+        assert public_request(
+            "GET", "/admin/", headers={"Cookie": pending_pair}
+        )[0] == 302
+        status, _, stepup_page = public_request(
+            "GET", "/admin/step-up", headers={"Cookie": pending_pair}
+        )
+        stepup_text = stepup_page.decode("utf-8")
+        assert (
+            status == 200
+            and "二级密码" in stepup_text
+            and "NFC 名片" in stepup_text
+            and 'autocomplete="username"' in stepup_text
+        )
+        stepup_csrf = re.search(
+            r'name="csrf" value="([A-Za-z0-9_-]+)"', stepup_text
+        ).group(1)
+        stepup_body = urllib.parse.urlencode(
+            {"csrf": stepup_csrf, "password": admin_stepup_password}
+        )
+        status, _, _ = public_request(
+            "POST",
+            "/admin/step-up/password",
+            stepup_body,
+            {
+                "Cookie": pending_pair,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://wrong.example",
+            },
+        )
+        assert status == 403
+        status, _, _ = public_request(
+            "POST",
+            "/admin/step-up/password",
+            urllib.parse.urlencode({"csrf": stepup_csrf, "password": "wrong"}),
+            {
+                "Cookie": pending_pair,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 401
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/step-up/password",
+            stepup_body,
+            {
+                "Cookie": pending_pair,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        cookies = headers["Set-Cookie-All"]
+        assert any("sam_admin_step=;" in item and "Max-Age=0" in item for item in cookies)
+        assert any("sam_admin=; Path=/admin; Max-Age=0" in item for item in cookies)
+        formal_cookie = next(
+            item for item in cookies
+            if item.startswith("sam_admin=") and f"Max-Age={ADMIN_SESSION_SECONDS}" in item
+        )
+        assert "Path=/;" in formal_cookie and "Secure" in formal_cookie
+        cookie_pair = formal_cookie.split(";", 1)[0]
         status, _, overview_page = public_request(
             "GET", "/admin/", headers={"Cookie": cookie_pair}
         )
         overview_text = overview_page.decode("utf-8")
         assert status == 200 and "管理总览" in overview_text and "alice" in overview_text
+        assert "account-search" in overview_text and "节点与 Auth" in overview_text
         csrf = re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"', overview_text).group(1)
         action_headers = {
             "Cookie": cookie_pair,
@@ -5865,6 +6515,7 @@ def self_test():
         account_text = account_page.decode("utf-8")
         assert status == 200 and "域名观测" in account_text
         assert "current-connections" in account_text and "5000" in account_text
+        assert "最近 90 天小时流量审计" in account_text and "迁移与登录" in account_text
         status, headers, _ = public_request(
             "GET", f"/admin/account/{bob_id}/connections"
         )
@@ -5911,6 +6562,13 @@ def self_test():
         }
         status, headers, _ = public_request(
             "POST",
+            f"/admin/account/{bob_id}/quota",
+            urllib.parse.urlencode({"csrf": csrf, "quota_gb": "3"}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == f"/admin/account/{bob_id}"
+        status, headers, _ = public_request(
+            "POST",
             f"/admin/account/{bob_id}/topup",
             urllib.parse.urlencode({"csrf": csrf, "amount_gb": "2"}),
             action_headers,
@@ -5927,12 +6585,52 @@ def self_test():
         assert status == 303
         status, _, _ = public_request(
             "POST",
+            f"/admin/account/{bob_id}/migration-code",
+            urllib.parse.urlencode({"csrf": csrf}),
+            action_headers,
+        )
+        assert status == 303
+        status, _, migration_flash = public_request(
+            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
+        )
+        migration_text = migration_flash.decode("utf-8")
+        migration_token = re.search(
+            r"迁移码（24 小时内使用）：([A-Za-z0-9_-]+)", migration_text
+        ).group(1)
+        assert migration_token not in public_request(
+            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
+        )[2].decode("utf-8")
+        status, _, _ = public_request(
+            "POST",
+            f"/admin/account/{bob_id}/password-reset",
+            urllib.parse.urlencode({"csrf": csrf}),
+            action_headers,
+        )
+        assert status == 303
+        status, _, password_flash = public_request(
+            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
+        )
+        password_text = password_flash.decode("utf-8")
+        reset_account_password = re.search(
+            r"新账号密码（仅显示一次）：([A-Za-z0-9_-]+)", password_text
+        ).group(1)
+        assert reset_account_password not in public_request(
+            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
+        )[2].decode("utf-8")
+        status, _, _ = public_request(
+            "POST",
             "/admin/device/domain_device_0002/revoke",
             urllib.parse.urlencode({"csrf": csrf}),
             action_headers,
         )
         assert status == 303
         with closing(db_connect(db_path)) as db:
+            bob_identity = db.execute(
+                "SELECT name, tag FROM accounts WHERE id = ?", (bob_id,)
+            ).fetchone()
+            assert db.execute(
+                "SELECT quota_bytes FROM accounts WHERE id = ?", (bob_id,)
+            ).fetchone()["quota_bytes"] == 3 * 1024 ** 3
             assert db.execute(
                 "SELECT bonus_bytes FROM accounts WHERE id = ?", (bob_id,)
             ).fetchone()["bonus_bytes"] == 2 * 1024 ** 3
@@ -5944,6 +6642,9 @@ def self_test():
             assert db.execute(
                 "SELECT enabled FROM devices WHERE id = 'domain_device_0002'"
             ).fetchone()["enabled"] == 0
+        assert verify_account_password(
+            db_path, bob_identity["name"], bob_identity["tag"], reset_account_password
+        ) is not None
         assert kick_requests == [["domain_device_0002"]]
         status, _, _ = public_request(
             "POST",
@@ -6002,8 +6703,66 @@ def self_test():
                 "Origin": "https://example.com:17748",
             },
         )
-        assert status == 303
-        cookie_pair = headers["Set-Cookie"].split(";", 1)[0]
+        assert status == 303 and headers["Location"] == "/admin/step-up"
+        nfc_choice_pair = headers["Set-Cookie"].split(";", 1)[0]
+        status, _, nfc_step_page = public_request(
+            "GET", "/admin/step-up", headers={"Cookie": nfc_choice_pair}
+        )
+        nfc_step_csrf = re.search(
+            r'name="csrf" value="([A-Za-z0-9_-]+)"',
+            nfc_step_page.decode("utf-8"),
+        ).group(1)
+        status, headers, no_pending_nfc = public_request(
+            "GET", f"/nfc/{admin_nfc_token}"
+        )
+        assert status == 200 and headers["Referrer-Policy"] == "no-referrer"
+        assert ADMIN_NFC_FALLBACK in no_pending_nfc.decode("utf-8")
+        assert admin_nfc_token not in no_pending_nfc.decode("utf-8")
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/step-up/nfc",
+            urllib.parse.urlencode({"csrf": nfc_step_csrf}),
+            {
+                "Cookie": nfc_choice_pair,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://example.com:17748",
+            },
+        )
+        assert status == 303 and headers["Location"] == "/admin/nfc-wait"
+        nfc_pending_cookie = next(
+            item for item in headers["Set-Cookie-All"]
+            if item.startswith("sam_admin_nfc=") and f"Max-Age={ADMIN_PENDING_SECONDS}" in item
+        )
+        assert "Path=/nfc/" in nfc_pending_cookie
+        nfc_pending_pair = nfc_pending_cookie.split(";", 1)[0]
+        wrong_nfc_token = secrets.token_urlsafe(32)
+        status, _, wrong_nfc_page = public_request(
+            "GET",
+            f"/nfc/{wrong_nfc_token}",
+            headers={"Cookie": nfc_pending_pair},
+        )
+        assert status == 200 and ADMIN_NFC_FALLBACK in wrong_nfc_page.decode("utf-8")
+        assert wrong_nfc_token not in wrong_nfc_page.decode("utf-8")
+        status, headers, nfc_success = public_request(
+            "GET",
+            f"/nfc/{admin_nfc_token}",
+            headers={"Cookie": nfc_pending_pair},
+        )
+        nfc_success_text = nfc_success.decode("utf-8")
+        assert status == 200 and 'location.replace("/admin/")' in nfc_success_text
+        assert admin_nfc_token not in nfc_success_text
+        assert headers["Referrer-Policy"] == "no-referrer"
+        formal_cookie = next(
+            item for item in headers["Set-Cookie-All"]
+            if item.startswith("sam_admin=") and f"Max-Age={ADMIN_SESSION_SECONDS}" in item
+        )
+        cookie_pair = formal_cookie.split(";", 1)[0]
+        status, _, nfc_replay = public_request(
+            "GET",
+            f"/nfc/{admin_nfc_token}",
+            headers={"Cookie": nfc_pending_pair},
+        )
+        assert status == 200 and ADMIN_NFC_FALLBACK in nfc_replay.decode("utf-8")
         bad_login = urllib.parse.urlencode(
             {"username": ADMIN_USERNAME, "password": "incorrect"}
         )
@@ -6035,6 +6794,34 @@ def self_test():
         assert session_state.session(expired_token, 1, ADMIN_SESSION_SECONDS) is None
         tokens = [session_state.create_session(1, index)[0] for index in range(33)]
         assert session_state.session(tokens[0], 1, 34) is None
+        expired_pending, _ = session_state.create_pending(2, "choice", 0)
+        assert session_state.pending_session(
+            expired_pending, 2, "choice", ADMIN_PENDING_SECONDS
+        ) is None
+        choice_token, _ = session_state.create_pending(2, "choice", 10)
+        nfc_token, _ = session_state.transition_pending(
+            choice_token, 2, "choice", "nfc", 11
+        )
+        assert session_state.pending_session(choice_token, 2, "choice", 11) is None
+        promoted_token, _ = session_state.promote_pending(nfc_token, 2, "nfc", 12)
+        assert promoted_token != nfc_token
+        assert session_state.promote_pending(nfc_token, 2, "nfc", 12) is None
+        race_pending, _ = session_state.create_pending(2, "choice", 20)
+        race_barrier = threading.Barrier(2)
+        race_promotions = []
+
+        def promote_admin_pending():
+            race_barrier.wait()
+            race_promotions.append(
+                session_state.promote_pending(race_pending, 2, "choice", 21)
+            )
+
+        race_threads = [threading.Thread(target=promote_admin_pending) for _ in range(2)]
+        for thread in race_threads:
+            thread.start()
+        for thread in race_threads:
+            thread.join()
+        assert sum(item is not None for item in race_promotions) == 1
         global_limit = AdminState()
         for index in range(30):
             global_limit.record_failure(f"192.0.2.{index}", 100)
@@ -6601,6 +7388,14 @@ def self_test():
             assert status == 421
             status, _, _ = central_http("GET", "/admin/login")
             assert status == 421
+            central_nfc_probe = secrets.token_urlsafe(32)
+            status, _, _ = central_http("GET", f"/nfc/{central_nfc_probe}")
+            assert status == 421
+            status, nfc_headers, nfc_body = central_http(
+                "GET", f"/nfc/{central_nfc_probe}", host=admin_host
+            )
+            assert status == 200 and nfc_headers["referrer-policy"] == "no-referrer"
+            assert central_nfc_probe.encode() not in nfc_body
             status, _, _ = central_http("GET", "/api/v2/status/auth", scheme="http")
             assert status == 400
             status, _, _ = central_http(
@@ -7003,6 +7798,9 @@ def build_parser():
     sub.add_parser("central-serve")
     sub.add_parser("init")
     sub.add_parser("admin-password-reset")
+    sub.add_parser("admin-stepup-password-reset")
+    nfc = sub.add_parser("admin-nfc-reset")
+    nfc.add_argument("output")
     add = sub.add_parser("account-add")
     add.add_argument("name")
     disable = sub.add_parser("account-disable")
@@ -7061,6 +7859,8 @@ def main():
                 "server", "sni",
             },
         )
+    elif args.command == "admin-nfc-reset":
+        cfg = load_config(args.config, {"db", "admin_host"})
     else:
         cfg = load_config(args.config, {"db"})
     if args.command == "serve":
@@ -7073,6 +7873,11 @@ def main():
             print(f"initial admin password: {password}")
     elif args.command == "admin-password-reset":
         print(f"new admin password: {reset_admin_password(cfg['db'])}")
+    elif args.command == "admin-stepup-password-reset":
+        print(f"new administrator step-up password: {reset_admin_stepup_password(cfg['db'])}")
+    elif args.command == "admin-nfc-reset":
+        path = reset_admin_nfc_to_file(cfg["db"], cfg["admin_host"], args.output)
+        print(f"new administrator NFC URL written to: {path}")
     elif args.command == "account-add":
         account_add(cfg["db"], args.name)
     elif args.command == "account-disable":
