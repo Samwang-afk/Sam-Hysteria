@@ -5,6 +5,7 @@ import ipaddress
 import json
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_REQUEST_BODY = 64 * 1024
 MAX_RESPONSE_BODY = 256 * 1024 * 1024
+MAX_THREADS = 32
+TLS_HANDSHAKE_TIMEOUT = 3
+HEALTH_TIMEOUT = 4
+HEALTH_RESPONSE_BODY = 64 * 1024
 TIMEOUT = 15
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -118,6 +123,31 @@ def load_config(path):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
+
+    def __init__(self, address, handler, max_threads=MAX_THREADS):
+        self._slots = threading.BoundedSemaphore(max_threads)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        secure = None
+        try:
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            secure = self.cfg["tls_context"].wrap_socket(
+                request, server_side=True
+            )
+            secure.settimeout(TIMEOUT)
+            self.finish_request(secure, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(secure if secure is not None else request)
+            self._slots.release()
 
     def handle_error(self, request, client_address):
         pass
@@ -255,11 +285,10 @@ class Handler(BaseHTTPRequestHandler):
 def run(cfg):
     server = Server((cfg["listen"], cfg["port"]), Handler)
     server.cfg = cfg
-    server.socket = cfg["tls_context"].wrap_socket(server.socket, server_side=True)
     server.serve_forever()
 
 
-def health_check(cfg):
+def local_health_check(cfg):
     context = ssl.create_default_context()
     last_error = None
     for _ in range(10):
@@ -279,7 +308,100 @@ def health_check(cfg):
     raise SystemExit("compatibility proxy health check failed") from last_error
 
 
-def self_test():
+def upstream_health_check(cfg):
+    context = ssl.create_default_context()
+    probes = (
+        (cfg["api"], "GET", "/api/v2/status/auth"),
+        (cfg["download"], "HEAD", "/"),
+    )
+    for upstream, method, path in probes:
+        connection = http.client.HTTPSConnection(
+            upstream.hostname, upstream.port or 443, timeout=HEALTH_TIMEOUT,
+            context=context,
+        )
+        try:
+            connection.request(
+                method, path,
+                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+            )
+            response = connection.getresponse()
+            body = response.read(HEALTH_RESPONSE_BODY + 1)
+            if response.status != 200 or len(body) > HEALTH_RESPONSE_BODY:
+                raise OSError("upstream readiness failed")
+            if method == "GET":
+                payload = json.loads(body.decode("utf-8"))
+                if (
+                    not isinstance(payload, dict) or set(payload) != {"nodes"}
+                    or not isinstance(payload["nodes"], list)
+                ):
+                    raise OSError("upstream readiness failed")
+        finally:
+            connection.close()
+
+
+def require_upstream_health(cfg):
+    try:
+        upstream_health_check(cfg)
+    except (
+        OSError, TimeoutError, http.client.HTTPException, ssl.SSLError,
+        UnicodeError, json.JSONDecodeError,
+    ) as error:
+        raise SystemExit("compatibility proxy upstream health check failed") from error
+
+
+def health_check(cfg):
+    local_health_check(cfg)
+    require_upstream_health(cfg)
+
+
+def network_self_test(cfg):
+    test_cfg = dict(cfg)
+    server = Server(("127.0.0.1", 0), Handler, max_threads=2)
+    test_cfg["port"] = server.server_port
+    server.cfg = test_cfg
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    slow = None
+    try:
+        slow = socket.create_connection(("127.0.0.1", server.server_port), timeout=1)
+        time.sleep(0.1)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(
+            ("127.0.0.1", server.server_port), timeout=1
+        ) as raw:
+            with context.wrap_socket(raw, server_hostname=cfg["legacy_host"]) as secure:
+                secure.sendall(
+                    f"GET /healthz HTTP/1.0\r\nHost: {cfg['legacy_host']}\r\n\r\n".encode("ascii")
+                )
+                response = http.client.HTTPResponse(secure)
+                response.begin()
+                assert response.status == 200
+                assert response.read(64) == b'{"ok":true}'
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        unavailable_port = probe.getsockname()[1]
+        probe.close()
+        unavailable = urllib.parse.urlsplit(f"https://127.0.0.1:{unavailable_port}")
+        unavailable_cfg = {**test_cfg, "api": unavailable, "download": unavailable}
+        try:
+            health_check(unavailable_cfg)
+        except SystemExit as error:
+            assert str(error) == "compatibility proxy upstream health check failed"
+        else:
+            raise AssertionError("unavailable upstream passed readiness")
+    finally:
+        if slow is not None:
+            slow.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+        assert not thread.is_alive()
+
+
+def self_test(cfg=None):
     assert route("POST", "/v1/activate") == ("api", "/v1/activate")
     assert route("GET", "/v1/profile") == ("api", "/v1/profile")
     assert route("POST", "/api/v2/session/upgrade") == (
@@ -302,15 +424,20 @@ def self_test():
             pass
         else:
             raise AssertionError(value)
+    if cfg is not None:
+        network_self_test(cfg)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("run", "check", "health-check", "self-test"))
+    parser.add_argument(
+        "command",
+        choices=("run", "check", "health-check", "upstream-health-check", "self-test"),
+    )
     parser.add_argument("--config")
     args = parser.parse_args()
     if args.command == "self-test":
-        self_test()
+        self_test(load_config(args.config) if args.config else None)
         return
     if not args.config:
         parser.error("--config is required")
@@ -319,6 +446,8 @@ def main():
         run(cfg)
     elif args.command == "health-check":
         health_check(cfg)
+    elif args.command == "upstream-health-check":
+        require_upstream_health(cfg)
 
 
 if __name__ == "__main__":
