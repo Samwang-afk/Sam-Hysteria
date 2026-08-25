@@ -50,10 +50,10 @@ py -3 backend/control.py self-test
 
 步骤：
 
-1. 增加 `POST /api/v2/session/upgrade`：旧 Bearer 定位原设备和账号，返回新版 session 与完整连接配置，不旋转旧凭据。
+1. 增加 `POST /api/v2/session/upgrade`：旧 Bearer 定位原设备和账号，返回 opaque 新版 session 与不含 `auth` 的节点配置，不旋转旧凭据；客户端合并本地 HY2 凭据。
 2. 增加条件自动认领：仅未设密码、单启用设备、官方平台、设备 ID 匹配时允许设置密码。
 3. 增加管理员迁移码认领和 `name#tag + password` 登录；新设备生成独立随机 HY2 凭据。
-4. 增加 v2 profile；每次返回完整 connection、`config_version`、账号额度与到期状态。
+4. 增加 v2 profile；每次返回不含长期凭据的 connection、`config_version`、账号额度与到期状态。
 5. 保持 `/v1/activate`、`/v1/profile`、旧订阅和 Hysteria `/auth` 行为兼容。
 6. 对公开密码入口加入 Nginx 之外的应用级 IP/账号限速和统一错误。
 7. 用内置 HTTP 测试覆盖旧 credential 升级、自动认领、迁移码、并发认领、登录、设备独立撤销和旧客户端兼容。
@@ -232,9 +232,10 @@ nginx -t
 1. 保持包 ID、签名、数据目录与旧 session 解析兼容。
 2. 启动检测旧 session 后调用 v2 upgrade；失败保留旧凭据，不清空 session。
 3. 增加 `name#tag + password` 登录、首次认领和完整 profile 更新。
-4. connection `config_version` 更新时原子保存新节点配置；保存失败继续使用旧配置。
-5. 保持激活码入口作为未激活/兼容路径。
-6. 添加旧 session fixture、401/timeout、原子保存和设备独立 credential 测试。
+4. 客户端把 profile 节点配置与本地 HY2 凭据合并；本地凭据丢失时先生成新的 `device_id` 再使用迁移码。
+5. connection `config_version` 更新时原子保存新节点配置；保存失败继续使用旧配置。
+6. 保持激活码入口作为未激活/兼容路径。
+7. 添加旧 session fixture、401/timeout、原子保存和设备独立 credential 测试。
 
 验证：
 
