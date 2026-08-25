@@ -111,7 +111,6 @@ acl:
     - "reject(224.0.0.0/3)"
     - "reject(::/128)"
     - "reject(::1/128)"
-    - "reject(::ffff:0:0/96)"
     - "reject(fc00::/7)"
     - "reject(fe80::/10)"
     - "reject(ff00::/8)"
