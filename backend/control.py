@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import binascii
 import datetime
 import hashlib
 import hmac
@@ -28,13 +29,18 @@ from contextlib import closing
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+DEVICE_AUTH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+CLIENT_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 PLATFORMS = {"windows", "android", "ios", "macos"}
+OFFICIAL_CLAIM_PLATFORMS = {"windows", "android"}
 MAX_BODY = 4096
 DEFAULT_QUOTA_BYTES = 200 * 1024 ** 3
 OWNER_QUOTA_BYTES = 2 * 1024 ** 4
 OWNER_ACCOUNT = ("sammod", "6738")
 ACCOUNT_TERM_SECONDS = 30 * 86400
+ACCOUNT_SESSION_SECONDS = 30 * 86400
+MIGRATION_CODE_SECONDS = 24 * 3600
 PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(2)
 ADMIN_USERNAME = "samwangafk"
 ADMIN_SESSION_SECONDS = 8 * 3600
@@ -479,6 +485,34 @@ def verify_admin_password(db_path, username, password):
     return parsed_version
 
 
+def store_account_password(
+    db, account_id, salt, digest, timestamp, only_if_unset=False
+):
+    condition = (
+        " AND password_salt IS NULL AND password_hash IS NULL "
+        "AND password_set_at IS NULL"
+        if only_if_unset
+        else ""
+    )
+    changed = db.execute(
+        f"""UPDATE accounts
+               SET password_salt = ?, password_hash = ?, password_set_at = ?
+             WHERE id = ?{condition}""",
+        (salt, digest, timestamp, account_id),
+    ).rowcount
+    if changed != 1:
+        if db.execute(
+            "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
+        ).fetchone():
+            raise ActivationError("password already set")
+        raise ActivationError("account not found")
+    db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
+    db.execute(
+        "DELETE FROM migration_codes WHERE account_id = ? AND used_at IS NULL",
+        (account_id,),
+    )
+
+
 def account_set_password(
     db_path, account_id, password, timestamp=None, only_if_unset=False
 ):
@@ -487,28 +521,8 @@ def account_set_password(
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            condition = (
-                " AND password_salt IS NULL AND password_hash IS NULL "
-                "AND password_set_at IS NULL"
-                if only_if_unset
-                else ""
-            )
-            changed = db.execute(
-                f"""UPDATE accounts
-                       SET password_salt = ?, password_hash = ?, password_set_at = ?
-                     WHERE id = ?{condition}""",
-                (salt, digest, timestamp, account_id),
-            ).rowcount
-            if changed != 1:
-                if db.execute(
-                    "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
-                ).fetchone():
-                    raise ActivationError("password already set")
-                raise ActivationError("account not found")
-            db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
-            db.execute(
-                "DELETE FROM migration_codes WHERE account_id = ? AND used_at IS NULL",
-                (account_id,),
+            store_account_password(
+                db, account_id, salt, digest, timestamp, only_if_unset
             )
             db.commit()
         except Exception:
@@ -522,7 +536,7 @@ def account_password_reset(db_path, account_id, timestamp=None):
     return password
 
 
-def verify_account_password(db_path, name, tag, password):
+def account_password_credentials(db_path, name, tag, password):
     if (
         not isinstance(name, str)
         or not isinstance(tag, str)
@@ -553,7 +567,12 @@ def verify_account_password(db_path, name, tag, password):
         or not matches
     ):
         return None
-    return row["id"]
+    return row["id"], expected
+
+
+def verify_account_password(db_path, name, tag, password):
+    credentials = account_password_credentials(db_path, name, tag, password)
+    return None if credentials is None else credentials[0]
 
 
 def load_config(path):
@@ -613,6 +632,62 @@ def validate_activation(data):
     if platform not in PLATFORMS:
         raise ActivationError
     return account_name, code, device_id, platform
+
+
+def parse_identity(value):
+    if not isinstance(value, str) or "#" not in value:
+        raise ActivationError
+    name, tag = value.rsplit("#", 1)
+    if (
+        not ACCOUNT_RE.fullmatch(name)
+        or len(tag) != 4
+        or any(character == "#" or ord(character) < 33 for character in tag)
+    ):
+        raise ActivationError
+    return name, tag
+
+
+def validate_device_auth(value):
+    if not isinstance(value, str) or not DEVICE_AUTH_RE.fullmatch(value):
+        raise ActivationError
+    try:
+        decoded = base64.urlsafe_b64decode(value + "=")
+    except (ValueError, binascii.Error):
+        raise ActivationError from None
+    if (
+        len(decoded) != 32
+        or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != value
+    ):
+        raise ActivationError
+    return value
+
+
+def validate_v2_device(data, require_auth):
+    if not isinstance(data, dict):
+        raise ActivationError
+    device_id = data.get("device_id")
+    platform = data.get("platform")
+    client_version = data.get("client_version")
+    if (
+        not isinstance(device_id, str)
+        or not TOKEN_RE.fullmatch(device_id)
+        or platform not in PLATFORMS
+        or not isinstance(client_version, str)
+        or not CLIENT_VERSION_RE.fullmatch(client_version)
+    ):
+        raise ActivationError
+    device_auth = validate_device_auth(data.get("device_auth")) if require_auth else None
+    return device_id, platform, client_version, device_auth
+
+
+def validate_new_password(value):
+    if (
+        not isinstance(value, str)
+        or not 8 <= len(value) <= 128
+        or not value.isprintable()
+    ):
+        raise ActivationError
+    return value
 
 
 def allocate_tag(db):
@@ -880,6 +955,410 @@ def profile(db_path, credential, timestamp=None):
         if not row:
             raise ActivationError
         return account_payload(db, row["account_id"], timestamp)
+
+
+def issue_account_session(db, account_id, device_id, timestamp):
+    token = secrets.token_urlsafe(32)
+    expires_at = timestamp + ACCOUNT_SESSION_SECONDS
+    db.execute("DELETE FROM account_sessions WHERE expires_at <= ?", (timestamp,))
+    db.execute(
+        "INSERT INTO account_sessions VALUES (?, ?, ?, ?, ?)",
+        (secret_hash(token), account_id, device_id, timestamp, expires_at),
+    )
+    # ponytail: two sessions cover reordered retries; clients single-flight beyond that.
+    db.execute(
+        """DELETE FROM account_sessions WHERE rowid IN (
+             SELECT rowid FROM account_sessions WHERE device_id = ?
+              ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 2
+           )""",
+        (device_id,),
+    )
+    return {
+        "token": token,
+        "expires_at": datetime.datetime.fromtimestamp(
+            expires_at, BEIJING_TZ
+        ).isoformat(),
+    }
+
+
+def account_session(db, token, timestamp):
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise ActivationError
+    row = db.execute(
+        """SELECT s.account_id, s.device_id, s.expires_at, d.platform,
+                  d.enabled AS device_enabled,
+                  a.enabled AS account_enabled
+             FROM account_sessions s
+             JOIN devices d ON d.id = s.device_id AND d.account_id = s.account_id
+             JOIN accounts a ON a.id = s.account_id
+            WHERE s.token_hash = ?""",
+        (secret_hash(token),),
+    ).fetchone()
+    if (
+        not row
+        or row["expires_at"] <= timestamp
+        or not row["device_enabled"]
+        or not row["account_enabled"]
+    ):
+        raise ActivationError
+    return row
+
+
+def active_connection(db):
+    node = db.execute(
+        """SELECT id, server_host, port_start, port_end, sni, config_version
+             FROM nodes WHERE active = 1 AND enabled = 1"""
+    ).fetchone()
+    if not node:
+        raise RuntimeError("no active node")
+    host = node["server_host"]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    ports = (
+        str(node["port_start"])
+        if node["port_start"] == node["port_end"]
+        else f"{node['port_start']}-{node['port_end']}"
+    )
+    return node, {
+        "node_id": node["id"],
+        "server": f"{host}:{ports}",
+        "tls": {"sni": node["sni"]},
+        "config_version": node["config_version"],
+    }
+
+
+def v2_payload(db, account_id, device_id, timestamp):
+    account = db.execute(
+        """SELECT name, tag, quota_bytes, enabled, expires_at,
+                  bonus_period_start, bonus_bytes
+             FROM accounts WHERE id = ?""",
+        (account_id,),
+    ).fetchone()
+    device = db.execute(
+        "SELECT platform FROM devices WHERE id = ? AND account_id = ?",
+        (device_id, account_id),
+    ).fetchone()
+    if not account or not device:
+        raise ActivationError
+    period_start, period_end = month_bounds(timestamp)
+    usage = db.execute(
+        "SELECT tx, rx FROM usage_monthly WHERE account_id = ? AND period_start = ?",
+        (account_id, period_start),
+    ).fetchone()
+    tx = 0 if not usage else usage["tx"]
+    rx = 0 if not usage else usage["rx"]
+    bonus = (
+        account["bonus_bytes"]
+        if account["bonus_period_start"] == period_start
+        else 0
+    )
+    quota = account["quota_bytes"] + bonus
+    used = tx + rx
+    if not account["enabled"]:
+        reason = "disabled"
+    elif account["expires_at"] is not None and account["expires_at"] <= timestamp:
+        reason = "expired"
+    elif used >= quota:
+        reason = "quota_exhausted"
+    else:
+        reason = None
+    node, connection = active_connection(db)
+    db.execute(
+        """UPDATE devices SET last_profile_at = ?, last_node_id = ?
+             WHERE id = ? AND account_id = ?""",
+        (timestamp, node["id"], device_id, account_id),
+    )
+    return {
+        "account": {
+            "name": account["name"],
+            "tag": account["tag"],
+            "display_name": f"{account['name']} #{account['tag']}",
+            "expires_at": (
+                None
+                if account["expires_at"] is None
+                else datetime.datetime.fromtimestamp(
+                    account["expires_at"], BEIJING_TZ
+                ).isoformat()
+            ),
+        },
+        "subscription": {
+            "used_bytes": used,
+            "quota_bytes": quota,
+            "period_start": datetime.datetime.fromtimestamp(
+                period_start, BEIJING_TZ
+            ).isoformat(),
+            "period_end": datetime.datetime.fromtimestamp(
+                period_end, BEIJING_TZ
+            ).isoformat(),
+        },
+        "access": {"allowed": reason is None, "reason": reason},
+        "device": {"id": device_id, "platform": device["platform"]},
+        "connection": connection,
+    }
+
+
+def v2_session_result(db, account_id, device_id, timestamp, claimed, can_auto_claim=False):
+    result = v2_payload(db, account_id, device_id, timestamp)
+    result["session"] = issue_account_session(db, account_id, device_id, timestamp)
+    result["migration"] = {
+        "claimed": claimed,
+        "can_auto_claim": can_auto_claim,
+    }
+    return result
+
+
+def register_or_match_device(
+    db, account_id, device_id, platform, client_version, device_auth, timestamp
+):
+    digest = secret_hash(device_auth)
+    existing = db.execute(
+        """SELECT account_id, platform, credential_hash, enabled
+             FROM devices WHERE id = ?""",
+        (device_id,),
+    ).fetchone()
+    if existing:
+        if (
+            existing["account_id"] != account_id
+            or existing["platform"] != platform
+            or not existing["enabled"]
+            or not hmac.compare_digest(bytes(existing["credential_hash"]), digest)
+        ):
+            raise ActivationError
+        db.execute(
+            "UPDATE devices SET client_version = ? WHERE id = ?",
+            (client_version, device_id),
+        )
+        return
+    db.execute(
+        """INSERT INTO devices
+               (id, account_id, platform, credential_hash, enabled,
+                activated_at, client_version)
+             VALUES (?, ?, ?, ?, 1, ?, ?)""",
+        (device_id, account_id, platform, digest, timestamp, client_version),
+    )
+
+
+def session_upgrade(db_path, credential, data, timestamp=None):
+    if not isinstance(credential, str) or not 1 <= len(credential) <= 512:
+        raise ActivationError
+    device_id, platform, client_version, _ = validate_v2_device(data, False)
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                """SELECT d.id, d.account_id, d.platform, d.enabled,
+                          a.enabled AS account_enabled, a.password_salt,
+                          a.password_hash, a.password_set_at
+                     FROM devices d JOIN accounts a ON a.id = d.account_id
+                    WHERE d.credential_hash = ?""",
+                (secret_hash(credential),),
+            ).fetchone()
+            if (
+                not row
+                or not row["enabled"]
+                or not row["account_enabled"]
+                or row["id"] != device_id
+                or row["platform"] != platform
+                or any(
+                    row[column] is not None
+                    for column in ("password_salt", "password_hash", "password_set_at")
+                )
+            ):
+                raise ActivationError
+            enabled_devices = db.execute(
+                "SELECT COUNT(*) FROM devices WHERE account_id = ? AND enabled = 1",
+                (row["account_id"],),
+            ).fetchone()[0]
+            db.execute(
+                "UPDATE devices SET client_version = ? WHERE id = ?",
+                (client_version, device_id),
+            )
+            result = v2_session_result(
+                db,
+                row["account_id"],
+                device_id,
+                timestamp,
+                False,
+                enabled_devices == 1 and platform in OFFICIAL_CLAIM_PLATFORMS,
+            )
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+
+
+def account_claim(db_path, token, password, timestamp=None):
+    password = validate_new_password(password)
+    salt, digest = password_record(password)
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = account_session(db, token, timestamp)
+            enabled_devices = db.execute(
+                "SELECT COUNT(*) FROM devices WHERE account_id = ? AND enabled = 1",
+                (row["account_id"],),
+            ).fetchone()[0]
+            if (
+                enabled_devices != 1
+                or row["platform"] not in OFFICIAL_CLAIM_PLATFORMS
+            ):
+                raise ActivationError
+            store_account_password(
+                db, row["account_id"], salt, digest, timestamp, True
+            )
+            result = v2_session_result(
+                db, row["account_id"], row["device_id"], timestamp, True
+            )
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+
+
+def migration_code_create(db_path, account_id, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    code = secrets.token_urlsafe(18)
+    with closing(db_connect(db_path)) as db:
+        changed = db.execute(
+            """INSERT INTO migration_codes
+                   (code_hash, account_id, expires_at, used_at)
+                 SELECT ?, id, ?, NULL FROM accounts
+                  WHERE id = ? AND enabled = 1""",
+            (secret_hash(code), timestamp + MIGRATION_CODE_SECONDS, account_id),
+        ).rowcount
+        if changed != 1:
+            raise ValueError("account not found")
+    return code
+
+
+def migration_claim(db_path, data, timestamp=None):
+    if not isinstance(data, dict):
+        raise ActivationError
+    name, tag = parse_identity(data.get("identity"))
+    code = data.get("migration_code")
+    password = data.get("password")
+    password_material = None
+    if password is not None:
+        password = validate_new_password(password)
+        password_material = password_record(password)
+    if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
+        raise ActivationError
+    device_id, platform, client_version, device_auth = validate_v2_device(data, True)
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                """SELECT c.account_id, c.expires_at, c.used_at,
+                          a.enabled, a.password_salt, a.password_hash,
+                          a.password_set_at
+                     FROM migration_codes c
+                     JOIN accounts a ON a.id = c.account_id
+                    WHERE c.code_hash = ? AND a.name = ? AND a.tag = ?""",
+                (secret_hash(code), name, tag),
+            ).fetchone()
+            password_fields = (
+                row["password_salt"], row["password_hash"], row["password_set_at"]
+            ) if row else ()
+            unclaimed = bool(row) and all(value is None for value in password_fields)
+            claimed = bool(row) and all(value is not None for value in password_fields)
+            if (
+                not row
+                or not row["enabled"]
+                or not (unclaimed or claimed)
+                or row["used_at"] is not None
+                or row["expires_at"] <= timestamp
+                or (unclaimed and password_material is None)
+                or (claimed and password is not None)
+            ):
+                raise ActivationError
+            register_or_match_device(
+                db,
+                row["account_id"],
+                device_id,
+                platform,
+                client_version,
+                device_auth,
+                timestamp,
+            )
+            if db.execute(
+                """UPDATE migration_codes SET used_at = ?
+                     WHERE code_hash = ? AND used_at IS NULL""",
+                (timestamp, secret_hash(code)),
+            ).rowcount != 1:
+                raise ActivationError
+            if unclaimed:
+                store_account_password(
+                    db,
+                    row["account_id"],
+                    password_material[0],
+                    password_material[1],
+                    timestamp,
+                    True,
+                )
+            result = v2_session_result(
+                db, row["account_id"], device_id, timestamp, True
+            )
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+
+
+def session_login(db_path, data, timestamp=None):
+    if not isinstance(data, dict):
+        raise ActivationError
+    name, tag = parse_identity(data.get("identity"))
+    password = data.get("password")
+    device_id, platform, client_version, device_auth = validate_v2_device(data, True)
+    credentials = account_password_credentials(db_path, name, tag, password)
+    if credentials is None:
+        raise ActivationError
+    account_id, verified_hash = credentials
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            current = db.execute(
+                "SELECT enabled, password_hash FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if (
+                not current
+                or not current["enabled"]
+                or current["password_hash"] is None
+                or not hmac.compare_digest(
+                    bytes(current["password_hash"]), verified_hash
+                )
+            ):
+                raise ActivationError
+            register_or_match_device(
+                db,
+                account_id,
+                device_id,
+                platform,
+                client_version,
+                device_auth,
+                timestamp,
+            )
+            result = v2_session_result(db, account_id, device_id, timestamp, True)
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+
+
+def v2_profile(db_path, token, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        row = account_session(db, token, timestamp)
+        return v2_payload(db, row["account_id"], row["device_id"], timestamp)
 
 
 def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
@@ -1762,6 +2241,9 @@ def make_handler(cfg, master_key, public):
     download_slots = threading.BoundedSemaphore(4)
     admin_state = AdminState() if public else None
     admin_login_slot = threading.BoundedSemaphore(1) if public else None
+    account_ip_failures = AdminState() if public else None
+    account_identity_failures = AdminState() if public else None
+    account_login_slots = threading.BoundedSemaphore(2) if public else None
     admin_origin = cfg.get(
         "admin_origin",
         f"https://{cfg['sni']}:{int(cfg.get('public_port', 17748))}",
@@ -1873,7 +2355,7 @@ def make_handler(cfg, master_key, public):
         def log_message(self, _format, *args):
             pass
 
-        def send_json(self, status, data, head_only=False):
+        def send_json(self, status, data, head_only=False, retry_after=None):
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -1881,6 +2363,8 @@ def make_handler(cfg, master_key, public):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -1948,6 +2432,24 @@ def make_handler(cfg, master_key, public):
             token = self.admin_cookie_token()
             version = admin_credential_version(cfg["db"])
             return token, admin_state.session(token, version, now_ts())
+
+        def bearer(self):
+            value = self.headers.get("Authorization", "")
+            if not value.startswith("Bearer "):
+                raise ActivationError
+            token = value[7:]
+            if not token or len(token) > 4096 or any(ord(char) < 33 for char in token):
+                raise ActivationError
+            return token
+
+        def account_rate_limited(self, key, timestamp):
+            return account_ip_failures.rate_limited(
+                self.client_address[0], timestamp
+            ) or account_identity_failures.rate_limited(key, timestamp)
+
+        def record_account_failure(self, key, timestamp):
+            account_ip_failures.record_failure(self.client_address[0], timestamp)
+            account_identity_failures.record_failure(key, timestamp)
 
         def send_admin_not_found(self, head_only=False):
             self.send_admin_html(
@@ -2459,9 +2961,109 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 raise ValueError
             return data
 
+        def route_v2_post(self):
+            routes = {
+                "/api/v2/session/upgrade": {
+                    "device_id", "platform", "client_version"
+                },
+                "/api/v2/account/claim": {"password"},
+                "/api/v2/account/claim/migration": {
+                    "identity", "migration_code", "password", "device_id",
+                    "device_auth", "platform", "client_version",
+                },
+                "/api/v2/session/login": {
+                    "identity", "password", "device_id", "device_auth",
+                    "platform", "client_version",
+                },
+            }
+            expected = routes.get(self.path)
+            if expected is None:
+                return False
+            try:
+                data = self.read_json()
+            except RequestReadAborted:
+                return True
+            except (ValueError, UnicodeError, json.JSONDecodeError):
+                self.send_json(400, {"error": "invalid request"})
+                return True
+            if set(data) != expected and not (
+                self.path == "/api/v2/account/claim/migration"
+                and set(data) == expected - {"password"}
+            ):
+                self.send_json(400, {"error": "invalid request"})
+                return True
+            if self.path == "/api/v2/session/upgrade":
+                try:
+                    result = session_upgrade(cfg["db"], self.bearer(), data)
+                    self.send_json(200, result)
+                except ActivationError:
+                    self.send_json(401, {"error": "unauthorized"})
+                except Exception:
+                    self.send_json(503, {"error": "service unavailable"})
+                return True
+
+            timestamp = now_ts()
+            if self.path == "/api/v2/account/claim":
+                try:
+                    token = self.bearer()
+                except ActivationError:
+                    token = ""
+                key = secret_hash(token or "invalid-session").hex()
+            else:
+                token = None
+                identity = data.get("identity")
+                key = secret_hash(
+                    identity if isinstance(identity, str) else "invalid-identity"
+                ).hex()
+            if self.account_rate_limited(key, timestamp):
+                self.send_json(
+                    429,
+                    {"error": "authentication failed"},
+                    retry_after=ADMIN_FAILURE_WINDOW,
+                )
+                return True
+            if not account_login_slots.acquire(blocking=False):
+                self.send_json(
+                    429,
+                    {"error": "authentication failed"},
+                    retry_after=ADMIN_FAILURE_WINDOW,
+                )
+                return True
+            try:
+                if self.path == "/api/v2/account/claim":
+                    if not token:
+                        raise ActivationError
+                    result = account_claim(cfg["db"], token, data["password"])
+                elif self.path == "/api/v2/account/claim/migration":
+                    result = migration_claim(cfg["db"], data)
+                else:
+                    result = session_login(cfg["db"], data)
+                self.send_json(200, result)
+            except ActivationError:
+                self.record_account_failure(key, timestamp)
+                self.send_json(401, {"error": "authentication failed"})
+            except Exception:
+                self.send_json(503, {"error": "service unavailable"})
+            finally:
+                account_login_slots.release()
+            return True
+
+        def route_v2_get(self):
+            if self.path != "/api/v2/profile":
+                return False
+            try:
+                self.send_json(200, v2_profile(cfg["db"], self.bearer()))
+            except ActivationError:
+                self.send_json(401, {"error": "unauthorized"})
+            except Exception:
+                self.send_json(503, {"error": "service unavailable"})
+            return True
+
         def do_POST(self):
             if public:
                 if self.route_admin_post():
+                    return
+                if self.route_v2_post():
                     return
                 if self.path != "/v1/activate":
                     self.send_json(404, {"error": "not found"})
@@ -2492,6 +3094,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if public and self.route_download():
                 return
             if public and self.route_subscription():
+                return
+            if public and self.route_v2_get():
                 return
             if not public or self.path != "/v1/profile":
                 self.send_json(404, {"error": "not found"})
@@ -3066,6 +3670,15 @@ def self_test():
             "download_source_sha256": file_sha256(source_path),
             "download_version": "test",
         }
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, config_version, key_ref)
+                     VALUES ('test-node', 'Test node', 'node.example.com',
+                             17729, 17749, 'tls.example.com', 1, 1, 1, 3,
+                             '/run/self-test-node.key')"""
+            )
         code = code_create(db_path, timestamp=1_000)
         request = {
             "account_name": "alice",
@@ -3214,6 +3827,264 @@ def self_test():
         finally:
             hashlib.scrypt = original_scrypt
         assert scrypt_peak == 2
+
+        claim_code = code_create(db_path, timestamp=1_100)
+        claim_request = {
+            "account_name": "claimuser",
+            "code": claim_code,
+            "device_id": "claim_device_0001",
+            "platform": "android",
+        }
+        claim_activation = activate(
+            db_path, master, cfg, claim_request, timestamp=1_101
+        )
+        claim_auth = claim_activation["connection"]["auth"]
+        claim_upgrade = session_upgrade(
+            db_path,
+            claim_auth,
+            {
+                "device_id": claim_request["device_id"],
+                "platform": "android",
+                "client_version": "0.2.0",
+            },
+            timestamp=1_102,
+        )
+        assert claim_upgrade["migration"] == {
+            "claimed": False,
+            "can_auto_claim": True,
+        }
+        assert claim_upgrade["connection"] == {
+            "node_id": "test-node",
+            "server": "node.example.com:17729-17749",
+            "tls": {"sni": "tls.example.com"},
+            "config_version": 3,
+        }
+        assert TOKEN_RE.fullmatch(claim_upgrade["session"]["token"])
+        assert claim_auth not in claim_upgrade["session"]["token"]
+        claim_barrier = threading.Barrier(2)
+        claim_results = []
+        claim_errors = []
+
+        def race_account_claim(password):
+            claim_barrier.wait()
+            try:
+                claim_results.append((
+                    password,
+                    account_claim(
+                        db_path,
+                        claim_upgrade["session"]["token"],
+                        password,
+                        timestamp=1_103,
+                    ),
+                ))
+            except Exception as exc:
+                claim_errors.append(exc)
+
+        claim_threads = [
+            threading.Thread(target=race_account_claim, args=(password,))
+            for password in ("claim-password-a", "claim-password-b")
+        ]
+        for thread in claim_threads:
+            thread.start()
+        for thread in claim_threads:
+            thread.join()
+        assert len(claim_results) == 1
+        assert len(claim_errors) == 1 and isinstance(claim_errors[0], ActivationError)
+        claim_password, claimed = claim_results[0]
+        assert claimed["migration"]["claimed"] is True
+        assert v2_profile(
+            db_path, claimed["session"]["token"], timestamp=1_104
+        )["connection"] == claim_upgrade["connection"]
+        try:
+            session_upgrade(
+                db_path,
+                claim_auth,
+                {
+                    "device_id": claim_request["device_id"],
+                    "platform": "android",
+                    "client_version": "0.2.0",
+                },
+                timestamp=1_104,
+            )
+            raise AssertionError("claimed account accepted credential-only upgrade")
+        except ActivationError:
+            pass
+
+        login_auth = secrets.token_urlsafe(32)
+        login_request = {
+            "identity": f"claimuser#{claimed['account']['tag']}",
+            "password": claim_password,
+            "device_id": "claim_device_0002",
+            "device_auth": login_auth,
+            "platform": "windows",
+            "client_version": "0.2.0",
+        }
+        logged_in = session_login(db_path, login_request, timestamp=1_105)
+        assert authenticate(db_path, login_auth, 1_106) == "claim_device_0002"
+        logged_in_again = session_login(db_path, login_request, timestamp=1_106)
+        assert v2_profile(
+            db_path, logged_in["session"]["token"], timestamp=1_107
+        )["device"]["id"] == "claim_device_0002"
+        logged_in_latest = session_login(db_path, login_request, timestamp=1_107)
+        try:
+            v2_profile(db_path, logged_in["session"]["token"], timestamp=1_108)
+            raise AssertionError("third API session retained the oldest")
+        except ActivationError:
+            pass
+        assert v2_profile(
+            db_path, logged_in_again["session"]["token"], timestamp=1_108
+        )["device"]["id"] == "claim_device_0002"
+        assert v2_profile(
+            db_path, logged_in_latest["session"]["token"], timestamp=1_108
+        )["device"]["id"] == "claim_device_0002"
+        device_revoke(db_path, "claim_device_0002")
+        try:
+            v2_profile(
+                db_path, logged_in_latest["session"]["token"], timestamp=1_109
+            )
+            raise AssertionError("revoked device retained API access")
+        except ActivationError:
+            pass
+        assert authenticate(db_path, claim_auth, 1_108) == claim_request["device_id"]
+
+        with closing(db_connect(db_path)) as db:
+            claim_account = db.execute(
+                "SELECT id FROM accounts WHERE name = 'claimuser'"
+            ).fetchone()
+        reset_claim_password = account_password_reset(
+            db_path, claim_account["id"], timestamp=1_109
+        )
+        try:
+            v2_profile(db_path, claimed["session"]["token"], timestamp=1_110)
+            raise AssertionError("password reset retained API session")
+        except ActivationError:
+            pass
+        assert authenticate(db_path, claim_auth, 1_110) == claim_request["device_id"]
+        relogged = session_login(
+            db_path,
+            {
+                "identity": f"claimuser#{claimed['account']['tag']}",
+                "password": reset_claim_password,
+                "device_id": claim_request["device_id"],
+                "device_auth": claim_auth,
+                "platform": "android",
+                "client_version": "0.2.1",
+            },
+            timestamp=1_111,
+        )
+        assert relogged["device"]["id"] == claim_request["device_id"]
+
+        multi_code = code_create(db_path, timestamp=1_200)
+        multi_request = {
+            "account_name": "multiuser",
+            "code": multi_code,
+            "device_id": "multi_device_0001",
+            "platform": "windows",
+        }
+        multi_activation = activate(
+            db_path, master, cfg, multi_request, timestamp=1_201
+        )
+        multi_auth = multi_activation["connection"]["auth"]
+        second_multi_auth = secrets.token_urlsafe(32)
+        credential_import(
+            db_path,
+            "multiuser",
+            "multi_device_0002",
+            "android",
+            second_multi_auth,
+            timestamp=1_202,
+        )
+        multi_upgrade = session_upgrade(
+            db_path,
+            multi_auth,
+            {
+                "device_id": multi_request["device_id"],
+                "platform": "windows",
+                "client_version": "0.2.0",
+            },
+            timestamp=1_203,
+        )
+        assert multi_upgrade["migration"]["can_auto_claim"] is False
+        try:
+            account_claim(
+                db_path,
+                multi_upgrade["session"]["token"],
+                "multi-password",
+                timestamp=1_204,
+            )
+            raise AssertionError("multi-device account auto-claimed")
+        except ActivationError:
+            pass
+        with closing(db_connect(db_path)) as db:
+            multi_account = db.execute(
+                "SELECT id, tag FROM accounts WHERE name = 'multiuser'"
+            ).fetchone()
+        migration_code = migration_code_create(
+            db_path, multi_account["id"], timestamp=1_205
+        )
+        migrated_auth = secrets.token_urlsafe(32)
+        migration_request = {
+            "identity": f"multiuser#{multi_account['tag']}",
+            "migration_code": migration_code,
+            "password": "multi-password",
+            "device_id": "multi_device_0003",
+            "device_auth": migrated_auth,
+            "platform": "android",
+            "client_version": "0.2.0",
+        }
+        migrated = migration_claim(db_path, migration_request, timestamp=1_206)
+        for expected_device, auth in (
+            (multi_request["device_id"], multi_auth),
+            ("multi_device_0002", second_multi_auth),
+            ("multi_device_0003", migrated_auth),
+        ):
+            assert authenticate(db_path, auth, 1_207) == expected_device
+        try:
+            migration_claim(db_path, migration_request, timestamp=1_207)
+            raise AssertionError("migration code was reused")
+        except ActivationError:
+            pass
+
+        expired_code = code_create(db_path, timestamp=1_300)
+        expired_request = {
+            "account_name": "expireduser",
+            "code": expired_code,
+            "device_id": "expired_device_01",
+            "platform": "android",
+        }
+        expired_activation = activate(
+            db_path, master, cfg, expired_request, timestamp=1_301
+        )
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "UPDATE accounts SET expires_at = 1302 WHERE name = 'expireduser'"
+            )
+        expired_upgrade = session_upgrade(
+            db_path,
+            expired_activation["connection"]["auth"],
+            {
+                "device_id": expired_request["device_id"],
+                "platform": "android",
+                "client_version": "0.2.0",
+            },
+            timestamp=1_303,
+        )
+        assert expired_upgrade["access"] == {"allowed": False, "reason": "expired"}
+        assert authenticate(
+            db_path, expired_activation["connection"]["auth"], 1_303
+        ) is None
+        assert v2_profile(
+            db_path, expired_upgrade["session"]["token"], timestamp=1_304
+        )["access"]["reason"] == "expired"
+        try:
+            v2_profile(
+                db_path,
+                expired_upgrade["session"]["token"],
+                timestamp=1_303 + ACCOUNT_SESSION_SECONDS,
+            )
+            raise AssertionError("expired API session remained valid")
+        except ActivationError:
+            pass
         encoded_uri = hysteria_uri(
             {**cfg, "server": "192.0.2.1:10000-10010", "sni": "tls.example"},
             "a:b /?",
@@ -3917,6 +4788,182 @@ def self_test():
         )
         with urllib.request.urlopen(profile_request, timeout=2) as response:
             api_profile = json.load(response)
+
+        def api_json(method, path, payload=None, bearer=None):
+            headers = {"Accept": "application/json"}
+            body = None
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(payload).encode("utf-8")
+            if bearer is not None:
+                headers["Authorization"] = f"Bearer {bearer}"
+            status, response_headers, response_body = public_request(
+                method, path, body, headers
+            )
+            return status, response_headers, json.loads(response_body)
+
+        upgrade_payload = {
+            "device_id": "http_device_0001",
+            "platform": "ios",
+            "client_version": "0.2.0",
+        }
+        status, headers, api_upgrade = api_json(
+            "POST",
+            "/api/v2/session/upgrade",
+            upgrade_payload,
+            api_result["connection"]["auth"],
+        )
+        assert status == 200 and headers["Cache-Control"] == "no-store"
+        assert api_upgrade["migration"]["can_auto_claim"] is False
+        assert "auth" not in api_upgrade["connection"]
+        status, _, api_v2_profile = api_json(
+            "GET", "/api/v2/profile", bearer=api_upgrade["session"]["token"]
+        )
+        assert status == 200
+        assert api_v2_profile["connection"]["config_version"] == 3
+        assert api_v2_profile["account"] == api_upgrade["account"]
+
+        http_claim_request = {
+            "account_name": "httpclaim",
+            "code": code_create(db_path),
+            "device_id": "http_claim_dev01",
+            "platform": "android",
+        }
+        http_claim_activation = activate(db_path, master, cfg, http_claim_request)
+        status, _, http_claim_upgrade = api_json(
+            "POST",
+            "/api/v2/session/upgrade",
+            {
+                "device_id": http_claim_request["device_id"],
+                "platform": "android",
+                "client_version": "0.2.0",
+            },
+            http_claim_activation["connection"]["auth"],
+        )
+        assert status == 200 and http_claim_upgrade["migration"]["can_auto_claim"]
+        status, _, http_claimed = api_json(
+            "POST",
+            "/api/v2/account/claim",
+            {"password": "http-claim-password"},
+            http_claim_upgrade["session"]["token"],
+        )
+        assert status == 200 and http_claimed["migration"]["claimed"]
+        assert authenticate(
+            db_path, http_claim_activation["connection"]["auth"]
+        ) == http_claim_request["device_id"]
+        with closing(db_connect(db_path)) as db:
+            http_claim_account = db.execute(
+                "SELECT id, tag FROM accounts WHERE name = 'httpclaim'"
+            ).fetchone()
+        claimed_migration_auth = secrets.token_urlsafe(32)
+        status, _, claimed_migrated = api_json(
+            "POST",
+            "/api/v2/account/claim/migration",
+            {
+                "identity": f"httpclaim#{http_claim_account['tag']}",
+                "migration_code": migration_code_create(
+                    db_path, http_claim_account["id"]
+                ),
+                "device_id": "http_claim_dev02",
+                "device_auth": claimed_migration_auth,
+                "platform": "android",
+                "client_version": "0.2.0",
+            },
+        )
+        assert status == 200 and claimed_migrated["migration"]["claimed"]
+        assert authenticate(db_path, claimed_migration_auth) == "http_claim_dev02"
+
+        http_multi_request = {
+            "account_name": "httpmulti",
+            "code": code_create(db_path),
+            "device_id": "http_multi_dev01",
+            "platform": "windows",
+        }
+        http_multi_activation = activate(db_path, master, cfg, http_multi_request)
+        credential_import(
+            db_path,
+            "httpmulti",
+            "http_multi_dev02",
+            "android",
+            secrets.token_urlsafe(32),
+        )
+        with closing(db_connect(db_path)) as db:
+            http_multi_account = db.execute(
+                "SELECT id, tag FROM accounts WHERE name = 'httpmulti'"
+            ).fetchone()
+        http_migration_code = migration_code_create(
+            db_path, http_multi_account["id"]
+        )
+        http_migrated_auth = secrets.token_urlsafe(32)
+        http_migration_payload = {
+            "identity": f"httpmulti#{http_multi_account['tag']}",
+            "migration_code": http_migration_code,
+            "password": "http-multi-password",
+            "device_id": "http_multi_dev03",
+            "device_auth": http_migrated_auth,
+            "platform": "android",
+            "client_version": "0.2.0",
+        }
+        status, _, http_migrated = api_json(
+            "POST", "/api/v2/account/claim/migration", http_migration_payload
+        )
+        assert status == 200 and "auth" not in http_migrated["connection"]
+        assert authenticate(db_path, http_migrated_auth) == "http_multi_dev03"
+        http_login_auth = secrets.token_urlsafe(32)
+        http_login_payload = {
+            "identity": http_migration_payload["identity"],
+            "password": http_migration_payload["password"],
+            "device_id": "http_multi_dev04",
+            "device_auth": http_login_auth,
+            "platform": "windows",
+            "client_version": "0.2.0",
+        }
+        status, _, http_logged_in = api_json(
+            "POST", "/api/v2/session/login", http_login_payload
+        )
+        assert status == 200 and "auth" not in http_logged_in["connection"]
+        assert authenticate(db_path, http_login_auth) == "http_multi_dev04"
+
+        failed_responses = []
+        bad_login = {**http_login_payload, "password": "incorrect-password"}
+        status, _, body = api_json("POST", "/api/v2/session/login", bad_login)
+        assert status == 401
+        failed_responses.append(body)
+        bad_migration = {
+            **http_migration_payload,
+            "migration_code": secrets.token_urlsafe(18),
+            "device_id": "http_multi_dev05",
+            "device_auth": secrets.token_urlsafe(32),
+        }
+        status, _, body = api_json(
+            "POST", "/api/v2/account/claim/migration", bad_migration
+        )
+        assert status == 401
+        failed_responses.append(body)
+        status, _, body = api_json(
+            "POST",
+            "/api/v2/account/claim",
+            {"password": "another-password"},
+            "invalid-session-token",
+        )
+        assert status == 401
+        failed_responses.append(body)
+        for _ in range(2):
+            status, _, body = api_json(
+                "POST", "/api/v2/session/login", bad_login
+            )
+            assert status == 401
+            failed_responses.append(body)
+        assert all(
+            body == {"error": "authentication failed"}
+            for body in failed_responses
+        )
+        status, headers, body = api_json(
+            "POST", "/api/v2/session/login", bad_login
+        )
+        assert status == 429
+        assert headers["Retry-After"] == str(ADMIN_FAILURE_WINDOW)
+        assert body == {"error": "authentication failed"}
         record_stats(
             db_path,
             {"http_device_0001": {"tx": 70, "rx": 30}},
