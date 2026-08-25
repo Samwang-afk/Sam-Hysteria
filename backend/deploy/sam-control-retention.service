@@ -1,0 +1,28 @@
+[Unit]
+Description=Apply Sam central data retention
+After=sam-control.service
+
+[Service]
+Type=oneshot
+User=sam-control
+Group=sam-control
+ExecStart=/usr/bin/python3 /usr/local/lib/sam-control/control.py --config /etc/sam-control/config.json retention
+UMask=0077
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/sam-control
+LockPersonality=true

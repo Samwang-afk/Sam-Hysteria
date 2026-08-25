@@ -1337,13 +1337,7 @@ def account_session(db, token, timestamp):
     return row
 
 
-def active_connection(db):
-    node = db.execute(
-        """SELECT id, server_host, port_start, port_end, sni, config_version
-             FROM nodes WHERE active = 1 AND enabled = 1"""
-    ).fetchone()
-    if not node:
-        raise RuntimeError("no active node")
+def node_server_endpoint(node):
     host = node["server_host"]
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -1352,9 +1346,19 @@ def active_connection(db):
         if node["port_start"] == node["port_end"]
         else f"{node['port_start']}-{node['port_end']}"
     )
+    return f"{host}:{ports}"
+
+
+def active_connection(db):
+    node = db.execute(
+        """SELECT id, server_host, port_start, port_end, sni, config_version
+             FROM nodes WHERE active = 1 AND enabled = 1"""
+    ).fetchone()
+    if not node:
+        raise RuntimeError("no active node")
     return node, {
         "node_id": node["id"],
-        "server": f"{host}:{ports}",
+        "server": node_server_endpoint(node),
         "tls": {"sni": node["sni"]},
         "config_version": node["config_version"],
     }
@@ -1992,6 +1996,31 @@ def cleanup_domain_observations(db_path, timestamp=None):
         )
 
 
+def cleanup_retained_data(db_path, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    hour = timestamp - timestamp % 3600
+    period_start, _ = month_bounds(timestamp)
+    keep_month, _ = month_bounds(period_start - 1)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "DELETE FROM domain_observations WHERE bucket_start < ?",
+            (timestamp - DOMAIN_RETENTION_SECONDS,),
+        )
+        db.execute("DELETE FROM usage_hourly WHERE hour < ?", (hour - 90 * 86400,))
+        db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_month,))
+        db.execute(
+            """DELETE FROM node_events AS old
+                 WHERE old.received_at < ? AND old.sequence < (
+                   SELECT MAX(new.sequence) FROM node_events AS new
+                    WHERE new.node_id = old.node_id
+                      AND new.instance_id = old.instance_id
+                 )""",
+            (timestamp - NODE_EVENT_RETENTION_SECONDS,),
+        )
+        db.commit()
+
+
 def record_domain_snapshot(db_path, payload, elapsed_seconds, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     if not isinstance(payload, dict) or not isinstance(payload.get("streams"), list):
@@ -2543,6 +2572,43 @@ def public_auth_status(db_path, timestamp=None):
                 }
             )
     return {"nodes": nodes}
+
+
+def record_probe_status(db_path, node_id, status, checked_at=None):
+    timestamp = now_ts()
+    checked_at = timestamp if checked_at is None else checked_at
+    if status not in {"ok", "down"} or not bounded_int(
+        checked_at, timestamp - 120, timestamp + 60
+    ):
+        raise ValueError("invalid probe status")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT config_version, health_json FROM nodes WHERE id = ? AND enabled = 1",
+            (node_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("unknown node")
+        try:
+            health = json.loads(row["health_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            health = {}
+        if not isinstance(health, dict):
+            health = {}
+        health["probe"] = {"status": status, "checked_at": checked_at}
+        health_status = node_health_status(
+            health.get("agent"), health["probe"], timestamp, row["config_version"]
+        )
+        db.execute(
+            "UPDATE nodes SET health_status = ?, health_json = ? WHERE id = ?",
+            (
+                health_status,
+                json.dumps(health, separators=(",", ":"), sort_keys=True),
+                node_id,
+            ),
+        )
+        db.commit()
+    return health_status
 
 
 def node_payload(db, node_id, path, data, timestamp, runtime):
@@ -4967,6 +5033,69 @@ def node_disable(db_path, node_id):
             raise
 
 
+def reset_node_probe_to_file(db_path, node_id, output_path, probe_device_id=None):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
+    probe_device_id = probe_device_id or f"probe_{node_id}_{secrets.token_hex(8)}"
+    if not TOKEN_RE.fullmatch(probe_device_id):
+        raise ValueError("invalid probe device id")
+    credential = secrets.token_urlsafe(32)
+    path = os.path.abspath(output_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with closing(db_connect(db_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            node = db.execute(
+                """SELECT server_host, port_start, port_end, sni
+                     FROM nodes WHERE id = ? AND enabled = 1""",
+                (node_id,),
+            ).fetchone()
+            if not node:
+                raise ValueError("unknown node")
+            version = next_node_config_version(db)
+            payload = json.dumps(
+                {
+                    "db": os.path.abspath(db_path),
+                    "timeout_seconds": 10,
+                    "nodes": [
+                        {
+                            "id": node_id,
+                            "server": node_server_endpoint(node),
+                            "sni": node["sni"],
+                            "credential": credential,
+                        }
+                    ],
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8") + b"\n"
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short node probe file write")
+            os.fsync(fd)
+            db.execute(
+                """UPDATE nodes
+                      SET probe_credential_hash = ?, probe_device_id = ?,
+                          config_version = ?
+                    WHERE id = ?""",
+                (secret_hash(credential), probe_device_id, version, node_id),
+            )
+            db.commit()
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+    return path, version, probe_device_id
+
+
 def list_devices(db_path, account=None):
     sql = """SELECT a.name, a.tag, d.id, d.platform, d.enabled, d.activated_at,
                     d.last_seen_at, COALESCE(SUM(u.tx), 0) AS tx,
@@ -6181,13 +6310,22 @@ def self_test():
                 "INSERT INTO domain_observations VALUES (?, ?, 'boundary.example', 1)",
                 (alice_id, domain_time - DOMAIN_RETENTION_SECONDS),
             )
-        cleanup_domain_observations(db_path, domain_time)
+            db.execute(
+                """INSERT INTO usage_hourly (device_id, hour, tx, rx)
+                     VALUES (?, ?, 1, 1)""",
+                (request["device_id"], domain_time - domain_time % 3600 - 91 * 86400),
+            )
+        cleanup_retained_data(db_path, domain_time)
         with closing(db_connect(db_path)) as db:
             assert not db.execute(
                 "SELECT 1 FROM domain_observations WHERE hostname = 'stale.example'"
             ).fetchone()
             assert db.execute(
                 "SELECT 1 FROM domain_observations WHERE hostname = 'boundary.example'"
+            ).fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM usage_hourly WHERE hour < ?",
+                (domain_time - domain_time % 3600 - 90 * 86400,),
             ).fetchone()
         detail = admin_account_detail(db_path, alice_id, domain_time)
         assert any(item["hostname"] == "boundary.example" for item in detail["domains"])
@@ -7303,12 +7441,37 @@ def self_test():
             assert [row["id"] for row in db.execute(
                 "SELECT id FROM nodes WHERE active = 1 AND enabled = 1"
             )] == ["node-b"]
-            db.execute(
-                """UPDATE nodes
-                      SET probe_credential_hash = ?, probe_device_id = ?
-                    WHERE id = 'node-b'""",
-                (secret_hash("central-probe-credential"), central_probe),
-            )
+        probe_output = os.path.join(tmp, "node-b-probe.json")
+        _, active_node_version, probe_device_id = reset_node_probe_to_file(
+            central_path, "node-b", probe_output, central_probe
+        )
+        node_versions.append(active_node_version)
+        assert probe_device_id == central_probe
+        with open(probe_output, encoding="utf-8") as source:
+            probe_record = json.load(source)
+        assert set(probe_record) == {"db", "timeout_seconds", "nodes"}
+        assert probe_record["db"] == os.path.abspath(central_path)
+        assert probe_record["timeout_seconds"] == 10
+        assert len(probe_record["nodes"]) == 1
+        probe_node_record = probe_record["nodes"][0]
+        assert set(probe_node_record) == {"id", "server", "sni", "credential"}
+        assert probe_node_record["id"] == "node-b"
+        assert probe_node_record["server"] == "192.0.2.12:17730-17748"
+        assert node_server_endpoint(
+            {"server_host": "2001:db8::12", "port_start": 17744, "port_end": 17744}
+        ) == "[2001:db8::12]:17744"
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(probe_output).st_mode) == 0o600
+        with closing(db_connect(central_path)) as db:
+            stored_probe = db.execute(
+                """SELECT probe_credential_hash, probe_device_id
+                     FROM nodes WHERE id = 'node-b'"""
+            ).fetchone()
+        assert stored_probe["probe_device_id"] == central_probe
+        assert hmac.compare_digest(
+            stored_probe["probe_credential_hash"],
+            secret_hash(probe_node_record["credential"]),
+        )
 
         cli_config_path = os.path.join(tmp, "central-cli.json")
         with open(cli_config_path, "w", encoding="utf-8") as output:
@@ -7690,7 +7853,7 @@ def self_test():
                 "auth": {"ok": True, "latency_ms": 12},
                 "cache": {
                     "ok": True, "age_seconds": 0,
-                    "config_version": node_versions[2],
+                    "config_version": active_node_version,
                 },
                 "stats": {"ok": True},
                 "last_sync_at": heartbeat_time,
@@ -7727,15 +7890,14 @@ def self_test():
                 "name", "status", "auth_latency_ms", "cache_sync", "checked_at"
             }
             assert central_device_1.encode() not in raw and b"server_host" not in raw
-            with closing(db_connect(central_path)) as db:
-                health = json.loads(db.execute(
-                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
-                ).fetchone()[0])
-                health["probe"] = {"status": "ok", "checked_at": heartbeat_time}
-                db.execute(
-                    "UPDATE nodes SET health_json = ? WHERE id = 'node-b'",
-                    (json.dumps(health, separators=(",", ":")),),
-                )
+            assert record_probe_status(
+                central_path, "node-b", "ok", heartbeat_time
+            ) == "ok"
+            try:
+                record_probe_status(central_path, "node-b", "degraded")
+                raise AssertionError("invalid probe status accepted")
+            except ValueError:
+                pass
             status, _, raw = central_http("GET", "/api/v2/status/auth")
             assert status == 200 and json.loads(raw)["nodes"][0]["status"] == "ok"
             assert json.loads(raw)["nodes"][0]["checked_at"] == (
@@ -7745,7 +7907,7 @@ def self_test():
                 health = json.loads(db.execute(
                     "SELECT health_json FROM nodes WHERE id = 'node-b'"
                 ).fetchone()[0])
-                health["agent"]["cache_config_version"] = node_versions[2] - 1
+                health["agent"]["cache_config_version"] = active_node_version - 1
                 db.execute(
                     "UPDATE nodes SET health_json = ? WHERE id = 'node-b'",
                     (json.dumps(health, separators=(",", ":")),),
@@ -7937,7 +8099,11 @@ def build_parser():
     active.add_argument("--inactive", dest="active", action="store_const", const=False)
     node_disable_parser = sub.add_parser("node-disable")
     node_disable_parser.add_argument("node_id")
+    probe_reset = sub.add_parser("node-probe-reset")
+    probe_reset.add_argument("node_id")
+    probe_reset.add_argument("output")
     sub.add_parser("status")
+    sub.add_parser("retention")
     sub.add_parser("self-test")
     return parser
 
@@ -7994,6 +8160,8 @@ def main():
         print_devices(cfg["db"], args.account)
     elif args.command == "status":
         print_devices(cfg["db"])
+    elif args.command == "retention":
+        cleanup_retained_data(cfg["db"])
     elif args.command == "device-revoke":
         device_revoke(cfg["db"], args.device_id)
     elif args.command == "node-register":
@@ -8025,6 +8193,9 @@ def main():
         )
     elif args.command == "node-disable":
         node_disable(cfg["db"], args.node_id)
+    elif args.command == "node-probe-reset":
+        path, _, _ = reset_node_probe_to_file(cfg["db"], args.node_id, args.output)
+        print(f"new node probe configuration written to: {path}")
 
 
 if __name__ == "__main__":

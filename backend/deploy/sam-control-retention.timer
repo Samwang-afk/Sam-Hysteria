@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply Sam central data retention every five minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

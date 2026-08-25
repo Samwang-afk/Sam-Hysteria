@@ -1,0 +1,27 @@
+[Unit]
+Description=Back up Sam central control data
+After=sam-control.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/sam-control-backup
+UMask=0077
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/backups/sam-control /var/lib/sam-control
+LockPersonality=true

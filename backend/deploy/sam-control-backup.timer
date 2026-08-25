@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up Sam central control data every night
+
+[Timer]
+OnCalendar=*-*-* 04:20:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
