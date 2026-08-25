@@ -9,6 +9,7 @@ import html
 import http.client
 import http.cookies
 import http.server
+import io
 import ipaddress
 import json
 import os
@@ -17,6 +18,7 @@ import secrets
 import socket
 import sqlite3
 import ssl
+import stat
 import sys
 import tempfile
 import threading
@@ -31,6 +33,7 @@ ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 DEVICE_AUTH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CLIENT_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 PLATFORMS = {"windows", "android", "ios", "macos"}
 OFFICIAL_CLAIM_PLATFORMS = {"windows", "android"}
@@ -50,6 +53,10 @@ DOMAIN_BUCKET_HOST_LIMIT = 256
 DOMAIN_ADMIN_ROW_LIMIT = 5000
 PUBLIC_HEADER_DEADLINE_SECONDS = 10
 PUBLIC_BODY_DEADLINE_SECONDS = 10
+NODE_MAX_BODY = 1024 * 1024
+NODE_SIGNATURE_WINDOW_SECONDS = 60
+NODE_EVENT_RETENTION_SECONDS = 300
+NODE_HEARTBEAT_FRESH_SECONDS = 45
 THIRD_PARTY_PORT = 17744
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
@@ -180,6 +187,14 @@ CREATE INDEX IF NOT EXISTS node_events_received_at
 
 
 class ActivationError(Exception):
+    pass
+
+
+class NodeAuthError(Exception):
+    pass
+
+
+class NodeConflict(Exception):
     pass
 
 
@@ -575,10 +590,10 @@ def verify_account_password(db_path, name, tag, password):
     return None if credentials is None else credentials[0]
 
 
-def load_config(path):
+def load_config(path, required=None):
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
-    required = {
+    required = required or {
         "db",
         "master_key",
         "cert",
@@ -608,6 +623,193 @@ def read_master_key(path):
     if len(key) < 32:
         raise ValueError("master key must contain at least 32 bytes")
     return key
+
+
+def decode_node_key(value):
+    if not isinstance(value, str) or not DEVICE_AUTH_RE.fullmatch(value):
+        raise ValueError("invalid node key")
+    try:
+        key = base64.b64decode(value + "=", altchars=b"-_", validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("invalid node key") from None
+    if len(key) != 32 or base64.urlsafe_b64encode(key).rstrip(b"=").decode() != value:
+        raise ValueError("invalid node key")
+    return key
+
+
+def validate_node_key_dir(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("invalid node_key_dir")
+    key_dir = os.path.realpath(path)
+    details = os.stat(key_dir)
+    if not stat.S_ISDIR(details.st_mode):
+        raise ValueError("invalid node_key_dir")
+    if os.name != "nt" and (
+        stat.S_IMODE(details.st_mode) != 0o700 or details.st_uid != os.geteuid()
+    ):
+        raise ValueError("insecure node_key_dir")
+    return key_dir
+
+
+def read_node_key(path, key_dir):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("invalid node key path")
+    key_dir = validate_node_key_dir(key_dir)
+    resolved = os.path.realpath(path)
+    if os.path.commonpath((key_dir, resolved)) != key_dir or resolved != os.path.abspath(path):
+        raise ValueError("invalid node key path")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(resolved, flags)
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError("invalid node key file")
+        if os.name != "nt" and (
+            stat.S_IMODE(details.st_mode) != 0o600 or details.st_uid != os.geteuid()
+        ):
+            raise ValueError("insecure node key file")
+        raw = os.read(descriptor, 128)
+        if os.read(descriptor, 1):
+            raise ValueError("invalid node key file")
+    finally:
+        os.close(descriptor)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeError:
+        raise ValueError("invalid node key file") from None
+    if text.endswith("\n"):
+        text = text[:-1]
+    return decode_node_key(text)
+
+
+def write_node_key(path, key_dir, value):
+    key = decode_node_key(value)
+    key_dir = validate_node_key_dir(key_dir)
+    target = os.path.realpath(path)
+    if not os.path.isabs(path) or os.path.commonpath((key_dir, target)) != key_dir:
+        raise ValueError("invalid node key path")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(target, flags, 0o600)
+    payload = base64.urlsafe_b64encode(key).rstrip(b"=") + b"\n"
+    try:
+        if os.write(descriptor, payload) != len(payload):
+            raise OSError("short node key write")
+        os.close(descriptor)
+        descriptor = None
+    except Exception:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        raise
+
+
+def node_request_canonical(node_id, instance_id, sequence, method, path, timestamp, body):
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = "\n".join(
+        (
+            "SAM-NODE-REQUEST-V1",
+            node_id,
+            instance_id,
+            str(sequence),
+            method,
+            path,
+            str(timestamp),
+            body_hash,
+        )
+    ).encode("ascii")
+    return canonical, bytes.fromhex(body_hash)
+
+
+def node_request_signature(key, node_id, instance_id, sequence, method, path, timestamp, body):
+    canonical, _ = node_request_canonical(
+        node_id, instance_id, sequence, method, path, timestamp, body
+    )
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def node_response_signature(
+    key, node_id, instance_id, sequence, request_canonical, status, timestamp, body
+):
+    canonical = "\n".join(
+        (
+            "SAM-NODE-RESPONSE-V1",
+            node_id,
+            instance_id,
+            str(sequence),
+            hashlib.sha256(request_canonical).hexdigest(),
+            str(status),
+            str(timestamp),
+            hashlib.sha256(body).hexdigest(),
+        )
+    ).encode("ascii")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def verify_node_request(
+    db_path, key_dir, node_id, instance_id, sequence_text, timestamp_text,
+    signature, method, path, body, timestamp=None,
+):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or not isinstance(instance_id, str)
+        or not TOKEN_RE.fullmatch(instance_id)
+        or not isinstance(sequence_text, str)
+        or not sequence_text.isascii()
+        or not sequence_text.isdecimal()
+        or not isinstance(timestamp_text, str)
+        or not timestamp_text.isascii()
+        or not timestamp_text.isdecimal()
+        or not isinstance(signature, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", signature)
+    ):
+        raise NodeAuthError
+    try:
+        sequence = int(sequence_text)
+        request_timestamp = int(timestamp_text)
+    except ValueError:
+        raise NodeAuthError from None
+    if (
+        not 0 <= sequence <= (1 << 63) - 1
+        or str(sequence) != sequence_text
+        or not 0 <= request_timestamp <= (1 << 63) - 1
+        or str(request_timestamp) != timestamp_text
+    ):
+        raise NodeAuthError
+    with closing(db_connect(db_path)) as db:
+        node = db.execute(
+            "SELECT key_ref FROM nodes WHERE id = ? AND enabled = 1", (node_id,)
+        ).fetchone()
+    if not node:
+        raise NodeAuthError
+    try:
+        key = read_node_key(node["key_ref"], key_dir)
+    except (OSError, ValueError):
+        raise NodeAuthError from None
+    canonical, _ = node_request_canonical(
+        node_id, instance_id, sequence, method, path, request_timestamp, body
+    )
+    expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise NodeAuthError
+    if abs(timestamp - request_timestamp) > NODE_SIGNATURE_WINDOW_SECONDS:
+        raise NodeAuthError
+    return {
+        "node_id": node_id,
+        "instance_id": instance_id,
+        "sequence": sequence,
+        "request_timestamp": request_timestamp,
+        "canonical": canonical,
+        "key": key,
+        "key_ref": node["key_ref"],
+    }
 
 
 def derive_credential(master_key, account_name, code, device_id, platform):
@@ -1496,89 +1698,102 @@ def device_revoke(db_path, device_id):
         return row["account_id"]
 
 
+def _record_stats(
+    db, traffic, online, timestamp, interval, policy_timestamp=None
+):
+    policy_timestamp = timestamp if policy_timestamp is None else policy_timestamp
+    hour = timestamp - timestamp % 3600
+    cutoff = hour - 90 * 86400
+    period_start, _ = month_bounds(timestamp)
+    policy_period_start, _ = month_bounds(policy_timestamp)
+    keep_from, _ = month_bounds(period_start - 1)
+    known = {
+        row["id"]: row["account_id"]
+        for row in db.execute("SELECT id, account_id FROM devices")
+    }
+    for device_id, values in traffic.items():
+        if device_id not in known or not isinstance(values, dict):
+            continue
+        tx = values.get("tx", 0)
+        rx = values.get("rx", 0)
+        if not isinstance(tx, int) or not isinstance(rx, int) or tx < 0 or rx < 0:
+            continue
+        db.execute(
+            """INSERT INTO usage_hourly (device_id, hour, tx, rx)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(device_id, hour) DO UPDATE SET
+                   tx = tx + excluded.tx,
+                   rx = rx + excluded.rx""",
+            (device_id, hour, tx, rx),
+        )
+        db.execute(
+            """INSERT INTO usage_monthly (account_id, period_start, tx, rx)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(account_id, period_start) DO UPDATE SET
+                   tx = tx + excluded.tx,
+                   rx = rx + excluded.rx""",
+            (known[device_id], period_start, tx, rx),
+        )
+    for device_id, count in online.items():
+        if device_id not in known or not isinstance(count, int) or count <= 0:
+            continue
+        db.execute(
+            """INSERT INTO usage_hourly (device_id, hour, online_seconds)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(device_id, hour) DO UPDATE SET
+                   online_seconds = online_seconds + excluded.online_seconds""",
+            (device_id, hour, interval),
+        )
+        db.execute(
+            """UPDATE devices SET last_seen_at = CASE
+                   WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END
+                 WHERE id = ?""",
+            (timestamp, timestamp, device_id),
+        )
+    db.execute("DELETE FROM usage_hourly WHERE hour < ?", (cutoff,))
+    db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_from,))
+    previous = meta_value(db, "last_stats_at")
+    try:
+        timestamp_for_meta = max(timestamp, int(previous))
+    except (TypeError, ValueError):
+        timestamp_for_meta = timestamp
+    set_meta(db, "last_stats_at", timestamp_for_meta)
+    online_devices = {
+        device_id
+        for device_id, count in online.items()
+        if isinstance(count, int) and count > 0
+    }
+    blocked = [
+        row["id"]
+        for row in db.execute(
+            """SELECT d.id
+                 FROM devices d
+                 JOIN accounts a ON a.id = d.account_id
+            LEFT JOIN usage_monthly u
+                   ON u.account_id = a.id AND u.period_start = ?
+                WHERE d.enabled = 0 OR a.enabled = 0
+                   OR (a.expires_at IS NOT NULL AND a.expires_at <= ?)
+                   OR COALESCE(u.tx, 0) + COALESCE(u.rx, 0) >=
+                      a.quota_bytes + CASE
+                        WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END""",
+            (policy_period_start, policy_timestamp, policy_period_start),
+        )
+        if row["id"] in online_devices
+    ]
+    return blocked
+
+
 def record_stats(db_path, traffic, online, timestamp=None, interval=60):
     timestamp = now_ts() if timestamp is None else timestamp
-    hour = timestamp - timestamp % 3600
-    cutoff = hour - 7 * 86400
-    period_start, _ = month_bounds(timestamp)
-    keep_from, _ = month_bounds(period_start - 1)
-    db = db_connect(db_path)
-    try:
+    with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        known = {
-            row["id"]: row["account_id"]
-            for row in db.execute("SELECT id, account_id FROM devices")
-        }
-        for device_id, values in traffic.items():
-            if device_id not in known or not isinstance(values, dict):
-                continue
-            tx = values.get("tx", 0)
-            rx = values.get("rx", 0)
-            if not isinstance(tx, int) or not isinstance(rx, int) or tx < 0 or rx < 0:
-                continue
-            db.execute(
-                """INSERT INTO usage_hourly (device_id, hour, tx, rx)
-                     VALUES (?, ?, ?, ?)
-                     ON CONFLICT(device_id, hour) DO UPDATE SET
-                       tx = tx + excluded.tx,
-                       rx = rx + excluded.rx""",
-                (device_id, hour, tx, rx),
-            )
-            db.execute(
-                """INSERT INTO usage_monthly (account_id, period_start, tx, rx)
-                     VALUES (?, ?, ?, ?)
-                     ON CONFLICT(account_id, period_start) DO UPDATE SET
-                       tx = tx + excluded.tx,
-                       rx = rx + excluded.rx""",
-                (known[device_id], period_start, tx, rx),
-            )
-        for device_id, count in online.items():
-            if device_id not in known or not isinstance(count, int) or count <= 0:
-                continue
-            db.execute(
-                """INSERT INTO usage_hourly (device_id, hour, online_seconds)
-                     VALUES (?, ?, ?)
-                     ON CONFLICT(device_id, hour) DO UPDATE SET
-                       online_seconds = online_seconds + excluded.online_seconds""",
-                (device_id, hour, interval),
-            )
-            db.execute("UPDATE devices SET last_seen_at = ? WHERE id = ?", (timestamp, device_id))
-        db.execute("DELETE FROM usage_hourly WHERE hour < ?", (cutoff,))
-        db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_from,))
-        db.execute(
-            """INSERT INTO meta (key, value) VALUES ('last_stats_at', ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (str(timestamp),),
-        )
-        online_devices = {
-            device_id
-            for device_id, count in online.items()
-            if isinstance(count, int) and count > 0
-        }
-        blocked = [
-            row["id"]
-            for row in db.execute(
-                """SELECT d.id
-                     FROM devices d
-                     JOIN accounts a ON a.id = d.account_id
-                LEFT JOIN usage_monthly u
-                       ON u.account_id = a.id AND u.period_start = ?
-                    WHERE d.enabled = 0 OR a.enabled = 0
-                       OR (a.expires_at IS NOT NULL AND a.expires_at <= ?)
-                       OR COALESCE(u.tx, 0) + COALESCE(u.rx, 0) >=
-                          a.quota_bytes + CASE
-                            WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END""",
-                (period_start, timestamp, period_start),
-            )
-            if row["id"] in online_devices
-        ]
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-    return blocked
+        try:
+            blocked = _record_stats(db, traffic, online, timestamp, interval)
+            db.commit()
+            return blocked
+        except Exception:
+            db.rollback()
+            raise
 
 
 def normalize_hostname(address):
@@ -1730,7 +1945,40 @@ def fetch_json(base_url, path, secret):
         return json.load(response)
 
 
-def current_account_connections(db_path, cfg, account_id):
+class NodeRuntimeState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.connections = {}
+
+    def update_connections(self, node_id, observed_at, devices, received_at):
+        with self.lock:
+            current = self.connections.get(node_id)
+            if current is None or observed_at >= current["observed_at"]:
+                self.connections[node_id] = {
+                    "observed_at": observed_at,
+                    "received_at": received_at,
+                    "devices": devices,
+                }
+
+    def account_hostnames(self, node_id, device_ids, timestamp):
+        with self.lock:
+            current = self.connections.get(node_id)
+            if (
+                current is None
+                or current["observed_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS
+                or current["received_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS
+            ):
+                raise OSError("current connections unavailable")
+            hostnames = {
+                hostname
+                for device_id in device_ids
+                for hostname in current["devices"].get(device_id, ())
+            }
+        ordered = sorted(hostnames)
+        return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
+
+
+def current_account_connections(db_path, cfg, account_id, runtime=None):
     with closing(db_connect(db_path)) as db:
         if not db.execute(
             "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
@@ -1744,6 +1992,14 @@ def current_account_connections(db_path, cfg, account_id):
         }
     if not device_ids:
         return [], False
+    if runtime is not None:
+        with closing(db_connect(db_path)) as db:
+            active_node = db.execute(
+                "SELECT id FROM nodes WHERE active = 1 AND enabled = 1"
+            ).fetchone()
+        if not active_node:
+            raise OSError("current connections unavailable")
+        return runtime.account_hostnames(active_node["id"], device_ids, now_ts())
     with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
         secret = source.read().strip()
     payload = fetch_json(cfg["stats_url"], "/dump/streams", secret)
@@ -1757,6 +2013,542 @@ def current_account_connections(db_path, cfg, account_id):
     }
     ordered = sorted(hostnames)
     return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
+
+
+def bounded_int(value, minimum, maximum):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def node_auth_snapshot(db, node_id, timestamp):
+    period_start, _ = month_bounds(timestamp)
+    node = db.execute(
+        """SELECT config_version, probe_credential_hash, probe_device_id
+             FROM nodes WHERE id = ? AND enabled = 1""",
+        (node_id,),
+    ).fetchone()
+    if not node:
+        raise NodeAuthError
+    devices = []
+    for row in db.execute(
+        """SELECT d.id, d.credential_hash, d.enabled AS device_enabled,
+                  a.enabled AS account_enabled, a.expires_at, a.quota_bytes,
+                  a.bonus_period_start, a.bonus_bytes,
+                  COALESCE(u.tx, 0) + COALESCE(u.rx, 0) AS used
+             FROM devices d JOIN accounts a ON a.id = d.account_id
+        LEFT JOIN usage_monthly u
+               ON u.account_id = a.id AND u.period_start = ?
+         ORDER BY d.id""",
+        (period_start,),
+    ):
+        quota = row["quota_bytes"] + (
+            row["bonus_bytes"] if row["bonus_period_start"] == period_start else 0
+        )
+        if not row["device_enabled"] or not row["account_enabled"]:
+            status = "disabled"
+        elif row["expires_at"] is not None and row["expires_at"] <= timestamp:
+            status = "expired"
+        elif row["used"] >= quota:
+            status = "quota_exhausted"
+        else:
+            status = "allowed"
+        devices.append(
+            {
+                "device_id": row["id"],
+                "credential_sha256": bytes(row["credential_hash"]).hex(),
+                "status": status,
+                "expires_at": row["expires_at"],
+                "probe": False,
+            }
+        )
+    if node["probe_credential_hash"] is not None:
+        devices.append(
+            {
+                "device_id": node["probe_device_id"],
+                "credential_sha256": bytes(node["probe_credential_hash"]).hex(),
+                "status": "allowed",
+                "expires_at": None,
+                "probe": True,
+            }
+        )
+    return {
+        "full": True,
+        "generated_at": timestamp,
+        "config_version": node["config_version"],
+        "devices": devices,
+    }
+
+
+def validate_traffic_event(data, timestamp, probe_device_id):
+    if not isinstance(data, dict) or set(data) != {
+        "sampled_at", "interval_seconds", "traffic", "online"
+    }:
+        raise ValueError
+    sampled_at = data["sampled_at"]
+    interval = data["interval_seconds"]
+    traffic = data["traffic"]
+    online = data["online"]
+    if (
+        not bounded_int(sampled_at, timestamp - 90 * 86400, timestamp + 60)
+        or not bounded_int(interval, 1, 300)
+        or not isinstance(traffic, dict)
+        or not isinstance(online, dict)
+        or len(traffic) > 4096
+        or len(online) > 4096
+    ):
+        raise ValueError
+    clean_traffic = {}
+    for device_id, counters in traffic.items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not isinstance(counters, dict)
+            or set(counters) != {"tx", "rx"}
+            or not bounded_int(counters["tx"], 0, 1 << 40)
+            or not bounded_int(counters["rx"], 0, 1 << 40)
+        ):
+            raise ValueError
+        if device_id != probe_device_id:
+            clean_traffic[device_id] = counters
+    clean_online = {}
+    for device_id, count in online.items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not bounded_int(count, 1, 100000)
+        ):
+            raise ValueError
+        if device_id != probe_device_id:
+            clean_online[device_id] = count
+    return sampled_at, interval, clean_traffic, clean_online
+
+
+def validate_domain_event(data, timestamp, probe_device_id):
+    if not isinstance(data, dict) or set(data) != {"bucket_start", "observations"}:
+        raise ValueError
+    bucket_start = data["bucket_start"]
+    observations = data["observations"]
+    if (
+        not bounded_int(bucket_start, 0, timestamp + 300)
+        or bucket_start % 300
+        or not isinstance(observations, dict)
+        or len(observations) > 4096
+    ):
+        raise ValueError
+    cleaned = {}
+    count = 0
+    for device_id, hostnames in observations.items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not isinstance(hostnames, dict)
+        ):
+            raise ValueError
+        clean_hostnames = {}
+        for hostname, seconds in hostnames.items():
+            count += 1
+            normalized = normalize_hostname(hostname)
+            if count > 4096 or not normalized or not bounded_int(seconds, 1, 300):
+                raise ValueError
+            clean_hostnames[normalized] = min(
+                300, clean_hostnames.get(normalized, 0) + seconds
+            )
+        if device_id != probe_device_id and clean_hostnames:
+            cleaned[device_id] = clean_hostnames
+    return bucket_start, cleaned
+
+
+def _record_domain_event(db, bucket_start, observations, timestamp):
+    db.execute(
+        "DELETE FROM domain_observations WHERE bucket_start < ?",
+        (timestamp - DOMAIN_RETENTION_SECONDS,),
+    )
+    if bucket_start < timestamp - DOMAIN_RETENTION_SECONDS:
+        return 0
+    known = {
+        row["id"]: row["account_id"]
+        for row in db.execute("SELECT id, account_id FROM devices")
+    }
+    grouped = {}
+    for device_id, hostnames in observations.items():
+        account_id = known.get(device_id)
+        if account_id is None:
+            continue
+        account = grouped.setdefault(account_id, {})
+        for hostname, seconds in hostnames.items():
+            account[hostname] = min(300, account.get(hostname, 0) + seconds)
+    stored = 0
+    for account_id, hostnames in grouped.items():
+        existing = {
+            row["hostname"]
+            for row in db.execute(
+                """SELECT hostname FROM domain_observations
+                    WHERE account_id = ? AND bucket_start = ?""",
+                (account_id, bucket_start),
+            )
+        }
+        capacity = max(0, DOMAIN_BUCKET_HOST_LIMIT - len(existing))
+        selected = (set(hostnames) & existing) | set(
+            sorted(set(hostnames) - existing)[:capacity]
+        )
+        for hostname in selected:
+            db.execute(
+                """INSERT INTO domain_observations
+                       (account_id, bucket_start, hostname, observed_seconds)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(account_id, bucket_start, hostname) DO UPDATE SET
+                       observed_seconds = observed_seconds + excluded.observed_seconds""",
+                (account_id, bucket_start, hostname, hostnames[hostname]),
+            )
+        stored += len(selected)
+    observed_at = min(timestamp, bucket_start + 300)
+    previous = meta_value(db, "last_domain_stats_at")
+    try:
+        observed_at = max(observed_at, int(previous))
+    except (TypeError, ValueError):
+        pass
+    set_meta(db, "last_domain_stats_at", observed_at)
+    return stored
+
+
+def validate_connections_event(data, timestamp, probe_device_id):
+    if not isinstance(data, dict) or set(data) != {"observed_at", "devices"}:
+        raise ValueError
+    observed_at = data["observed_at"]
+    devices = data["devices"]
+    if (
+        not bounded_int(observed_at, timestamp - 3600, timestamp + 60)
+        or not isinstance(devices, dict)
+        or len(devices) > 4096
+    ):
+        raise ValueError
+    cleaned = {}
+    count = 0
+    for device_id, hostnames in devices.items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not isinstance(hostnames, list)
+        ):
+            raise ValueError
+        selected = set()
+        for hostname in hostnames:
+            count += 1
+            normalized = normalize_hostname(hostname)
+            if count > 4096 or not normalized:
+                raise ValueError
+            selected.add(normalized)
+        if device_id != probe_device_id:
+            cleaned[device_id] = tuple(sorted(selected)[:DOMAIN_BUCKET_HOST_LIMIT])
+    return observed_at, cleaned
+
+
+def validate_heartbeat(data, timestamp):
+    expected = {
+        "checked_at", "agent_version", "mode", "auth", "cache", "stats",
+        "last_sync_at", "last_report_at", "connections",
+    }
+    if not isinstance(data, dict) or set(data) != expected:
+        raise ValueError
+    checked_at = data["checked_at"]
+    if (
+        not bounded_int(checked_at, timestamp - 300, timestamp + 60)
+        or not isinstance(data["agent_version"], str)
+        or not CLIENT_VERSION_RE.fullmatch(data["agent_version"])
+        or data["mode"] not in {"shadow", "active"}
+        or not isinstance(data["auth"], dict)
+        or set(data["auth"]) != {"ok", "latency_ms"}
+        or type(data["auth"]["ok"]) is not bool
+        or not bounded_int(data["auth"]["latency_ms"], 0, 60000)
+        or not isinstance(data["cache"], dict)
+        or set(data["cache"]) != {"ok", "age_seconds", "config_version"}
+        or type(data["cache"]["ok"]) is not bool
+        or not bounded_int(data["cache"]["age_seconds"], 0, 7 * 86400)
+        or not bounded_int(data["cache"]["config_version"], 0, (1 << 63) - 1)
+        or not isinstance(data["stats"], dict)
+        or set(data["stats"]) != {"ok"}
+        or not (
+            data["stats"]["ok"] is None or type(data["stats"]["ok"]) is bool
+        )
+        or any(
+            value is not None and not bounded_int(value, 0, timestamp + 60)
+            for value in (data["last_sync_at"], data["last_report_at"])
+        )
+        or (data["mode"] == "shadow" and data["stats"]["ok"] is not None)
+        or not isinstance(data["connections"], dict)
+    ):
+        raise ValueError
+    return data
+
+
+def node_health_status(agent, probe, timestamp, config_version=None):
+    required = {
+        "checked_at", "mode", "auth_ok", "auth_latency_ms", "cache_ok",
+        "cache_age_seconds", "cache_config_version", "stats_ok",
+        "last_sync_at", "last_report_at", "agent_version",
+    }
+    if not isinstance(agent, dict) or set(agent) != required:
+        return "down"
+    if (
+        type(agent["auth_ok"]) is not bool
+        or type(agent["cache_ok"]) is not bool
+        or not agent["auth_ok"]
+        or not agent["cache_ok"]
+        or not bounded_int(agent["checked_at"], 0, timestamp + 60)
+        or not bounded_int(agent["cache_age_seconds"], 0, 7 * 86400)
+        or not bounded_int(agent["cache_config_version"], 0, (1 << 63) - 1)
+        or agent["mode"] not in {"shadow", "active"}
+        or not (agent["stats_ok"] is None or type(agent["stats_ok"]) is bool)
+        or agent["cache_age_seconds"] >= 86400
+    ):
+        return "down"
+    if (
+        agent["checked_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS
+    ):
+        return "down"
+    if isinstance(probe, dict) and probe.get("status") == "down" and bounded_int(
+        probe.get("checked_at"), timestamp - 120, timestamp + 60
+    ):
+        return "down"
+    if (
+        agent["last_sync_at"] is None
+        or not bounded_int(agent["last_sync_at"], timestamp - 120, timestamp + 60)
+        or config_version is not None
+        and agent["cache_config_version"] != config_version
+        or agent["mode"] == "active" and (
+            agent["stats_ok"] is not True
+            or agent["last_report_at"] is None
+            or not bounded_int(
+                agent["last_report_at"], timestamp - 180, timestamp + 60
+            )
+        )
+    ):
+        return "degraded"
+    if (
+        not isinstance(probe, dict)
+        or probe.get("status") != "ok"
+        or not bounded_int(probe.get("checked_at"), timestamp - 120, timestamp + 60)
+    ):
+        return "degraded"
+    return "ok"
+
+
+def public_auth_status(db_path, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    nodes = []
+    with closing(db_connect(db_path)) as db:
+        rows = db.execute(
+            """SELECT display_name, config_version, last_seen_at, health_json
+                 FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
+        )
+        for row in rows:
+            try:
+                health = json.loads(row["health_json"] or "{}")
+                agent = health["agent"]
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                health, agent = {}, None
+            checked_at_value = agent.get("checked_at") if isinstance(agent, dict) else None
+            if (
+                not isinstance(agent, dict)
+                or not bounded_int(
+                    row["last_seen_at"],
+                    timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+                    timestamp + 60,
+                )
+                or not bounded_int(checked_at_value, 0, timestamp + 60)
+            ):
+                status, latency, cache_sync, checked_at = "down", None, "unknown", None
+            else:
+                status = node_health_status(
+                    agent, health.get("probe"), timestamp, row["config_version"]
+                )
+                latency = agent.get("auth_latency_ms")
+                latency = latency if bounded_int(latency, 0, 60000) else None
+                age = agent.get("cache_age_seconds")
+                cache_sync = (
+                    "ok" if agent.get("cache_ok") is True
+                    and agent.get("cache_config_version") == row["config_version"]
+                    and bounded_int(age, 0, 90)
+                    else "stale" if agent.get("cache_ok") is True
+                    and (
+                        agent.get("cache_config_version") != row["config_version"]
+                        or bounded_int(age, 91, 7 * 86400)
+                    )
+                    else "unknown"
+                )
+                checked_at = datetime.datetime.fromtimestamp(
+                    checked_at_value, BEIJING_TZ
+                ).isoformat()
+            nodes.append(
+                {
+                    "name": row["display_name"],
+                    "status": status,
+                    "auth_latency_ms": latency,
+                    "cache_sync": cache_sync,
+                    "checked_at": checked_at,
+                }
+            )
+    return {"nodes": nodes}
+
+
+def node_payload(db, node_id, path, data, timestamp, runtime):
+    node = db.execute(
+        """SELECT config_version, probe_device_id, health_json
+             FROM nodes WHERE id = ? AND enabled = 1""",
+        (node_id,),
+    ).fetchone()
+    if not node:
+        raise NodeAuthError
+    if path == "/internal/v1/auth/snapshot":
+        if data != {}:
+            raise ValueError
+        return 200, node_auth_snapshot(db, node_id, timestamp), None
+    if path == "/internal/v1/traffic":
+        sampled_at, interval, traffic, online = validate_traffic_event(
+            data, timestamp, node["probe_device_id"]
+        )
+        blocked = _record_stats(
+            db, traffic, online, sampled_at, interval, timestamp
+        )
+        return 200, {"ok": True, "blocked_device_ids": sorted(blocked)}, None
+    if path == "/internal/v1/domains":
+        bucket_start, observations = validate_domain_event(
+            data, timestamp, node["probe_device_id"]
+        )
+        stored = _record_domain_event(db, bucket_start, observations, timestamp)
+        return 200, {"ok": True, "stored": stored}, None
+    if path == "/internal/v1/heartbeat":
+        heartbeat = validate_heartbeat(data, timestamp)
+        observed_at, devices = validate_connections_event(
+            {"observed_at": heartbeat["checked_at"], "devices": heartbeat["connections"]},
+            timestamp,
+            node["probe_device_id"],
+        )
+        known = {row["id"] for row in db.execute("SELECT id FROM devices")}
+        devices = {
+            device_id: hostnames
+            for device_id, hostnames in devices.items()
+            if device_id in known
+        }
+        try:
+            existing = json.loads(node["health_json"] or "{}")
+            probe = existing.get("probe") if isinstance(existing, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            probe = None
+        agent = {
+            "checked_at": heartbeat["checked_at"],
+            "agent_version": heartbeat["agent_version"],
+            "mode": heartbeat["mode"],
+            "auth_ok": heartbeat["auth"]["ok"],
+            "auth_latency_ms": heartbeat["auth"]["latency_ms"],
+            "cache_ok": heartbeat["cache"]["ok"],
+            "cache_age_seconds": heartbeat["cache"]["age_seconds"],
+            "cache_config_version": heartbeat["cache"]["config_version"],
+            "stats_ok": heartbeat["stats"]["ok"],
+            "last_sync_at": heartbeat["last_sync_at"],
+            "last_report_at": heartbeat["last_report_at"],
+        }
+        health = {"agent": agent}
+        if isinstance(probe, dict):
+            health["probe"] = probe
+        status = node_health_status(
+            agent, probe, timestamp, node["config_version"]
+        )
+        db.execute(
+            """UPDATE nodes SET last_seen_at = ?, health_status = ?, health_json = ?
+                 WHERE id = ?""",
+            (timestamp, status, json.dumps(health, separators=(",", ":")), node_id),
+        )
+        callback = lambda: runtime.update_connections(
+            node_id, observed_at, devices, timestamp
+        )
+        return 200, {
+            "ok": True,
+            "server_time": timestamp,
+            "node_config_version": node["config_version"],
+        }, callback
+    raise ValueError
+
+
+def process_node_event(
+    db_path, node_id, instance_id, sequence, method, path, body,
+    request_canonical, key_ref, timestamp, runtime,
+):
+    body_hash = hashlib.sha256(body).digest()
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            node = db.execute(
+                "SELECT key_ref FROM nodes WHERE id = ? AND enabled = 1", (node_id,)
+            ).fetchone()
+            if not node or node["key_ref"] != key_ref:
+                raise NodeAuthError
+            existing = db.execute(
+                """SELECT sequence, method, path, body_hash, response_status,
+                          response_body
+                     FROM node_events
+                    WHERE node_id = ? AND instance_id = ? AND sequence = ?""",
+                (node_id, instance_id, sequence),
+            ).fetchone()
+            if existing:
+                if (
+                    existing["method"] != method
+                    or existing["path"] != path
+                    or not hmac.compare_digest(bytes(existing["body_hash"]), body_hash)
+                ):
+                    raise NodeConflict
+                db.commit()
+                return (
+                    existing["response_status"],
+                    bytes(existing["response_body"]),
+                    request_canonical,
+                )
+            highwater = db.execute(
+                """SELECT MAX(sequence) FROM node_events
+                    WHERE node_id = ? AND instance_id = ?""",
+                (node_id, instance_id),
+            ).fetchone()[0]
+            if highwater is not None and sequence <= highwater:
+                raise NodeConflict
+            callback = None
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError
+                status, payload, callback = node_payload(
+                    db, node_id, path, data, timestamp, runtime
+                )
+            except (UnicodeError, ValueError, json.JSONDecodeError):
+                status, payload = 400, {"error": "invalid request"}
+            response_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            db.execute(
+                """INSERT INTO node_events
+                       (node_id, instance_id, sequence, method, path, body_hash,
+                        received_at, response_status, response_body)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    node_id, instance_id, sequence, method, path, body_hash,
+                    timestamp, status, response_body,
+                ),
+            )
+            db.execute(
+                """DELETE FROM node_events AS old
+                     WHERE old.received_at < ? AND old.sequence < (
+                       SELECT MAX(new.sequence) FROM node_events AS new
+                        WHERE new.node_id = old.node_id
+                          AND new.instance_id = old.instance_id
+                     )""",
+                (timestamp - NODE_EVENT_RETENTION_SECONDS,),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if callback:
+        try:
+            callback()
+        except Exception:
+            pass
+    return status, response_body, request_canonical
 
 
 def kick_clients(base_url, secret, device_ids):
@@ -2205,6 +2997,48 @@ async function refreshConnections(){{try{{const response=await fetch(rows.datase
     return admin_page(identity, "账号详情与近 24 小时审计。", content, csrf, flash)
 
 
+def normalize_http_host(value):
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 253
+        or any(character.isspace() for character in value)
+        or "," in value
+    ):
+        raise ValueError
+    try:
+        parsed = urllib.parse.urlsplit("//" + value)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError:
+        raise ValueError from None
+    if (
+        not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or not re.fullmatch(r"[A-Za-z0-9.-]+", hostname)
+    ):
+        raise ValueError
+    return hostname.rstrip(".").lower()
+
+
+def central_proxy_identity(peer, host, real_ip, scheme, allowed_hosts):
+    try:
+        if not ipaddress.ip_address(peer).is_loopback or scheme != "https":
+            raise ValueError
+        if not isinstance(real_ip, str) or "%" in real_ip or "," in real_ip:
+            raise ValueError
+        source = str(ipaddress.ip_address(real_ip))
+        hostname = normalize_http_host(host)
+    except ValueError:
+        raise ValueError("invalid proxy request") from None
+    if hostname not in allowed_hosts:
+        raise LookupError("unknown host")
+    return hostname, source
+
+
 class LimitedHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
@@ -2237,7 +3071,8 @@ class LimitedHTTPServer(http.server.ThreadingHTTPServer):
             self._slots.release()
 
 
-def make_handler(cfg, master_key, public):
+def make_handler(cfg, master_key, public, runtime=None):
+    central = runtime is not None
     download_slots = threading.BoundedSemaphore(4)
     admin_state = AdminState() if public else None
     admin_login_slot = threading.BoundedSemaphore(1) if public else None
@@ -2248,7 +3083,7 @@ def make_handler(cfg, master_key, public):
         "admin_origin",
         f"https://{cfg['sni']}:{int(cfg.get('public_port', 17748))}",
     )
-    artifacts = {
+    artifacts = {} if central else {
         "/download/" + os.path.basename(cfg["download_apk"]): (
             cfg["download_apk"],
             "application/vnd.android.package-archive",
@@ -2257,6 +3092,12 @@ def make_handler(cfg, master_key, public):
             cfg["download_source"],
             "application/zip",
         ),
+    }
+    internal_paths = {
+        "/internal/v1/auth/snapshot",
+        "/internal/v1/traffic",
+        "/internal/v1/domains",
+        "/internal/v1/heartbeat",
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -2355,6 +3196,49 @@ def make_handler(cfg, master_key, public):
         def log_message(self, _format, *args):
             pass
 
+        def single_header(self, name):
+            values = self.headers.get_all(name, ())
+            if len(values) != 1:
+                raise ValueError
+            return values[0]
+
+        def central_guard(self):
+            if not central:
+                self._source_address = self.client_address[0]
+                return True
+            try:
+                hostname, source = central_proxy_identity(
+                    self.client_address[0],
+                    self.single_header("Host"),
+                    self.single_header("X-Real-IP"),
+                    self.single_header("X-Forwarded-Proto"),
+                    {cfg["api_host"], cfg["admin_host"]},
+                )
+            except LookupError:
+                self.send_json(421, {"error": "misdirected request"})
+                return False
+            except ValueError:
+                self.send_json(400, {"error": "invalid proxy request"})
+                return False
+            path = urllib.parse.urlsplit(self.path).path
+            admin_path = path == "/admin" or path.startswith("/admin/")
+            admin_path = admin_path or path == "/nfc" or path.startswith("/nfc/")
+            expected_host = cfg["admin_host"] if admin_path else cfg["api_host"]
+            if hostname != expected_host:
+                self.send_json(421, {"error": "misdirected request"})
+                return False
+            if path.startswith("/internal/") and (
+                self.headers.get_all("Origin") or self.headers.get_all("Cookie")
+            ):
+                self.send_json(400, {"error": "invalid request"})
+                return False
+            self._source_address = source
+            self._central_host = hostname
+            return True
+
+        def source_address(self):
+            return getattr(self, "_source_address", self.client_address[0])
+
         def send_json(self, status, data, head_only=False, retry_after=None):
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
@@ -2368,6 +3252,33 @@ def make_handler(cfg, master_key, public):
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
+
+        def send_node_response(self, status, body, context):
+            timestamp = now_ts()
+            body_hash = hashlib.sha256(body).hexdigest()
+            signature = node_response_signature(
+                context["key"],
+                context["node_id"],
+                context["instance_id"],
+                context["sequence"],
+                context["canonical"],
+                status,
+                timestamp,
+                body,
+            )
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Sam-Node", context["node_id"])
+            self.send_header("X-Sam-Instance", context["instance_id"])
+            self.send_header("X-Sam-Sequence", str(context["sequence"]))
+            self.send_header("X-Sam-Timestamp", str(timestamp))
+            self.send_header("X-Sam-Body-SHA256", body_hash)
+            self.send_header("X-Sam-Signature", signature)
+            self.end_headers()
+            self.wfile.write(body)
 
         def send_admin_html(self, status, body, head_only=False, cookie=None, retry_after=None):
             self.send_response(status)
@@ -2444,11 +3355,11 @@ def make_handler(cfg, master_key, public):
 
         def account_rate_limited(self, key, timestamp):
             return account_ip_failures.rate_limited(
-                self.client_address[0], timestamp
+                self.source_address(), timestamp
             ) or account_identity_failures.rate_limited(key, timestamp)
 
         def record_account_failure(self, key, timestamp):
-            account_ip_failures.record_failure(self.client_address[0], timestamp)
+            account_ip_failures.record_failure(self.source_address(), timestamp)
             account_identity_failures.record_failure(key, timestamp)
 
         def send_admin_not_found(self, head_only=False):
@@ -2489,7 +3400,7 @@ def make_handler(cfg, master_key, public):
             if connections_match:
                 try:
                     connections = current_account_connections(
-                        cfg["db"], cfg, int(connections_match.group(1))
+                        cfg["db"], cfg, int(connections_match.group(1)), runtime
                     )
                     if connections is None:
                         self.send_admin_not_found(head_only)
@@ -2544,7 +3455,7 @@ def make_handler(cfg, master_key, public):
             if target.query or target.fragment:
                 self.send_admin_not_found()
                 return True
-            address = self.client_address[0]
+            address = self.source_address()
             timestamp = now_ts()
             if target.path == "/admin/login":
                 if self.headers.get("Origin") != admin_origin:
@@ -2901,6 +3812,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 download_slots.release()
 
         def route_download(self, head_only=False):
+            if central:
+                return False
             if self.path in {"/", "/download"}:
                 self.send_response(302)
                 self.send_header("Location", "/download/")
@@ -2960,6 +3873,73 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if not isinstance(data, dict):
                 raise ValueError
             return data
+
+        def read_node_body(self):
+            if (
+                self.headers.get_all("Transfer-Encoding")
+                or self.headers.get_all("Content-Encoding")
+                or self.single_header("Content-Type") != "application/json"
+            ):
+                raise ValueError
+            length_text = self.single_header("Content-Length")
+            if not length_text.isascii() or not length_text.isdecimal():
+                raise ValueError
+            length = int(length_text)
+            if str(length) != length_text or not 1 <= length <= NODE_MAX_BODY:
+                raise ValueError
+            return self.read_small_body(length)
+
+        def route_internal_post(self):
+            if not central or self.path not in internal_paths:
+                return False
+            try:
+                body = self.read_node_body()
+            except RequestReadAborted:
+                return True
+            except ValueError:
+                self.send_json(400, {"error": "invalid request"})
+                return True
+            try:
+                context = verify_node_request(
+                    cfg["db"],
+                    cfg["node_key_dir"],
+                    self.single_header("X-Sam-Node"),
+                    self.single_header("X-Sam-Instance"),
+                    self.single_header("X-Sam-Sequence"),
+                    self.single_header("X-Sam-Timestamp"),
+                    self.single_header("X-Sam-Signature"),
+                    "POST",
+                    self.path,
+                    body,
+                )
+            except (ValueError, NodeAuthError):
+                self.send_json(401, {"error": "unauthorized"})
+                return True
+            try:
+                status, response_body, _ = process_node_event(
+                    cfg["db"],
+                    context["node_id"],
+                    context["instance_id"],
+                    context["sequence"],
+                    "POST",
+                    self.path,
+                    body,
+                    context["canonical"],
+                    context["key_ref"],
+                    now_ts(),
+                    runtime,
+                )
+            except NodeConflict:
+                status = 409
+                response_body = b'{"error":"sequence conflict"}'
+            except NodeAuthError:
+                status = 401
+                response_body = b'{"error":"unauthorized"}'
+            except Exception:
+                status = 503
+                response_body = b'{"error":"service unavailable"}'
+            self.send_node_response(status, response_body, context)
+            return True
 
         def route_v2_post(self):
             routes = {
@@ -3049,6 +4029,12 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             return True
 
         def route_v2_get(self):
+            if central and self.path == "/api/v2/status/auth":
+                try:
+                    self.send_json(200, public_auth_status(cfg["db"]))
+                except Exception:
+                    self.send_json(503, {"nodes": []})
+                return True
             if self.path != "/api/v2/profile":
                 return False
             try:
@@ -3060,7 +4046,11 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             return True
 
         def do_POST(self):
+            if not self.central_guard():
+                return
             if public:
+                if self.route_internal_post():
+                    return
                 if self.route_admin_post():
                     return
                 if self.route_v2_post():
@@ -3089,9 +4079,11 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.send_json(200, {"ok": False})
 
         def do_GET(self):
+            if not self.central_guard():
+                return
             if public and self.route_admin_get():
                 return
-            if public and self.route_download():
+            if public and not central and self.route_download():
                 return
             if public and self.route_subscription():
                 return
@@ -3112,9 +4104,11 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.send_json(503, {"error": "service unavailable"})
 
         def do_HEAD(self):
+            if not self.central_guard():
+                return
             if public and self.route_admin_get(head_only=True):
                 return
-            if public and self.route_download(head_only=True):
+            if public and not central and self.route_download(head_only=True):
                 return
             if public and self.route_subscription(head_only=True):
                 return
@@ -3157,6 +4151,199 @@ def serve(cfg):
         auth_server.shutdown()
         public_server.server_close()
         auth_server.server_close()
+
+
+def central_server(cfg):
+    try:
+        listen_address = ipaddress.ip_address(cfg["central_listen"])
+        listen = str(listen_address)
+    except (KeyError, ValueError):
+        raise ValueError("central_listen must be a numeric loopback address") from None
+    if not listen_address.is_loopback or listen_address.version != 4:
+        raise ValueError("central_listen must be an IPv4 loopback address")
+    port = cfg.get("central_port")
+    if not bounded_int(port, 0, 65535):
+        raise ValueError("invalid central_port")
+    api_host = normalize_http_host(cfg.get("api_host"))
+    admin_host = normalize_http_host(cfg.get("admin_host"))
+    if api_host == admin_host:
+        raise ValueError("central hosts must be distinct")
+    if cfg.get("admin_origin") != f"https://{admin_host}":
+        raise ValueError("invalid admin_origin")
+    key_dir = validate_node_key_dir(cfg.get("node_key_dir"))
+    runtime = NodeRuntimeState()
+    central_cfg = {
+        **cfg,
+        "central_listen": listen,
+        "api_host": api_host,
+        "admin_host": admin_host,
+        "node_key_dir": key_dir,
+    }
+    server = LimitedHTTPServer(
+        (listen, port),
+        make_handler(central_cfg, read_master_key(cfg["master_key"]), True, runtime),
+    )
+    server.runtime = runtime
+    return server
+
+
+def central_serve(cfg):
+    migrate_billing_timezone_utc8(cfg["db"])
+    server = central_server(cfg)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+def normalize_server_host(value):
+    if not isinstance(value, str) or not value or len(value) > 253 or "://" in value:
+        raise ValueError("invalid server host")
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        if ":" in value:
+            raise ValueError("invalid server host") from None
+    hostname = normalize_hostname(value)
+    if not hostname:
+        raise ValueError("invalid server host")
+    return hostname
+
+
+def validate_node_config(
+    node_id, display_name, server_host, port_start, port_end, sni, priority
+):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
+    if (
+        not isinstance(display_name, str)
+        or not 1 <= len(display_name) <= 64
+        or not display_name.isprintable()
+    ):
+        raise ValueError("invalid display name")
+    server_host = normalize_server_host(server_host)
+    if not isinstance(sni, str) or ":" in sni:
+        raise ValueError("invalid sni")
+    sni = normalize_hostname(sni)
+    if not sni:
+        raise ValueError("invalid sni")
+    if (
+        not bounded_int(port_start, 1, 65535)
+        or not bounded_int(port_end, port_start, 65535)
+        or not bounded_int(priority, 0, 1000000)
+    ):
+        raise ValueError("invalid node ports or priority")
+    return server_host, sni
+
+
+def next_node_config_version(db):
+    maximum = db.execute("SELECT COALESCE(MAX(config_version), 0) FROM nodes").fetchone()[0]
+    try:
+        maximum = max(maximum, int(meta_value(db, "node_config_version") or 0))
+    except ValueError:
+        pass
+    version = maximum + 1
+    set_meta(db, "node_config_version", version)
+    return version
+
+
+def node_register(
+    db_path, key_dir, node_id, display_name, server_host, port_start, port_end,
+    sni, key_ref, priority=100, active=False,
+):
+    server_host, sni = validate_node_config(
+        node_id, display_name, server_host, port_start, port_end, sni, priority
+    )
+    read_node_key(key_ref, key_dir)
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            version = next_node_config_version(db)
+            if active:
+                db.execute(
+                    "UPDATE nodes SET active = 0, config_version = ? WHERE active = 1",
+                    (version,),
+                )
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, config_version, key_ref)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                (
+                    node_id, display_name, server_host, port_start, port_end, sni,
+                    priority, int(active), version, os.path.realpath(key_ref),
+                ),
+            )
+            db.commit()
+            return version
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_config_set(
+    db_path, node_id, server_host, port_start, port_end, sni,
+    priority=100, active=None,
+):
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                "SELECT display_name FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("node not found")
+            server_host, sni = validate_node_config(
+                node_id, row["display_name"], server_host, port_start,
+                port_end, sni, priority,
+            )
+            version = next_node_config_version(db)
+            if active is True:
+                db.execute(
+                    "UPDATE nodes SET active = 0, config_version = ? WHERE active = 1",
+                    (version,),
+                )
+            parameters = [server_host, port_start, port_end, sni, priority]
+            if active is None:
+                sql = """UPDATE nodes SET server_host = ?, port_start = ?, port_end = ?,
+                                sni = ?, priority = ?, enabled = 1, config_version = ?
+                           WHERE id = ?"""
+            else:
+                sql = """UPDATE nodes SET server_host = ?, port_start = ?, port_end = ?,
+                                sni = ?, priority = ?, active = ?, enabled = 1,
+                                config_version = ? WHERE id = ?"""
+                parameters.append(int(active))
+            parameters.extend((version, node_id))
+            if db.execute(sql, parameters).rowcount != 1:
+                raise ValueError("node not found")
+            db.commit()
+            return version
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_disable(db_path, node_id):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if not db.execute(
+                "SELECT 1 FROM nodes WHERE id = ? AND enabled = 1", (node_id,)
+            ).fetchone():
+                raise ValueError("node not found")
+            version = next_node_config_version(db)
+            db.execute(
+                """UPDATE nodes SET enabled = 0, active = 0, config_version = ?
+                     WHERE id = ?""",
+                (version, node_id),
+            )
+            db.commit()
+            return version
+        except Exception:
+            db.rollback()
+            raise
 
 
 def list_devices(db_path, account=None):
@@ -5084,6 +6271,568 @@ def self_test():
         assert api_profile["account"] == api_result["account"]
         assert api_result["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
 
+        golden_key = bytes(range(32))
+        golden_body = b'{"full":true}'
+        assert node_request_signature(
+            golden_key, "node-1", "instance_1234567", 42, "POST",
+            "/internal/v1/auth/snapshot", 1_800_000_000, golden_body,
+        ) == "5b0fb8284c079713109eb7407cb111c8a591e3d406b803b4b2f90fe6a7d2ec7e"
+        golden_canonical, _ = node_request_canonical(
+            "node-1", "instance_1234567", 42, "POST",
+            "/internal/v1/auth/snapshot", 1_800_000_000, golden_body,
+        )
+        assert node_response_signature(
+            golden_key, "node-1", "instance_1234567", 42,
+            golden_canonical, 200, 1_800_000_001, b'{"ok":true}',
+        ) == "c8106f078cc2aad28f193c76754fcf9be0b0ff26dc1ca09dcd0f99123b6870d4"
+
+        central_path = os.path.join(tmp, "central.db")
+        migrate_db(central_path)
+        central_device_1 = "central_device_01"
+        central_device_2 = "central_device_02"
+        central_probe = "central_probe_000"
+        central_credential_1 = "central-credential-one"
+        with closing(db_connect(central_path)) as db:
+            db.execute(
+                "INSERT INTO accounts (id, name, tag, quota_bytes, created_at) "
+                "VALUES (1, 'central-a', '1001', ?, ?)",
+                (DEFAULT_QUOTA_BYTES, now_ts()),
+            )
+            db.execute(
+                "INSERT INTO accounts (id, name, tag, quota_bytes, created_at) "
+                "VALUES (2, 'central-b', '1002', ?, ?)",
+                (DEFAULT_QUOTA_BYTES, now_ts()),
+            )
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, activated_at)
+                     VALUES (?, 1, 'windows', ?, ?)""",
+                (central_device_1, secret_hash(central_credential_1), now_ts()),
+            )
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, activated_at)
+                     VALUES (?, 2, 'android', ?, ?)""",
+                (central_device_2, secret_hash("central-credential-two"), now_ts()),
+            )
+
+        key_dir = os.path.join(tmp, "node-keys")
+        os.mkdir(key_dir, 0o700)
+        if os.name != "nt":
+            os.chmod(key_dir, 0o755)
+            try:
+                validate_node_key_dir(key_dir)
+                raise AssertionError("insecure node key directory accepted")
+            except ValueError:
+                pass
+            os.chmod(key_dir, 0o700)
+        node_key_a = base64.urlsafe_b64encode(bytes(reversed(range(32)))).rstrip(b"=").decode()
+        node_key_b = base64.urlsafe_b64encode(golden_key).rstrip(b"=").decode()
+        node_key_a_path = os.path.join(key_dir, "node-a.key")
+        node_key_b_path = os.path.join(key_dir, "node-b.key")
+        short_key_path = os.path.join(key_dir, "short.key")
+        original_write = os.write
+        try:
+            os.write = lambda descriptor, payload: original_write(descriptor, payload[:3])
+            try:
+                write_node_key(short_key_path, key_dir, node_key_a)
+                raise AssertionError("short node key write accepted")
+            except OSError:
+                pass
+        finally:
+            os.write = original_write
+        assert not os.path.exists(short_key_path)
+        write_node_key(node_key_a_path, key_dir, node_key_a)
+        write_node_key(node_key_b_path, key_dir, node_key_b)
+        assert read_node_key(node_key_b_path, key_dir) == golden_key
+        if os.name != "nt":
+            os.chmod(node_key_b_path, 0o644)
+            try:
+                read_node_key(node_key_b_path, key_dir)
+                raise AssertionError("insecure node key file accepted")
+            except ValueError:
+                pass
+            os.chmod(node_key_b_path, 0o600)
+
+        node_versions = [
+            node_register(
+                central_path, key_dir, "node-a", "Node A", "192.0.2.10",
+                17729, 17749, "a.example.test", node_key_a_path, 20, True,
+            ),
+            node_register(
+                central_path, key_dir, "node-b", "Node B", "192.0.2.11",
+                17729, 17749, "b.example.test", node_key_b_path, 10, False,
+            ),
+        ]
+        node_versions.append(
+            node_config_set(
+                central_path, "node-b", "192.0.2.12", 17730, 17748,
+                "b.example.test", 5, True,
+            )
+        )
+        node_versions.append(node_disable(central_path, "node-a"))
+        assert node_versions == sorted(set(node_versions))
+        with closing(db_connect(central_path)) as db:
+            assert [row["id"] for row in db.execute(
+                "SELECT id FROM nodes WHERE active = 1 AND enabled = 1"
+            )] == ["node-b"]
+            db.execute(
+                """UPDATE nodes
+                      SET probe_credential_hash = ?, probe_device_id = ?
+                    WHERE id = 'node-b'""",
+                (secret_hash("central-probe-credential"), central_probe),
+            )
+
+        cli_config_path = os.path.join(tmp, "central-cli.json")
+        with open(cli_config_path, "w", encoding="utf-8") as output:
+            json.dump({"db": central_path, "node_key_dir": key_dir}, output)
+        old_argv, old_stdin = sys.argv, sys.stdin
+        failed_key_path = os.path.join(key_dir, "node-fail.key")
+        try:
+            sys.argv = [
+                "control.py", "--config", cli_config_path, "node-register",
+                "node-fail", "Node Fail", "192.0.2.20", "17749", "17729",
+                "fail.example.test",
+            ]
+            sys.stdin = io.StringIO(node_key_a)
+            try:
+                main()
+                raise AssertionError("invalid node registration accepted")
+            except ValueError:
+                pass
+        finally:
+            sys.argv, sys.stdin = old_argv, old_stdin
+        assert not os.path.exists(failed_key_path)
+
+        master_path = os.path.join(tmp, "central-master.key")
+        with open(master_path, "wb") as output:
+            output.write(master)
+        api_host = "api.central.example"
+        admin_host = "admin.central.example"
+        central_cfg = {
+            "db": central_path,
+            "master_key": master_path,
+            "central_listen": "127.0.0.1",
+            "central_port": 0,
+            "api_host": api_host,
+            "admin_host": admin_host,
+            "admin_origin": f"https://{admin_host}",
+            "node_key_dir": key_dir,
+            "server": "legacy.example.test:17729-17749",
+            "sni": "legacy.example.test",
+        }
+        try:
+            central_server({**central_cfg, "central_listen": "0.0.0.0"})
+            raise AssertionError("non-loopback central bind accepted")
+        except ValueError:
+            pass
+        try:
+            central_proxy_identity(
+                "192.0.2.1", api_host, "198.51.100.1", "https", {api_host}
+            )
+            raise AssertionError("non-loopback proxy accepted")
+        except ValueError:
+            pass
+
+        central = central_server(central_cfg)
+        central_thread = threading.Thread(target=central.serve_forever)
+        central_thread.start()
+
+        def central_http(
+            method, path, body=None, extra_headers=(), host=api_host,
+            real_ip="198.51.100.9", scheme="https",
+        ):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", central.server_port, timeout=2
+            )
+            connection.putrequest(method, path, skip_host=True)
+            connection.putheader("Host", host)
+            connection.putheader("X-Real-IP", real_ip)
+            connection.putheader("X-Forwarded-Proto", scheme)
+            if body is not None:
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(body)))
+            for name, value in extra_headers:
+                connection.putheader(name, str(value))
+            connection.endheaders(body)
+            response = connection.getresponse()
+            raw = response.read()
+            result = response.status, {
+                name.lower(): value for name, value in response.getheaders()
+            }, raw
+            connection.close()
+            return result
+
+        node_instance = "instance_central_01"
+
+        def node_http(path, payload, sequence, instance=node_instance, request_time=None):
+            body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+            request_time = now_ts() if request_time is None else request_time
+            canonical, _ = node_request_canonical(
+                "node-b", instance, sequence, "POST", path, request_time, body
+            )
+            headers = (
+                ("X-Sam-Node", "node-b"),
+                ("X-Sam-Instance", instance),
+                ("X-Sam-Sequence", sequence),
+                ("X-Sam-Timestamp", request_time),
+                (
+                    "X-Sam-Signature",
+                    node_request_signature(
+                        golden_key, "node-b", instance, sequence, "POST", path,
+                        request_time, body,
+                    ),
+                ),
+            )
+            return central_http("POST", path, body, headers), canonical, body
+
+        def assert_signed(response, canonical, sequence, instance=node_instance):
+            status, headers, raw = response
+            assert headers["x-sam-node"] == "node-b"
+            assert headers["x-sam-instance"] == instance
+            assert headers["x-sam-sequence"] == str(sequence)
+            assert headers["x-sam-body-sha256"] == hashlib.sha256(raw).hexdigest()
+            assert hmac.compare_digest(
+                headers["x-sam-signature"],
+                node_response_signature(
+                    golden_key, "node-b", instance, sequence, canonical, status,
+                    int(headers["x-sam-timestamp"]), raw,
+                ),
+            )
+
+        try:
+            status, _, _ = central_http(
+                "GET", "/api/v2/status/auth", host="unknown.central.example"
+            )
+            assert status == 421
+            status, _, _ = central_http("GET", "/admin/login")
+            assert status == 421
+            status, _, _ = central_http("GET", "/api/v2/status/auth", scheme="http")
+            assert status == 400
+            status, _, _ = central_http(
+                "GET", "/api/v2/status/auth", extra_headers=(("Host", api_host),)
+            )
+            assert status == 400
+            status, _, _ = central_http("GET", "/download/")
+            assert status == 404
+
+            first_time = now_ts() - 1
+            snapshot_response, snapshot_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 1, request_time=first_time
+            )
+            assert snapshot_response[0] == 200
+            assert_signed(snapshot_response, snapshot_canonical, 1)
+            snapshot = json.loads(snapshot_response[2])
+            assert snapshot["full"] is True
+            assert any(
+                item["device_id"] == central_device_1
+                and item["credential_sha256"] == secret_hash(
+                    central_credential_1
+                ).hex()
+                for item in snapshot["devices"]
+            )
+            assert central_credential_1.encode() not in snapshot_response[2]
+
+            retry_response, retry_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 1, request_time=now_ts()
+            )
+            assert retry_response[0] == 200
+            assert retry_response[2] == snapshot_response[2]
+            assert retry_canonical != snapshot_canonical
+            assert_signed(retry_response, retry_canonical, 1)
+            conflict_response, conflict_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {"changed": True}, 1
+            )
+            assert conflict_response[0] == 409
+            assert_signed(conflict_response, conflict_canonical, 1)
+            lower_response, lower_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 0
+            )
+            assert lower_response[0] == 409
+            assert_signed(lower_response, lower_canonical, 0)
+            new_instance = "instance_central_02"
+            new_response, new_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 0, instance=new_instance
+            )
+            assert new_response[0] == 200
+            assert_signed(new_response, new_canonical, 0, new_instance)
+
+            unauthorized_body = b"{}"
+            unauthorized_time = now_ts()
+            unauthorized_headers = (
+                ("X-Sam-Node", "node-b"),
+                ("X-Sam-Instance", node_instance),
+                ("X-Sam-Sequence", 99),
+                ("X-Sam-Timestamp", unauthorized_time),
+                ("X-Sam-Signature", "0" * 64),
+            )
+            status, headers, _ = central_http(
+                "POST", "/internal/v1/auth/snapshot", unauthorized_body,
+                unauthorized_headers,
+            )
+            assert status == 401 and "x-sam-signature" not in headers
+            stale_time = now_ts() - NODE_SIGNATURE_WINDOW_SECONDS - 10
+            stale_signature = node_request_signature(
+                golden_key, "node-b", node_instance, 99, "POST",
+                "/internal/v1/auth/snapshot", stale_time, unauthorized_body,
+            )
+            status, _, _ = central_http(
+                "POST", "/internal/v1/auth/snapshot", unauthorized_body,
+                (
+                    ("X-Sam-Node", "node-b"),
+                    ("X-Sam-Instance", node_instance),
+                    ("X-Sam-Sequence", 99),
+                    ("X-Sam-Timestamp", stale_time),
+                    ("X-Sam-Signature", stale_signature),
+                ),
+            )
+            assert status == 401
+
+            sampled_at = now_ts()
+            traffic = {
+                "sampled_at": sampled_at,
+                "interval_seconds": 5,
+                "traffic": {
+                    central_device_1: {"tx": 101, "rx": 202},
+                    central_probe: {"tx": 999, "rx": 999},
+                },
+                "online": {central_device_1: 1, central_probe: 1},
+            }
+            traffic_response, traffic_canonical, _ = node_http(
+                "/internal/v1/traffic", traffic, 2
+            )
+            assert traffic_response[0] == 200
+            assert_signed(traffic_response, traffic_canonical, 2)
+            retry_traffic, retry_traffic_canonical, _ = node_http(
+                "/internal/v1/traffic", traffic, 2
+            )
+            assert retry_traffic[0] == 200 and retry_traffic[2] == traffic_response[2]
+            assert_signed(retry_traffic, retry_traffic_canonical, 2)
+            with closing(db_connect(central_path)) as db:
+                assert tuple(db.execute(
+                    "SELECT COALESCE(SUM(tx), 0), COALESCE(SUM(rx), 0) "
+                    "FROM usage_hourly WHERE device_id = ?",
+                    (central_device_1,),
+                ).fetchone()) == (101, 202)
+                assert not db.execute(
+                    "SELECT 1 FROM usage_hourly WHERE device_id = ?", (central_probe,)
+                ).fetchone()
+
+                db.execute(
+                    """CREATE TRIGGER fail_node_event BEFORE INSERT ON node_events
+                       WHEN NEW.node_id = 'node-b'
+                        AND NEW.instance_id = 'instance_central_01'
+                        AND NEW.sequence = 3
+                       BEGIN SELECT RAISE(ABORT, 'self-test'); END"""
+                )
+            failed_traffic = {
+                **traffic,
+                "traffic": {central_device_1: {"tx": 11, "rx": 0}},
+                "online": {},
+            }
+            failed_response, failed_canonical, _ = node_http(
+                "/internal/v1/traffic", failed_traffic, 3
+            )
+            assert failed_response[0] == 503
+            assert_signed(failed_response, failed_canonical, 3)
+            with closing(db_connect(central_path)) as db:
+                assert db.execute(
+                    "SELECT COALESCE(SUM(tx), 0) FROM usage_hourly WHERE device_id = ?",
+                    (central_device_1,),
+                ).fetchone()[0] == 101
+                db.execute("DROP TRIGGER fail_node_event")
+            recovered_response, recovered_canonical, _ = node_http(
+                "/internal/v1/traffic", failed_traffic, 3
+            )
+            assert recovered_response[0] == 200
+            assert_signed(recovered_response, recovered_canonical, 3)
+
+            current_traffic = {
+                **traffic,
+                "sampled_at": sampled_at,
+                "traffic": {central_device_1: {"tx": 0, "rx": 0}},
+                "online": {central_device_1: 1},
+            }
+            assert node_http("/internal/v1/traffic", current_traffic, 4)[0][0] == 200
+            with closing(db_connect(central_path)) as db:
+                fresh_seen = db.execute(
+                    "SELECT last_seen_at FROM devices WHERE id = ?", (central_device_1,)
+                ).fetchone()[0]
+                fresh_stats = int(meta_value(db, "last_stats_at"))
+            late_traffic = {**current_traffic, "sampled_at": sampled_at - 3600}
+            assert node_http("/internal/v1/traffic", late_traffic, 5)[0][0] == 200
+            with closing(db_connect(central_path)) as db:
+                assert db.execute(
+                    "SELECT last_seen_at FROM devices WHERE id = ?", (central_device_1,)
+                ).fetchone()[0] == fresh_seen
+                assert int(meta_value(db, "last_stats_at")) == fresh_stats
+
+            bucket = sampled_at - sampled_at % 300
+            domains = {
+                "bucket_start": bucket,
+                "observations": {
+                    central_device_1: {"API.Example.COM.": 15},
+                    central_device_2: {
+                        "api.example.com": 20, "cdn.example.com": 7,
+                    },
+                    central_probe: {"probe.example.com": 300},
+                },
+            }
+            domain_response, domain_canonical, _ = node_http(
+                "/internal/v1/domains", domains, 6
+            )
+            assert domain_response[0] == 200
+            assert_signed(domain_response, domain_canonical, 6)
+            assert node_http("/internal/v1/domains", domains, 6)[0][2] == domain_response[2]
+            with closing(db_connect(central_path)) as db:
+                assert [tuple(row) for row in db.execute(
+                    """SELECT account_id, hostname, observed_seconds
+                         FROM domain_observations ORDER BY account_id, hostname"""
+                )] == [
+                    (1, "api.example.com", 15),
+                    (2, "api.example.com", 20),
+                    (2, "cdn.example.com", 7),
+                ]
+            old_domains = {**domains, "bucket_start": bucket - 25 * 3600}
+            old_response, _, _ = node_http(
+                "/internal/v1/domains", old_domains, 7
+            )[0]
+            assert old_response == 200
+
+            heartbeat_time = now_ts() - 5
+            heartbeat = {
+                "checked_at": heartbeat_time,
+                "agent_version": "0.1.0",
+                "mode": "active",
+                "auth": {"ok": True, "latency_ms": 12},
+                "cache": {
+                    "ok": True, "age_seconds": 0,
+                    "config_version": node_versions[2],
+                },
+                "stats": {"ok": True},
+                "last_sync_at": heartbeat_time,
+                "last_report_at": heartbeat_time,
+                "connections": {
+                    central_device_1: ["API.Example.COM."],
+                    central_probe: ["probe.example.com"],
+                },
+            }
+            heartbeat_response, heartbeat_canonical, _ = node_http(
+                "/internal/v1/heartbeat", heartbeat, 8
+            )
+            assert heartbeat_response[0] == 200
+            assert_signed(heartbeat_response, heartbeat_canonical, 8)
+            assert current_account_connections(
+                central_path, central_cfg, 1, central.runtime
+            ) == (["api.example.com"], False)
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            public_status = json.loads(raw)
+            assert status == 200 and public_status["nodes"][0]["status"] == "degraded"
+            assert set(public_status["nodes"][0]) == {
+                "name", "status", "auth_latency_ms", "cache_sync", "checked_at"
+            }
+            assert central_device_1.encode() not in raw and b"server_host" not in raw
+            with closing(db_connect(central_path)) as db:
+                health = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])
+                health["probe"] = {"status": "ok", "checked_at": heartbeat_time}
+                db.execute(
+                    "UPDATE nodes SET health_json = ? WHERE id = 'node-b'",
+                    (json.dumps(health, separators=(",", ":")),),
+                )
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            assert status == 200 and json.loads(raw)["nodes"][0]["status"] == "ok"
+            assert json.loads(raw)["nodes"][0]["checked_at"] == (
+                datetime.datetime.fromtimestamp(heartbeat_time, BEIJING_TZ).isoformat()
+            )
+            with closing(db_connect(central_path)) as db:
+                health = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])
+                health["agent"]["cache_config_version"] = node_versions[2] - 1
+                db.execute(
+                    "UPDATE nodes SET health_json = ? WHERE id = 'node-b'",
+                    (json.dumps(health, separators=(",", ":")),),
+                )
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            stale_cache = json.loads(raw)["nodes"][0]
+            assert status == 200
+            assert stale_cache["status"] == "degraded"
+            assert stale_cache["cache_sync"] == "stale"
+
+            empty_heartbeat = {
+                **heartbeat, "checked_at": now_ts(), "connections": {},
+                "last_sync_at": now_ts(), "last_report_at": now_ts(),
+            }
+            assert node_http(
+                "/internal/v1/heartbeat", empty_heartbeat, 9
+            )[0][0] == 200
+            assert current_account_connections(
+                central_path, central_cfg, 1, central.runtime
+            ) == ([], False)
+            try:
+                central.runtime.account_hostnames(
+                    "node-b", {central_device_1}, now_ts() + 60
+                )
+                raise AssertionError("stale current connections accepted")
+            except OSError:
+                pass
+
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    "UPDATE node_events SET received_at = ? "
+                    "WHERE node_id = 'node-b' AND instance_id = ? AND sequence = 1",
+                    (now_ts() - NODE_EVENT_RETENTION_SECONDS - 1, node_instance),
+                )
+            assert node_http(
+                "/internal/v1/auth/snapshot", {}, 10
+            )[0][0] == 200
+            pruned_response, pruned_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 1
+            )
+            assert pruned_response[0] == 409
+            assert_signed(pruned_response, pruned_canonical, 1)
+            with closing(db_connect(central_path)) as db:
+                health = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])
+                health["agent"]["checked_at"] = now_ts() - 60
+                db.execute(
+                    "UPDATE nodes SET last_seen_at = ?, health_json = ? WHERE id = 'node-b'",
+                    (
+                        now_ts() - 60,
+                        json.dumps(health, separators=(",", ":")),
+                    ),
+                )
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            assert status == 200 and json.loads(raw)["nodes"][0]["status"] == "down"
+
+            policy_time = now_ts()
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    "UPDATE accounts SET expires_at = ? WHERE id = 2",
+                    (policy_time - 1800,),
+                )
+            delayed_policy = {
+                "sampled_at": policy_time - 3600,
+                "interval_seconds": 5,
+                "traffic": {},
+                "online": {central_device_2: 1},
+            }
+            policy_response, policy_canonical, _ = node_http(
+                "/internal/v1/traffic", delayed_policy, 11
+            )
+            assert policy_response[0] == 200
+            assert_signed(policy_response, policy_canonical, 11)
+            assert json.loads(policy_response[2])["blocked_device_ids"] == [
+                central_device_2
+            ]
+        finally:
+            central.shutdown()
+            central.server_close()
+            central_thread.join()
+
         device_revoke(db_path, request["device_id"])
         assert record_stats(
             db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_012
@@ -5107,6 +6856,7 @@ def build_parser():
     parser.add_argument("--config", default="/etc/hysteria-control/config.json")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
+    sub.add_parser("central-serve")
     sub.add_parser("init")
     sub.add_parser("admin-password-reset")
     add = sub.add_parser("account-add")
@@ -5124,6 +6874,28 @@ def build_parser():
     devices.add_argument("account", nargs="?")
     revoke = sub.add_parser("device-revoke")
     revoke.add_argument("device_id")
+    register = sub.add_parser("node-register")
+    register.add_argument("node_id")
+    register.add_argument("display_name")
+    register.add_argument("server_host")
+    register.add_argument("port_start", type=int)
+    register.add_argument("port_end", type=int)
+    register.add_argument("sni")
+    register.add_argument("--priority", type=int, default=100)
+    register.add_argument("--active", action="store_true")
+    register.add_argument("--key-file")
+    node_config = sub.add_parser("node-config-set")
+    node_config.add_argument("node_id")
+    node_config.add_argument("server_host")
+    node_config.add_argument("port_start", type=int)
+    node_config.add_argument("port_end", type=int)
+    node_config.add_argument("sni")
+    node_config.add_argument("--priority", type=int, default=100)
+    active = node_config.add_mutually_exclusive_group()
+    active.add_argument("--active", dest="active", action="store_const", const=True)
+    active.add_argument("--inactive", dest="active", action="store_const", const=False)
+    node_disable_parser = sub.add_parser("node-disable")
+    node_disable_parser.add_argument("node_id")
     sub.add_parser("status")
     sub.add_parser("self-test")
     return parser
@@ -5134,9 +6906,23 @@ def main():
     if args.command == "self-test":
         self_test()
         return
-    cfg = load_config(args.config)
+    if args.command == "serve":
+        cfg = load_config(args.config)
+    elif args.command == "central-serve":
+        cfg = load_config(
+            args.config,
+            {
+                "db", "master_key", "central_listen", "central_port",
+                "api_host", "admin_host", "admin_origin", "node_key_dir",
+                "server", "sni",
+            },
+        )
+    else:
+        cfg = load_config(args.config, {"db"})
     if args.command == "serve":
         serve(cfg)
+    elif args.command == "central-serve":
+        central_serve(cfg)
     elif args.command == "init":
         password = init_db(cfg["db"])
         if password:
@@ -5160,6 +6946,35 @@ def main():
         print_devices(cfg["db"])
     elif args.command == "device-revoke":
         device_revoke(cfg["db"], args.device_id)
+    elif args.command == "node-register":
+        try:
+            key_dir = validate_node_key_dir(cfg.get("node_key_dir"))
+        except (OSError, ValueError):
+            raise SystemExit("node_key_dir is required")
+        key_ref = args.key_file or os.path.join(key_dir, f"{args.node_id}.key")
+        created_key = args.key_file is None
+        if created_key:
+            write_node_key(key_ref, key_dir, sys.stdin.read().strip())
+        try:
+            node_register(
+                cfg["db"], key_dir, args.node_id, args.display_name,
+                args.server_host, args.port_start, args.port_end, args.sni,
+                key_ref, args.priority, args.active,
+            )
+        except Exception:
+            if created_key:
+                try:
+                    os.unlink(key_ref)
+                except OSError:
+                    pass
+            raise
+    elif args.command == "node-config-set":
+        node_config_set(
+            cfg["db"], args.node_id, args.server_host, args.port_start,
+            args.port_end, args.sni, args.priority, args.active,
+        )
+    elif args.command == "node-disable":
+        node_disable(cfg["db"], args.node_id)
 
 
 if __name__ == "__main__":
