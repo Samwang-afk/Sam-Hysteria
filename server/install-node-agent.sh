@@ -125,7 +125,7 @@ chown root:hysteria-control "$compat_tmp"
 mv "$compat_tmp" "$COMPAT_CONFIG"
 trap - EXIT HUP INT TERM
 runuser -u hysteria-control -- /usr/bin/python3 "$COMPAT_APP" \
-  check --config "$COMPAT_CONFIG"
+  self-test --config "$COMPAT_CONFIG"
 install -m 0600 -o root -g root /dev/null "$READY_MARKER"
 
 same_secret() {
@@ -285,6 +285,8 @@ DB=/var/lib/sam-node-agent/agent.db
 ACTIVE=/etc/sam-node-agent/active
 READY=/etc/sam-node-agent/compatibility-ready
 APP=/usr/local/lib/sam-node-agent/node_agent.py
+COMPAT_APP=/usr/local/lib/sam-node-agent/compat_proxy.py
+COMPAT_CONFIG=/etc/hysteria-control/sam-node-compat.json
 LEGACY_CONTROL=/usr/local/lib/hysteria-control/control.py
 LEGACY_DB=/var/lib/hysteria-control/control.db
 DISCARD_STATS=/var/lib/sam-node-transition/discard-old-stats
@@ -1116,6 +1118,11 @@ switch_auth() {
   fi
   [ -f "$READY" ] || { echo "compatibility proxy is not marked ready" >&2; return 1; }
   systemctl cat "$COMPAT" >/dev/null
+  runuser -u hysteria-control -- /usr/bin/python3 "$COMPAT_APP" \
+    upstream-health-check --config "$COMPAT_CONFIG" || {
+      echo "compatibility proxy upstreams are not ready" >&2
+      return 1
+    }
   legacy_discard_supported || {
     echo "legacy control must be updated before switching Auth" >&2
     return 1
