@@ -4531,8 +4531,13 @@ def admin_account_detail(db_path, account_id, timestamp=None):
                 "rx": node["rx"],
                 "online_seconds": node["online_seconds"],
             })
+        tagged_totals = {
+            key: sum(node[key] for node in tagged) for key in canonical
+        }
+        if any(tagged_totals[key] > canonical[key] for key in canonical):
+            raise RuntimeError("per-node usage exceeds canonical usage")
         unknown = {
-            key: max(0, canonical[key] - sum(node[key] for node in tagged))
+            key: canonical[key] - tagged_totals[key]
             for key in canonical
         }
         if not tagged or any(unknown.values()):
@@ -11079,6 +11084,39 @@ def self_test():
                 for hour, canonical in canonical_by_hour.items()
                 if hour in detail_by_hour
             )
+            with closing(db_connect(central_path)) as db:
+                inconsistent = db.execute(
+                    """SELECT h.device_id, h.node_id, h.hour, h.tx,
+                              (SELECT SUM(c.tx) FROM usage_hourly c
+                                JOIN devices cd ON cd.id = c.device_id
+                               WHERE cd.account_id = 2 AND c.hour = h.hour) AS canonical_tx
+                         FROM usage_hourly_nodes h
+                         JOIN devices d ON d.id = h.device_id
+                        WHERE d.account_id = 2 LIMIT 1"""
+                ).fetchone()
+                db.execute(
+                    """UPDATE usage_hourly_nodes SET tx = ?
+                         WHERE device_id = ? AND node_id = ? AND hour = ?""",
+                    (
+                        inconsistent["canonical_tx"] + 1,
+                        inconsistent["device_id"], inconsistent["node_id"],
+                        inconsistent["hour"],
+                    ),
+                )
+            try:
+                admin_account_detail(central_path, 2, mixed_request_time)
+                raise AssertionError("inconsistent per-node usage was displayed")
+            except RuntimeError as error:
+                assert str(error) == "per-node usage exceeds canonical usage"
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    """UPDATE usage_hourly_nodes SET tx = ?
+                         WHERE device_id = ? AND node_id = ? AND hour = ?""",
+                    (
+                        inconsistent["tx"], inconsistent["device_id"],
+                        inconsistent["node_id"], inconsistent["hour"],
+                    ),
+                )
             assert v2_profile(
                 central_path, session_token, next_period_start
             )["subscription"]["used_bytes"] == 0

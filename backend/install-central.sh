@@ -54,7 +54,7 @@ fail() {
 }
 
 usage() {
-  echo "usage: install-central.sh [--check]"
+  echo "usage: install-central.sh [--check|--self-test]"
   echo "optional environment: CERTBOT_EMAIL, ARTIFACT_DIR, STATUS_SOURCE_DIR, PROBE_CONFIG_SOURCE"
 }
 
@@ -66,6 +66,59 @@ valid_host() {
 
 require_file() {
   [ -s "$1" ] || fail "required file is missing: $1"
+}
+
+cleanup_migration() {
+  [ -z "${init_output:-}" ] || rm -f -- "$init_output"
+  [ -z "${config_tmp:-}" ] || rm -f -- "$config_tmp"
+  if [ "${central_was_active:-0}" -eq 1 ]; then
+    echo "central upgrade failed; sam-control remains stopped" >&2
+  fi
+}
+
+self_test() {
+  test_root=$(mktemp -d)
+  config_tmp=$test_root/config
+  init_output=$test_root/init
+  test_log=$test_root/systemctl.log
+  : > "$config_tmp"
+  : > "$init_output"
+  cat > "$test_root/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$SAM_INSTALL_TEST_LOG"
+EOF
+  chmod 0700 "$test_root/systemctl"
+  export SAM_INSTALL_TEST_LOG=$test_log
+  central_was_active=1
+  cleanup_message=$(PATH="$test_root:$PATH" cleanup_migration 2>&1)
+  [ ! -e "$config_tmp" ] && [ ! -e "$init_output" ] || \
+    fail "migration cleanup left temporary files"
+  [ ! -s "$test_log" ] || fail "migration cleanup tried to restart the service"
+  case "$cleanup_message" in
+    *"sam-control remains stopped"*) ;;
+    *) fail "migration cleanup did not report fail-stop state" ;;
+  esac
+  rm -f -- "$test_root/systemctl" "$test_log"
+  rmdir "$test_root"
+
+  marker_line() {
+    awk -v marker="$1" '$0 == marker { print NR; exit }' \
+      "$SOURCE_DIR/install-central.sh"
+  }
+  prepared=$(marker_line 'config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")')
+  stopped=$(marker_line '  systemctl stop sam-control')
+  backed_up=$(marker_line '  /bin/sh "$SOURCE_DIR/backup-control.sh"')
+  installed=$(marker_line 'install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root')
+  activated=$(marker_line 'mv -f "$config_tmp" "$CONFIG_DIR/config.json"')
+  initialized=$(marker_line '  --config "$CONFIG_DIR/config.json" init > "$init_output"')
+  [ -n "$prepared" ] && [ -n "$stopped" ] && [ -n "$backed_up" ] && \
+    [ -n "$installed" ] && [ -n "$activated" ] && [ -n "$initialized" ] || \
+    fail "central upgrade markers are missing"
+  [ "$prepared" -lt "$stopped" ] && [ "$stopped" -lt "$backed_up" ] && \
+    [ "$backed_up" -lt "$installed" ] && [ "$installed" -lt "$activated" ] && \
+    [ "$activated" -lt "$initialized" ] || \
+    fail "central upgrade order is unsafe"
+  echo "self-test: OK"
 }
 
 verify_sidecar() {
@@ -221,6 +274,7 @@ PY
 case "${1:-}" in
   --help|-h) usage; exit 0 ;;
   --check) check_installation; exit 0 ;;
+  --self-test) self_test; exit 0 ;;
   '') ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -310,15 +364,6 @@ install_atomic() {
   install -m "$mode" -o "$owner" -g "$group" "$source" "$temporary"
   mv -f "$temporary" "$destination"
 }
-
-install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
-install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
-install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root
-install_atomic "$SOURCE_DIR/static/admin/manrope-latin.woff2" "$APP_DIR/static/admin/manrope-latin.woff2" 0644 root root
-install_atomic "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" "$APP_DIR/THIRD-PARTY-NOTICES.md" 0644 root root
-install_atomic "$SOURCE_DIR/backup-control.sh" /usr/local/sbin/sam-control-backup 0750 root root
-install_atomic "$SOURCE_DIR/install-central.sh" "$APP_DIR/install-central.sh" 0750 root root
-install_atomic "$STATUS_SOURCE_DIR/monitor/collector.py" "$STATUS_APP/collector.py" 0755 root root
 
 if [ -s "$CONFIG_DIR/config.json" ]; then
   /usr/bin/python3 - "$CONFIG_DIR/config.json" "$ARTIFACT_DIR" \
@@ -484,19 +529,12 @@ with open(sys.argv[2], "w", encoding="utf-8") as output:
 PY
 chmod 0640 "$config_tmp"
 chown root:"$SERVICE_USER" "$config_tmp"
-mv -f "$config_tmp" "$CONFIG_DIR/config.json"
-trap - EXIT HUP INT TERM
-config_tmp=
 
 central_was_active=0
 if systemctl is-active --quiet sam-control; then
   central_was_active=1
   systemctl stop sam-control
 fi
-cleanup_migration() {
-  [ -z "${init_output:-}" ] || rm -f -- "$init_output"
-  [ "$central_was_active" -eq 0 ] || systemctl start sam-control >/dev/null 2>&1 || true
-}
 trap cleanup_migration EXIT HUP INT TERM
 
 if [ -s "$STATE_DIR/control.db" ]; then
@@ -507,6 +545,17 @@ if [ -s "$STATE_DIR/control.db" ]; then
 elif [ -e /root/sam-control-initial-admin.txt ]; then
   fail "remove or secure the stale initial administrator password file before creating a new database"
 fi
+
+install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
+install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
+install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root
+install_atomic "$SOURCE_DIR/static/admin/manrope-latin.woff2" "$APP_DIR/static/admin/manrope-latin.woff2" 0644 root root
+install_atomic "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" "$APP_DIR/THIRD-PARTY-NOTICES.md" 0644 root root
+install_atomic "$SOURCE_DIR/backup-control.sh" /usr/local/sbin/sam-control-backup 0750 root root
+install_atomic "$SOURCE_DIR/install-central.sh" "$APP_DIR/install-central.sh" 0750 root root
+install_atomic "$STATUS_SOURCE_DIR/monitor/collector.py" "$STATUS_APP/collector.py" 0755 root root
+mv -f "$config_tmp" "$CONFIG_DIR/config.json"
+config_tmp=
 
 init_output=$(mktemp /root/.sam-control-init.XXXXXX)
 runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" \
