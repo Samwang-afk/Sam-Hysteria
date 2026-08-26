@@ -85,6 +85,17 @@ class ConnectionUiStateTest {
     }
 
     @Test
+    fun migrationCredentialsFollowAccountState() {
+        val code = "migration_code_1234"
+        val unclaimed = MigrationInfo(false, false)
+        val claimed = MigrationInfo(true, false)
+        assertEquals(false, validAccountAccessCredentials("", code, unclaimed))
+        assertEquals(true, validAccountAccessCredentials("password", code, unclaimed))
+        assertEquals(true, validAccountAccessCredentials("", code, claimed))
+        assertEquals(false, validAccountAccessCredentials("password", code, claimed))
+    }
+
+    @Test
     fun deniedProfileCannotStartTheTunnel() {
         assertEquals(
             "账号已到期",

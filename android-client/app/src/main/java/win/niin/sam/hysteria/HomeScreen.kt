@@ -458,7 +458,7 @@ private fun AccountEntryScreen(
     ) {
         Text("登录 Sam's Hysteria2", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(8.dp))
-        Text("新设备可直接登录；账号尚未设置密码时，填写管理员提供的迁移码。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Text("新设备可直接登录；使用迁移码时，未设密码的账号需同时设置新密码。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(
             value = identity,
@@ -484,7 +484,7 @@ private fun AccountEntryScreen(
             onValueChange = { migrationCode = it.trim() },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("迁移码（可选）") },
-            supportingText = { Text("已有密码的账号留空") },
+            supportingText = { Text("已有密码直接登录；忘记密码时可留空密码并填写迁移码") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -576,12 +576,7 @@ private fun AccountAccessCard(
 
     fun submit() {
         if (loading) return
-        if ((password.isNotEmpty() && password.length !in 8..128) ||
-            (autoClaim && password.length < 8) ||
-            (migrationRequired && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)) ||
-            (!autoClaim && !migrationRequired && migrationCode.isEmpty() && password.length < 8) ||
-            (migrationCode.isNotEmpty() && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode))
-        ) {
+        if (!validAccountAccessCredentials(password, migrationCode, session.migration)) {
             error = "请检查密码和迁移码"
             return
         }

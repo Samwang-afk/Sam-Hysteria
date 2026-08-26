@@ -151,6 +151,22 @@ internal fun selectRefreshedSession(
     return latest ?: next ?: current
 }
 
+internal fun validAccountAccessCredentials(
+    password: String,
+    migrationCode: String,
+    migration: MigrationInfo?,
+): Boolean {
+    val passwordValid = password.length in 8..128
+    val codeValid = Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)
+    return when {
+        migration?.canAutoClaim == true -> passwordValid
+        migration?.claimed == false -> passwordValid && codeValid
+        migrationCode.isEmpty() -> passwordValid
+        migration?.claimed == true -> password.isEmpty() && codeValid
+        else -> codeValid && (password.isEmpty() || passwordValid)
+    }
+}
+
 internal fun keepStoredSession(existing: ClientSession, candidate: ClientSession): Boolean =
     existing.accountSession != null &&
         (candidate.accountSession == null ||
