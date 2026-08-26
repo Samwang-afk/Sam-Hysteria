@@ -19,6 +19,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,6 +36,9 @@ DEVICE_AUTH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CLIENT_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+BOOT_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 PLATFORMS = {"windows", "android", "ios", "macos"}
 OFFICIAL_CLAIM_PLATFORMS = {"windows", "android"}
 MAX_BODY = 4096
@@ -76,6 +80,9 @@ BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
 LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"
 LEGACY_STATS_DISCARD_META = "legacy_stats_discard_token_v1"
+LEGACY_STATS_HANDOFF_SCHEMA = "v2-sequence-usage-identity"
+LEGACY_STATS_HYSTERIA_IDENTITY_META = "legacy_stats_hysteria_identity_v1"
+HYSTERIA_SERVICE = "hysteria-server.service"
 MAINTENANCE_META = "maintenance_mode_v1"
 MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
 SCHEMA = """
@@ -2025,19 +2032,36 @@ def validate_legacy_counter_map(value):
 
 def record_legacy_stats_sample(
     db_path, traffic, online, handoff_token=None, handoff_traffic=None,
-    timestamp=None, interval=60, handoff_usage=None,
+    timestamp=None, interval=60, handoff_usage=None, handoff_sequence=None,
+    handoff_identity=None, current_identity=None,
 ):
     if handoff_token is None:
-        if handoff_traffic is not None or handoff_usage is not None:
+        if any(value is not None for value in (
+            handoff_traffic, handoff_usage, handoff_sequence, handoff_identity
+        )):
             raise ValueError("handoff counters require a token")
     elif not re.fullmatch(r"[0-9a-f]{32}", handoff_token):
         raise ValueError("invalid legacy Stats handoff token")
     if handoff_usage is not None and handoff_traffic is None:
         raise ValueError("handoff usage requires handoff traffic")
+    if (handoff_sequence is None) != (handoff_identity is None):
+        raise ValueError("incomplete legacy Stats handoff generation")
+    if handoff_sequence is not None and (
+        handoff_traffic is None
+        or handoff_usage is None
+        or not bounded_int(handoff_sequence, 0, (1 << 63) - 1)
+    ):
+        raise ValueError("invalid legacy Stats handoff sequence")
     if handoff_traffic is not None:
         handoff_traffic = validate_legacy_counter_map(handoff_traffic)
     if handoff_usage is not None:
         handoff_usage = validate_legacy_counter_map(handoff_usage)
+    if handoff_identity is not None:
+        handoff_identity = validate_hysteria_identity(handoff_identity)
+    if current_identity is not None:
+        current_identity = validate_hysteria_identity(current_identity)
+    if handoff_identity is not None and current_identity is None:
+        raise ValueError("handoff generation requires current identity")
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -2063,6 +2087,17 @@ def record_legacy_stats_sample(
                     "SELECT device_id, tx, rx FROM legacy_stats_baseline"
                 )
             }
+            stored_identity = None
+            raw_identity = meta_value(db, LEGACY_STATS_HYSTERIA_IDENTITY_META)
+            if raw_identity is not None:
+                try:
+                    stored_identity = validate_hysteria_identity(
+                        json.loads(raw_identity)
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    raise ValueError(
+                        "invalid persisted legacy Stats Hysteria identity"
+                    ) from None
             billed = {}
             pending_handoff = (
                 handoff_token is not None
@@ -2080,10 +2115,21 @@ def record_legacy_stats_sample(
                     for device_id, counters in handoff_usage.items()
                     if counters["tx"] or counters["rx"]
                 }
+            generation_changed = False
+            if current_identity is not None:
+                previous_identity = (
+                    handoff_identity
+                    if pending_handoff and handoff_identity is not None
+                    else stored_identity
+                )
+                generation_changed = (
+                    previous_identity is not None
+                    and previous_identity != current_identity
+                )
             if previous_traffic is not None:
                 for device_id, counters in cleaned.items():
                     previous = previous_traffic.get(device_id)
-                    if previous is None or (
+                    if generation_changed or previous is None or (
                         counters["tx"] < previous["tx"]
                         or counters["rx"] < previous["rx"]
                     ):
@@ -2107,7 +2153,11 @@ def record_legacy_stats_sample(
                 timestamp, interval,
             )
             next_baseline = dict(cleaned)
-            if pending_handoff and handoff_traffic is not None:
+            if (
+                pending_handoff
+                and handoff_traffic is not None
+                and not generation_changed
+            ):
                 next_baseline.update(
                     {
                         device_id: counters
@@ -2132,6 +2182,14 @@ def record_legacy_stats_sample(
                     if device_id not in next_baseline
                 ),
             )
+            if current_identity is not None:
+                set_meta(
+                    db,
+                    LEGACY_STATS_HYSTERIA_IDENTITY_META,
+                    json.dumps(
+                        current_identity, separators=(",", ":"), sort_keys=True
+                    ),
+                )
             if pending_handoff:
                 set_meta(db, LEGACY_STATS_DISCARD_META, handoff_token)
             db.commit()
@@ -2391,6 +2449,126 @@ def current_account_connections(db_path, cfg, account_id, runtime=None):
 
 def bounded_int(value, minimum, maximum):
     return type(value) is int and minimum <= value <= maximum
+
+
+def validate_hysteria_identity(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"boot_id", "pid", "start_ticks"}
+        or not isinstance(value["boot_id"], str)
+        or not BOOT_ID_RE.fullmatch(value["boot_id"])
+        or not bounded_int(value["pid"], 1, (1 << 31) - 1)
+        or not bounded_int(value["start_ticks"], 1, (1 << 63) - 1)
+    ):
+        raise ValueError("invalid Hysteria process identity")
+    return {
+        "boot_id": value["boot_id"],
+        "pid": value["pid"],
+        "start_ticks": value["start_ticks"],
+    }
+
+
+def read_proc_file(path, limit):
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(
+        os, "O_NOFOLLOW", 0
+    )
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("invalid proc file")
+        raw = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > limit:
+        raise OSError("invalid proc file")
+    return raw
+
+
+def read_hysteria_identity(pid, proc_root="/proc"):
+    if not bounded_int(pid, 1, (1 << 31) - 1):
+        raise ValueError("invalid Hysteria pid")
+    try:
+        boot_id = read_proc_file(
+            os.path.join(proc_root, "sys", "kernel", "random", "boot_id"), 64
+        ).decode("ascii").strip()
+    except UnicodeError:
+        raise OSError("invalid boot identity") from None
+    raw = read_proc_file(os.path.join(proc_root, str(pid), "stat"), 4096).strip()
+    prefix = str(pid).encode("ascii") + b" ("
+    closing_parenthesis = raw.rfind(b") ")
+    if not BOOT_ID_RE.fullmatch(boot_id) or not raw.startswith(prefix) or (
+        closing_parenthesis < len(prefix)
+    ):
+        raise OSError("invalid Hysteria process identity")
+    fields = raw[closing_parenthesis + 2:].split()
+    if (
+        len(fields) < 20
+        or len(fields[0]) != 1
+        or fields[0] in {b"Z", b"X", b"x"}
+        or not fields[19].isascii()
+        or not fields[19].isdigit()
+    ):
+        raise OSError("invalid Hysteria process identity")
+    identity = {
+        "boot_id": boot_id,
+        "pid": pid,
+        "start_ticks": int(fields[19]),
+    }
+    try:
+        return validate_hysteria_identity(identity)
+    except ValueError:
+        raise OSError("invalid Hysteria process identity") from None
+
+
+def read_hysteria_main_pid():
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/systemctl", "show", "--property=MainPID", "--value",
+                HYSTERIA_SERVICE,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise OSError("cannot read Hysteria MainPID") from None
+    value = result.stdout.strip()
+    if (
+        result.returncode != 0
+        or not value.isascii()
+        or not value.isdigit()
+        or value.startswith(b"0")
+    ):
+        raise OSError("invalid Hysteria MainPID")
+    pid = int(value)
+    if not bounded_int(pid, 1, (1 << 31) - 1):
+        raise OSError("invalid Hysteria MainPID")
+    return pid
+
+
+def current_hysteria_identity():
+    pid = read_hysteria_main_pid()
+    identity = read_hysteria_identity(pid)
+    if read_hysteria_main_pid() != pid:
+        raise OSError("Hysteria process changed while reading identity")
+    return identity
+
+
+def fetch_legacy_stats_sample(cfg, secret, identity_reader=None):
+    identity_reader = current_hysteria_identity if identity_reader is None else (
+        identity_reader
+    )
+    before = validate_hysteria_identity(identity_reader())
+    traffic = fetch_json(cfg["stats_url"], "/traffic", secret)
+    online = fetch_json(cfg["stats_url"], "/online", secret)
+    after = validate_hysteria_identity(identity_reader())
+    if before != after:
+        raise OSError("Hysteria process changed during Stats sample")
+    if not isinstance(traffic, dict) or not isinstance(online, dict):
+        raise OSError("invalid Stats response")
+    return traffic, online, before
 
 
 def node_auth_snapshot(db, node_id, timestamp):
@@ -3011,7 +3189,7 @@ def read_legacy_handoff_marker(path):
     except UnicodeError:
         raise ValueError("invalid legacy Stats handoff marker") from None
     if re.fullmatch(r"[0-9a-f]{32}", text):
-        return text, None, None
+        return text, None, None, None, None
     try:
         document = json.loads(text)
     except json.JSONDecodeError:
@@ -3019,7 +3197,12 @@ def read_legacy_handoff_marker(path):
     if (
         not isinstance(document, dict)
         or set(document) not in (
-            {"token", "traffic"}, {"token", "traffic", "usage"}
+            {"token", "traffic"},
+            {"token", "traffic", "usage"},
+            {
+                "token", "sequence", "traffic", "usage",
+                "hysteria_identity",
+            },
         )
         or not isinstance(document["token"], str)
         or not re.fullmatch(r"[0-9a-f]{32}", document["token"])
@@ -3031,12 +3214,20 @@ def read_legacy_handoff_marker(path):
             validate_legacy_counter_map(document["usage"])
             if "usage" in document else None
         )
+        sequence = document.get("sequence")
+        identity = document.get("hysteria_identity")
+        if sequence is not None and not bounded_int(
+            sequence, 0, (1 << 63) - 1
+        ):
+            raise ValueError
+        if identity is not None:
+            identity = validate_hysteria_identity(identity)
     except ValueError:
         raise ValueError("invalid legacy Stats handoff marker") from None
-    return document["token"], traffic, usage
+    return document["token"], traffic, usage, sequence, identity
 
 
-def stats_loop(cfg, stop_event):
+def stats_loop(cfg, stop_event, identity_reader=None):
     with open(cfg["stats_secret"], "r", encoding="utf-8") as f:
         secret = f.read().strip()
     discard_path = cfg.get("legacy_stats_discard_path", LEGACY_STATS_DISCARD_PATH)
@@ -3045,8 +3236,13 @@ def stats_loop(cfg, stop_event):
             handoff_token = None
             handoff_traffic = None
             handoff_usage = None
+            handoff_sequence = None
+            handoff_identity = None
             try:
-                candidate, candidate_traffic, candidate_usage = (
+                (
+                    candidate, candidate_traffic, candidate_usage,
+                    candidate_sequence, candidate_identity,
+                ) = (
                     read_legacy_handoff_marker(discard_path)
                 )
                 with closing(db_connect(cfg["db"])) as db:
@@ -3054,31 +3250,37 @@ def stats_loop(cfg, stop_event):
                         handoff_token = candidate
                         handoff_traffic = candidate_traffic
                         handoff_usage = candidate_usage
+                        handoff_sequence = candidate_sequence
+                        handoff_identity = candidate_identity
             except FileNotFoundError:
                 pass
-            online = fetch_json(cfg["stats_url"], "/online", secret)
-            traffic = fetch_json(cfg["stats_url"], "/traffic", secret)
-            if isinstance(traffic, dict) and isinstance(online, dict):
-                over_quota, _ = record_legacy_stats_sample(
-                    cfg["db"], traffic, online, handoff_token, handoff_traffic,
-                    handoff_usage=handoff_usage,
-                )
-                if over_quota:
-                    kick_clients(cfg["stats_url"], secret, over_quota)
+            traffic, online, current_identity = fetch_legacy_stats_sample(
+                cfg, secret, identity_reader
+            )
+            over_quota, _ = record_legacy_stats_sample(
+                cfg["db"], traffic, online, handoff_token, handoff_traffic,
+                handoff_usage=handoff_usage,
+                handoff_sequence=handoff_sequence,
+                handoff_identity=handoff_identity,
+                current_identity=current_identity,
+            )
+            if over_quota:
+                kick_clients(cfg["stats_url"], secret, over_quota)
         except Exception:
             pass
         stop_event.wait(60)
 
 
-def stats_checkpoint(cfg):
+def stats_checkpoint(cfg, identity_reader=None):
     migrate_db(cfg["db"])
     with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
         secret = source.read().strip()
-    online = fetch_json(cfg["stats_url"], "/online", secret)
-    traffic = fetch_json(cfg["stats_url"], "/traffic", secret)
-    if not isinstance(traffic, dict) or not isinstance(online, dict):
-        raise OSError("invalid Stats checkpoint response")
-    blocked, baseline = record_legacy_stats_sample(cfg["db"], traffic, {})
+    traffic, _, current_identity = fetch_legacy_stats_sample(
+        cfg, secret, identity_reader
+    )
+    blocked, baseline = record_legacy_stats_sample(
+        cfg["db"], traffic, {}, current_identity=current_identity
+    )
     if blocked:
         kick_clients(cfg["stats_url"], secret, blocked)
     with closing(db_connect(cfg["db"])) as db:
@@ -6736,6 +6938,44 @@ def self_test():
             request["device_id"]: {"tx": 321, "rx": 654}
         }
         stats_online_payload = {request["device_id"]: 1}
+        first_hysteria_identity = {
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+            "pid": 1234,
+            "start_ticks": 5678,
+        }
+        second_hysteria_identity = {
+            **first_hysteria_identity,
+            "pid": 1235,
+            "start_ticks": 6789,
+        }
+        current_hysteria_identity = [first_hysteria_identity]
+
+        def fake_hysteria_identity():
+            return dict(current_hysteria_identity[0])
+
+        proc_root = os.path.join(tmp, "legacy-proc")
+        os.makedirs(os.path.join(proc_root, "sys", "kernel", "random"))
+        os.makedirs(os.path.join(proc_root, "4321"))
+        with open(
+            os.path.join(proc_root, "sys", "kernel", "random", "boot_id"),
+            "w",
+            encoding="ascii",
+        ) as output:
+            output.write(first_hysteria_identity["boot_id"] + "\n")
+        with open(os.path.join(proc_root, "4321", "stat"), "wb") as output:
+            output.write(b"4321 (hy) steria) S " + b"0 " * 18 + b"9876 0\n")
+        assert read_hysteria_identity(4321, proc_root) == {
+            "boot_id": first_hysteria_identity["boot_id"],
+            "pid": 4321,
+            "start_ticks": 9876,
+        }
+        with open(os.path.join(proc_root, "4321", "stat"), "wb") as output:
+            output.write(b"9999 (forged) S " + b"0 " * 18 + b"9876 0\n")
+        try:
+            read_hysteria_identity(4321, proc_root)
+            raise AssertionError("forged proc identity was accepted")
+        except OSError:
+            pass
         live_stream_payload = {
             "streams": [
                 {
@@ -6813,23 +7053,39 @@ def self_test():
                 ).fetchone()
                 return None if row is None else (row["tx"], row["rx"])
 
-        def write_handoff_marker(token, traffic=None, usage=None):
+        def persisted_stats_identity(path=db_path):
+            with closing(db_connect(path)) as db:
+                raw = meta_value(db, LEGACY_STATS_HYSTERIA_IDENTITY_META)
+                return None if raw is None else json.loads(raw)
+
+        def write_handoff_marker(
+            token, traffic=None, usage=None, sequence=None, identity=None
+        ):
             with open(discard_marker, "w", encoding="ascii") as marker:
                 if traffic is None:
-                    assert usage is None
+                    assert usage is None and sequence is None and identity is None
                     marker.write(token + "\n")
                 else:
                     document = {"token": token, "traffic": traffic}
                     if usage is not None:
                         document["usage"] = usage
+                    if sequence is not None or identity is not None:
+                        assert usage is not None
+                        assert sequence is not None and identity is not None
+                        document["sequence"] = sequence
+                        document["hysteria_identity"] = identity
                     json.dump(
                         document, marker,
                         separators=(",", ":"), sort_keys=True,
                     )
 
-        def run_stats_once(expected_requests, consumed_token=None):
+        def run_stats_once(consumed_token=None, identity_reader=None):
+            expected_requests = len(stats_traffic_requests) + 1
             stop = threading.Event()
-            thread = threading.Thread(target=stats_loop, args=(cfg, stop))
+            thread = threading.Thread(
+                target=stats_loop,
+                args=(cfg, stop, identity_reader or fake_hysteria_identity),
+            )
             thread.start()
             for _ in range(100):
                 consumed = consumed_token is None
@@ -6874,11 +7130,15 @@ def self_test():
             handoff_token,
             {request["device_id"]: {"tx": 300, "rx": 600}},
             handoff_usage,
+            17,
+            first_hysteria_identity,
         )
         assert read_legacy_handoff_marker(discard_marker) == (
             handoff_token,
             {request["device_id"]: {"tx": 300, "rx": 600}},
             handoff_usage,
+            17,
+            first_hysteria_identity,
         )
         with closing(db_connect(db_path)) as db:
             db.execute(
@@ -6888,9 +7148,10 @@ def self_test():
                        BEGIN SELECT RAISE(ABORT, 'self-test rollback'); END"""
             )
             db.commit()
-        run_stats_once(1)
+        run_stats_once()
         with closing(db_connect(db_path)) as db:
             assert meta_value(db, LEGACY_STATS_DISCARD_META) is None
+            assert meta_value(db, LEGACY_STATS_HYSTERIA_IDENTITY_META) is None
             db.execute("DROP TRIGGER fail_handoff_consume")
             db.commit()
         assert device_usage(request["device_id"]) == alice_before
@@ -6898,8 +7159,19 @@ def self_test():
         assert stats_baseline(request["device_id"]) is None
         assert stats_baseline("domain_device_0002") is None
 
-        run_stats_once(2, handoff_token)
+        identity_reads = iter(
+            (first_hysteria_identity, second_hysteria_identity)
+        )
+        run_stats_once(identity_reader=lambda: dict(next(identity_reads)))
+        with closing(db_connect(db_path)) as db:
+            assert meta_value(db, LEGACY_STATS_DISCARD_META) is None
+            assert meta_value(db, LEGACY_STATS_HYSTERIA_IDENTITY_META) is None
+        assert device_usage(request["device_id"]) == alice_before
+        assert stats_baseline(request["device_id"]) is None
+
+        run_stats_once(handoff_token)
         assert os.path.isfile(discard_marker)
+        assert persisted_stats_identity() == first_hysteria_identity
         alice_after_residual = device_usage(request["device_id"])
         bob_after_residual = device_usage("domain_device_0002")
         assert alice_after_residual == (alice_before[0] + 375, alice_before[1])
@@ -6914,6 +7186,9 @@ def self_test():
             handoff_token,
             {request["device_id"]: {"tx": 300, "rx": 600}},
             handoff_usage=handoff_usage,
+            handoff_sequence=17,
+            handoff_identity=first_hysteria_identity,
+            current_identity=first_hysteria_identity,
         )
         assert stale_blocked == []
         assert stale_baseline == stats_traffic_payload
@@ -6926,7 +7201,7 @@ def self_test():
             bob_after_residual[0], bob_after_residual[1] + 60
         )
 
-        run_stats_once(3)
+        run_stats_once()
         alice_after_consumed = device_usage(request["device_id"])
         bob_after_consumed = device_usage("domain_device_0002")
         assert alice_after_consumed == (
@@ -6951,8 +7226,10 @@ def self_test():
                 request["device_id"]: {"tx": 40, "rx": 50},
                 "domain_device_0002": {"tx": 7, "rx": 8},
             },
+            18,
+            first_hysteria_identity,
         )
-        run_stats_once(4, reset_token)
+        run_stats_once(reset_token)
         alice_after_reset = device_usage(request["device_id"])
         bob_after_reset = device_usage("domain_device_0002")
         assert alice_after_reset == (
@@ -6964,6 +7241,36 @@ def self_test():
         assert stats_baseline(request["device_id"]) == (321, 654)
         assert stats_baseline("domain_device_0002") == (10, 20)
 
+        generation_token = "f" * 32
+        generation_usage = {
+            request["device_id"]: {"tx": 1, "rx": 2},
+            "domain_device_0002": {"tx": 3, "rx": 4},
+        }
+        write_handoff_marker(
+            generation_token,
+            {
+                request["device_id"]: {"tx": 321, "rx": 654},
+                "domain_device_0002": {"tx": 10, "rx": 20},
+            },
+            generation_usage,
+            19,
+            first_hysteria_identity,
+        )
+        current_hysteria_identity[0] = second_hysteria_identity
+        stats_traffic_payload[request["device_id"]] = {"tx": 500, "rx": 800}
+        run_stats_once(generation_token)
+        alice_after_generation_handoff = device_usage(request["device_id"])
+        bob_after_generation_handoff = device_usage("domain_device_0002")
+        assert alice_after_generation_handoff == (
+            alice_after_reset[0] + 1303, alice_after_reset[1]
+        )
+        assert bob_after_generation_handoff == (
+            bob_after_reset[0] + 7, bob_after_reset[1]
+        )
+        assert stats_baseline(request["device_id"]) == (500, 800)
+        assert stats_baseline("domain_device_0002") is None
+        assert persisted_stats_identity() == second_hysteria_identity
+
         unknown_token = "d" * 32
         try:
             record_legacy_stats_sample(
@@ -6973,31 +7280,34 @@ def self_test():
                 unknown_token,
                 {},
                 handoff_usage={"unknown_handoff_01": {"tx": 1, "rx": 2}},
+                handoff_sequence=20,
+                handoff_identity=second_hysteria_identity,
+                current_identity=second_hysteria_identity,
             )
             raise AssertionError("unknown handoff device was accepted")
         except ValueError:
             pass
         with closing(db_connect(db_path)) as db:
-            assert meta_value(db, LEGACY_STATS_DISCARD_META) == reset_token
-        assert device_usage(request["device_id"]) == alice_after_reset
-        assert device_usage("domain_device_0002") == bob_after_reset
+            assert meta_value(db, LEGACY_STATS_DISCARD_META) == generation_token
+        assert device_usage(request["device_id"]) == alice_after_generation_handoff
+        assert device_usage("domain_device_0002") == bob_after_generation_handoff
 
         legacy_token = "c" * 32
         stats_traffic_payload[request["device_id"]] = {"tx": 400, "rx": 700}
         write_handoff_marker(legacy_token)
-        run_stats_once(5, legacy_token)
+        run_stats_once(legacy_token)
         alice_after_legacy = device_usage(request["device_id"])
-        assert alice_after_legacy == alice_after_reset
+        assert alice_after_legacy == alice_after_generation_handoff
         assert stats_baseline(request["device_id"]) == (400, 700)
 
-        run_stats_once(6)
+        run_stats_once()
         alice_after_legacy_restart = device_usage(request["device_id"])
         assert alice_after_legacy_restart == (
             alice_after_legacy[0], alice_after_legacy[1] + 60
         )
 
         stats_traffic_payload[request["device_id"]] = {"tx": 410, "rx": 720}
-        run_stats_once(7)
+        run_stats_once()
         alice_after_delta = device_usage(request["device_id"])
         assert alice_after_delta == (
             alice_after_legacy_restart[0] + 30,
@@ -7005,14 +7315,48 @@ def self_test():
         )
         assert stats_baseline(request["device_id"]) == (410, 720)
 
+        current_hysteria_identity[0] = first_hysteria_identity
+        stats_traffic_payload[request["device_id"]] = {"tx": 500, "rx": 800}
+        run_stats_once()
+        alice_after_generation_change = device_usage(request["device_id"])
+        assert alice_after_generation_change == (
+            alice_after_delta[0] + 1300, alice_after_delta[1] + 60
+        )
+        assert stats_baseline(request["device_id"]) == (500, 800)
+        assert persisted_stats_identity() == first_hysteria_identity
+
         stats_traffic_payload[request["device_id"]] = {"tx": 5, "rx": 7}
-        run_stats_once(8)
+        run_stats_once()
         alice_after_counter_reset = device_usage(request["device_id"])
         assert alice_after_counter_reset == (
-            alice_after_delta[0] + 12, alice_after_delta[1] + 60
+            alice_after_generation_change[0] + 12,
+            alice_after_generation_change[1] + 60,
         )
         assert stats_baseline(request["device_id"]) == (5, 7)
 
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                "DELETE FROM meta WHERE key = ?",
+                (LEGACY_STATS_HYSTERIA_IDENTITY_META,),
+            )
+        stats_traffic_payload[request["device_id"]] = {"tx": 8, "rx": 9}
+        run_stats_once()
+        alice_after_legacy_anchor = device_usage(request["device_id"])
+        assert alice_after_legacy_anchor == (
+            alice_after_counter_reset[0] + 5,
+            alice_after_counter_reset[1] + 60,
+        )
+        assert persisted_stats_identity() == first_hysteria_identity
+        assert stats_baseline(request["device_id"]) == (8, 9)
+
+        write_handoff_marker(
+            "e" * 32, {}, {}, -1, first_hysteria_identity
+        )
+        try:
+            read_legacy_handoff_marker(discard_marker)
+            raise AssertionError("invalid handoff sequence was accepted")
+        except ValueError:
+            pass
         with open(discard_marker, "w", encoding="ascii") as marker:
             json.dump(
                 {
@@ -7023,37 +7367,41 @@ def self_test():
                 },
                 marker,
             )
+        invalid_request_count = len(stats_traffic_requests)
         invalid_stop = threading.Event()
-        invalid_thread = threading.Thread(target=stats_loop, args=(cfg, invalid_stop))
+        invalid_thread = threading.Thread(
+            target=stats_loop,
+            args=(cfg, invalid_stop, fake_hysteria_identity),
+        )
         invalid_thread.start()
         time.sleep(0.05)
         invalid_stop.set()
         invalid_thread.join(2)
-        assert len(stats_traffic_requests) == 8
+        assert len(stats_traffic_requests) == invalid_request_count
         os.unlink(discard_marker)
 
         with closing(db_connect(db_path)) as db:
             db.execute("DELETE FROM legacy_stats_baseline")
-        stats_traffic_payload[request["device_id"]] = {"tx": 8, "rx": 9}
+        stats_traffic_payload[request["device_id"]] = {"tx": 10, "rx": 11}
         before_no_baseline = device_usage(request["device_id"])
-        run_stats_once(9)
+        run_stats_once()
         after_no_baseline = device_usage(request["device_id"])
         assert after_no_baseline == (
-            before_no_baseline[0] + 17, before_no_baseline[1] + 60
+            before_no_baseline[0] + 21, before_no_baseline[1] + 60
         )
-        assert stats_baseline(request["device_id"]) == (8, 9)
-        checkpoint_result = stats_checkpoint(cfg)
+        assert stats_baseline(request["device_id"]) == (10, 11)
+        checkpoint_result = stats_checkpoint(cfg, fake_hysteria_identity)
         assert checkpoint_result == {
-            "traffic": {request["device_id"]: {"tx": 8, "rx": 9}}
+            "traffic": {request["device_id"]: {"tx": 10, "rx": 11}}
         }
         assert device_usage(request["device_id"]) == after_no_baseline
         assert not os.path.exists(db_path + "-wal") or os.path.getsize(
             db_path + "-wal"
         ) == 0
-        assert stats_traffic_requests == ["/traffic"] * 10
-        assert stats_checkpoint(cfg) == checkpoint_result
+        checkpoint_request_count = len(stats_traffic_requests)
+        assert stats_checkpoint(cfg, fake_hysteria_identity) == checkpoint_result
         assert device_usage(request["device_id"]) == after_no_baseline
-        assert stats_traffic_requests == ["/traffic"] * 11
+        assert len(stats_traffic_requests) == checkpoint_request_count + 1
 
         old_stats_path = os.path.join(tmp, "old-stats.sqlite3")
         with closing(db_connect(db_path)) as source, closing(
@@ -7065,9 +7413,11 @@ def self_test():
             db.execute(
                 "DELETE FROM meta WHERE key IN ('admin_salt','admin_hash','admin_version')"
             )
-        old_checkpoint = stats_checkpoint({**cfg, "db": old_stats_path})
+        old_checkpoint = stats_checkpoint(
+            {**cfg, "db": old_stats_path}, fake_hysteria_identity
+        )
         assert old_checkpoint == {
-            "traffic": {request["device_id"]: {"tx": 8, "rx": 9}}
+            "traffic": {request["device_id"]: {"tx": 10, "rx": 11}}
         }
         with closing(db_connect(old_stats_path)) as db:
             assert db.execute(
@@ -7078,7 +7428,9 @@ def self_test():
                 "SELECT 1 FROM meta WHERE key IN "
                 "('admin_salt','admin_hash','admin_version')"
             ).fetchone()
-        assert stats_traffic_requests == ["/traffic"] * 12
+            assert json.loads(meta_value(
+                db, LEGACY_STATS_HYSTERIA_IDENTITY_META
+            )) == first_hysteria_identity
         assert build_parser().parse_args(["stats-checkpoint"]).command == (
             "stats-checkpoint"
         )

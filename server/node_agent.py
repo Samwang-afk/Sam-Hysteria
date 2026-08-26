@@ -16,6 +16,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +32,9 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+BOOT_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 INTERNAL_PATHS = {
     "/internal/v1/auth/snapshot",
     "/internal/v1/traffic",
@@ -53,6 +57,9 @@ FLUSH_EVENT_LIMIT = 10000
 MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
 HANDOFF_TRAFFIC_META = "handoff_traffic_v1"
 ACTIVATION_BASELINE_SOURCE_META = "activation_baseline_source_sha256_v1"
+ACTIVATION_HYSTERIA_IDENTITY_META = "activation_hysteria_identity_v1"
+TRAFFIC_HYSTERIA_IDENTITY_META = "traffic_hysteria_identity_v1"
+HYSTERIA_SERVICE = "hysteria-server.service"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -208,6 +215,103 @@ def init_db(path):
 
 def bounded_int(value, minimum, maximum):
     return type(value) is int and minimum <= value <= maximum
+
+
+def validate_hysteria_identity(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"boot_id", "pid", "start_ticks"}
+        or not isinstance(value["boot_id"], str)
+        or not BOOT_ID_RE.fullmatch(value["boot_id"])
+        or not bounded_int(value["pid"], 1, (1 << 31) - 1)
+        or not bounded_int(value["start_ticks"], 1, (1 << 63) - 1)
+    ):
+        raise ValueError("invalid Hysteria process identity")
+    return {
+        "boot_id": value["boot_id"],
+        "pid": value["pid"],
+        "start_ticks": value["start_ticks"],
+    }
+
+
+def read_proc_file(path, limit):
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(
+        os, "O_NOFOLLOW", 0
+    )
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("invalid proc file")
+        raw = os.read(descriptor, limit + 1)
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > limit:
+        raise OSError("invalid proc file")
+    return raw
+
+
+def read_hysteria_identity(pid, proc_root="/proc"):
+    if not bounded_int(pid, 1, (1 << 31) - 1):
+        raise ValueError("invalid Hysteria pid")
+    try:
+        boot_id = read_proc_file(
+            os.path.join(proc_root, "sys", "kernel", "random", "boot_id"), 64
+        ).decode("ascii").strip()
+    except UnicodeError:
+        raise OSError("invalid boot identity") from None
+    raw = read_proc_file(os.path.join(proc_root, str(pid), "stat"), 4096).strip()
+    prefix = str(pid).encode("ascii") + b" ("
+    closing_parenthesis = raw.rfind(b") ")
+    if not BOOT_ID_RE.fullmatch(boot_id) or not raw.startswith(prefix) or (
+        closing_parenthesis < len(prefix)
+    ):
+        raise OSError("invalid Hysteria process identity")
+    fields = raw[closing_parenthesis + 2:].split()
+    if (
+        len(fields) < 20
+        or len(fields[0]) != 1
+        or fields[0] in {b"Z", b"X", b"x"}
+        or not fields[19].isascii()
+        or not fields[19].isdigit()
+    ):
+        raise OSError("invalid Hysteria process identity")
+    identity = {
+        "boot_id": boot_id,
+        "pid": pid,
+        "start_ticks": int(fields[19]),
+    }
+    try:
+        return validate_hysteria_identity(identity)
+    except ValueError:
+        raise OSError("invalid Hysteria process identity") from None
+
+
+def read_hysteria_main_pid():
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/systemctl", "show", "--property=MainPID", "--value",
+                HYSTERIA_SERVICE,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise OSError("cannot read Hysteria MainPID") from None
+    value = result.stdout.strip()
+    if (
+        result.returncode != 0
+        or not value.isascii()
+        or not value.isdigit()
+        or value.startswith(b"0")
+    ):
+        raise OSError("invalid Hysteria MainPID")
+    pid = int(value)
+    if not bounded_int(pid, 1, (1 << 31) - 1):
+        raise OSError("invalid Hysteria MainPID")
+    return pid
 
 
 def validate_base_url(value, scheme, loopback=False):
@@ -1112,42 +1216,90 @@ class NodeAgent:
             handoff = json.loads(raw)
             if (
                 not isinstance(handoff, dict)
-                or set(handoff) != {"sequence", "traffic", "usage"}
+                or set(handoff) != {
+                    "sequence", "traffic", "usage", "hysteria_identity"
+                }
                 or not bounded_int(handoff["sequence"], 0, (1 << 63) - 1)
             ):
                 raise AgentError("invalid handoff checkpoint")
             traffic = self.validate_traffic(handoff["traffic"])
             usage = self.validate_traffic(handoff["usage"])
+            identity = validate_hysteria_identity(
+                handoff["hysteria_identity"]
+            )
             if (
                 set(traffic) != set(handoff["traffic"])
                 or set(usage) != set(handoff["usage"])
             ):
                 raise AgentError("invalid handoff checkpoint")
-        except (OSError, TypeError, json.JSONDecodeError):
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
             raise AgentError("invalid handoff checkpoint") from None
         return {
-            "sequence": handoff["sequence"], "traffic": traffic, "usage": usage,
+            "sequence": handoff["sequence"],
+            "traffic": traffic,
+            "usage": usage,
+            "hysteria_identity": identity,
         }
 
     def validate_activation_seed(self, document):
         if (
             not isinstance(document, dict)
-            or set(document) != {"source_sha256", "traffic"}
+            or set(document) != {
+                "source_sha256", "traffic", "hysteria_identity"
+            }
             or not isinstance(document["source_sha256"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", document["source_sha256"])
         ):
             raise AgentError("invalid activation baseline seed")
         try:
             traffic = self.validate_traffic(document["traffic"])
-        except OSError:
+            identity = validate_hysteria_identity(document["hysteria_identity"])
+        except (OSError, ValueError):
             raise AgentError("invalid activation baseline seed") from None
         if set(traffic) != set(document["traffic"]):
             raise AgentError("invalid activation baseline seed")
-        return document["source_sha256"], traffic
+        return document["source_sha256"], traffic, identity
+
+    def persisted_activation_identity(self, db):
+        raw = meta_value(db, ACTIVATION_HYSTERIA_IDENTITY_META)
+        if raw is None:
+            raise AgentError("activation Hysteria identity is missing")
+        try:
+            return validate_hysteria_identity(json.loads(raw))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise AgentError("invalid activation Hysteria identity") from None
+
+    def persisted_traffic_identity(self, db):
+        raw = meta_value(db, TRAFFIC_HYSTERIA_IDENTITY_META)
+        if raw is None:
+            return None
+        try:
+            return validate_hysteria_identity(json.loads(raw))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise AgentError("invalid traffic Hysteria identity") from None
+
+    def hysteria_identity(self):
+        pid = read_hysteria_main_pid()
+        identity = read_hysteria_identity(pid)
+        if read_hysteria_main_pid() != pid:
+            raise OSError("Hysteria process changed while reading identity")
+        return identity
+
+    def stats_sample(self):
+        try:
+            before = validate_hysteria_identity(self.hysteria_identity())
+            traffic = self.validate_traffic(self._stats_json("/traffic"))
+            online = self.validate_online(self._stats_json("/online"))
+            after = validate_hysteria_identity(self.hysteria_identity())
+        except ValueError:
+            raise AgentError("invalid Hysteria process identity") from None
+        if after != before:
+            raise AgentError("Hysteria process changed during Stats sample")
+        return traffic, online, before
 
     @mode_locked
     def seed_activation_baseline(self, document, timestamp=None):
-        source_digest, traffic = self.validate_activation_seed(document)
+        source_digest, traffic, identity = self.validate_activation_seed(document)
         timestamp = now_ts() if timestamp is None else timestamp
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1193,15 +1345,27 @@ class NodeAgent:
                     ),
                 )
                 previous_source = meta_value(db, ACTIVATION_BASELINE_SOURCE_META)
+                identity_text = json.dumps(
+                    identity, separators=(",", ":"), sort_keys=True
+                )
+                previous_identity = meta_value(
+                    db, ACTIVATION_HYSTERIA_IDENTITY_META
+                )
                 try:
                     previous_seeded_at = int(
                         meta_value(db, "last_traffic_sample_at")
                     )
                 except (TypeError, ValueError):
                     previous_seeded_at = None
-                if previous_source != source_digest or previous_seeded_at is None:
+                if (
+                    previous_source != source_digest
+                    or previous_identity != identity_text
+                    or previous_seeded_at is None
+                ):
                     set_meta(db, "last_traffic_sample_at", timestamp)
                 set_meta(db, ACTIVATION_BASELINE_SOURCE_META, source_digest)
+                set_meta(db, ACTIVATION_HYSTERIA_IDENTITY_META, identity_text)
+                set_meta(db, TRAFFIC_HYSTERIA_IDENTITY_META, identity_text)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -1278,9 +1442,20 @@ class NodeAgent:
                 timestamp - CACHE_MAX_AGE <= last_sync <= timestamp + 60
             ):
                 raise AgentError("auth cache is not fresh")
-        return seeded_source
+        identity = self.persisted_activation_identity(db)
+        if self.persisted_traffic_identity(db) != identity:
+            raise AgentError("activation traffic generation does not match seed")
+        return seeded_source, identity
 
-    def queue_traffic_sample(self, db, traffic, online, timestamp):
+    def queue_traffic_sample(self, db, traffic, online, timestamp, identity):
+        try:
+            identity = validate_hysteria_identity(identity)
+        except ValueError:
+            raise AgentError("invalid traffic Hysteria identity") from None
+        previous_identity = self.persisted_traffic_identity(db)
+        generation_changed = (
+            previous_identity is not None and previous_identity != identity
+        )
         probe = meta_value(db, "probe_device_id")
         known = {
             row["device_id"]
@@ -1307,7 +1482,7 @@ class NodeAgent:
                 "SELECT tx, rx FROM traffic_baseline WHERE device_id = ?",
                 (device_id,),
             ).fetchone()
-            if previous is None or (
+            if generation_changed or previous is None or (
                 values["tx"] < previous["tx"]
                 or values["rx"] < previous["rx"]
             ):
@@ -1349,6 +1524,11 @@ class NodeAgent:
                        tx = excluded.tx, rx = excluded.rx""",
                 (device_id, tx, rx),
             )
+        set_meta(
+            db,
+            TRAFFIC_HYSTERIA_IDENTITY_META,
+            json.dumps(identity, separators=(",", ":"), sort_keys=True),
+        )
         sequence = enqueue(
             db,
             "/internal/v1/traffic",
@@ -1368,12 +1548,13 @@ class NodeAgent:
         if self.mode() != "active":
             return False
         timestamp = now_ts() if timestamp is None else timestamp
-        traffic = self.validate_traffic(self._stats_json("/traffic"))
-        online = self.validate_online(self._stats_json("/online"))
+        traffic, online, identity = self.stats_sample()
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                self.queue_traffic_sample(db, traffic, online, timestamp)
+                self.queue_traffic_sample(
+                    db, traffic, online, timestamp, identity
+                )
                 db.commit()
             except Exception:
                 db.rollback()
@@ -1389,13 +1570,12 @@ class NodeAgent:
         if mode != "active":
             return None
         timestamp = now_ts() if timestamp is None else timestamp
-        traffic = self.validate_traffic(self._stats_json("/traffic"))
-        online = self.validate_online(self._stats_json("/online"))
+        traffic, online, identity = self.stats_sample()
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 traffic, sequence = self.queue_traffic_sample(
-                    db, traffic, online, timestamp
+                    db, traffic, online, timestamp, identity
                 )
                 usage = {
                     row["device_id"]: {"tx": row["tx"], "rx": row["rx"]}
@@ -1404,7 +1584,10 @@ class NodeAgent:
                     )
                 }
                 handoff = {
-                    "sequence": sequence, "traffic": traffic, "usage": usage,
+                    "sequence": sequence,
+                    "traffic": traffic,
+                    "usage": usage,
+                    "hysteria_identity": identity,
                 }
                 set_meta(
                     db,
@@ -1633,15 +1816,22 @@ class NodeAgent:
         if self.mode() == "active":
             return False
         with closing(db_connect(self.cfg["db"])) as db:
-            self.require_activation_seed(db, timestamp, require_fresh)
-        traffic = self.validate_traffic(self._stats_json("/traffic"))
-        self.validate_online(self._stats_json("/online"))
+            _, expected_identity = self.require_activation_seed(
+                db, timestamp, require_fresh
+            )
+        traffic, _, current_identity = self.stats_sample()
+        if current_identity != expected_identity:
+            raise AgentError("Hysteria process changed since activation seed")
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 if meta_value(db, "mode") != "shadow":
                     raise AgentError("Agent is not shadow")
-                self.require_activation_seed(db, timestamp, require_fresh)
+                _, stored_identity = self.require_activation_seed(
+                    db, timestamp, require_fresh
+                )
+                if stored_identity != expected_identity:
+                    raise AgentError("activation Hysteria identity changed")
                 probe = meta_value(db, "probe_device_id")
                 known = {
                     row["device_id"]
@@ -1664,9 +1854,12 @@ class NodeAgent:
                     for name in ("tx", "rx")
                 ):
                     raise AgentError("traffic counters changed since activation seed")
-                self.queue_traffic_sample(db, traffic, {}, timestamp)
+                self.queue_traffic_sample(
+                    db, traffic, {}, timestamp, current_identity
+                )
                 delete_meta(db, "last_domain_sample_at")
                 delete_meta(db, ACTIVATION_BASELINE_SOURCE_META)
+                delete_meta(db, ACTIVATION_HYSTERIA_IDENTITY_META)
                 set_meta(db, "mode", "active")
                 db.commit()
             except Exception:
@@ -1691,6 +1884,7 @@ class NodeAgent:
             try:
                 delete_meta(db, HANDOFF_TRAFFIC_META)
                 delete_meta(db, ACTIVATION_BASELINE_SOURCE_META)
+                delete_meta(db, ACTIVATION_HYSTERIA_IDENTITY_META)
                 set_meta(db, "mode", "active")
                 db.commit()
             except Exception:
@@ -1716,11 +1910,13 @@ class NodeAgent:
             handoff = self.persisted_handoff(db)
             handoff_traffic = None
             handoff_usage = None
+            handoff_hysteria_identity = None
             handoff_sequence = None
             handoff_pending = None
             if handoff is not None:
                 handoff_traffic = handoff["traffic"]
                 handoff_usage = handoff["usage"]
+                handoff_hysteria_identity = handoff["hysteria_identity"]
                 handoff_sequence = handoff["sequence"]
                 handoff_pending = db.execute(
                     "SELECT 1 FROM events WHERE sequence = ?",
@@ -1738,6 +1934,7 @@ class NodeAgent:
             "activation_baseline_source_sha256": activation_source,
             "handoff_traffic": handoff_traffic,
             "handoff_usage": handoff_usage,
+            "handoff_hysteria_identity": handoff_hysteria_identity,
             "handoff_sequence": handoff_sequence,
             "handoff_pending": handoff_pending,
         }
@@ -1944,6 +2141,60 @@ def self_test():
         auth_thread.start()
 
         migration_digest = hashlib.sha256(b"sealed migration source").hexdigest()
+        first_hysteria_identity = {
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+            "pid": 1234,
+            "start_ticks": 5678,
+        }
+        second_hysteria_identity = {
+            **first_hysteria_identity,
+            "pid": 1235,
+            "start_ticks": 6789,
+        }
+        current_hysteria_identity = [first_hysteria_identity]
+
+        def fake_hysteria_identity():
+            return dict(current_hysteria_identity[0])
+
+        def make_seed(traffic, source=migration_digest, identity=None):
+            return {
+                "source_sha256": source,
+                "traffic": traffic,
+                "hysteria_identity": dict(
+                    current_hysteria_identity[0] if identity is None else identity
+                ),
+            }
+
+        agent.hysteria_identity = fake_hysteria_identity
+        proc_root = os.path.join(tmp, "proc")
+        os.makedirs(os.path.join(proc_root, "sys", "kernel", "random"))
+        os.makedirs(os.path.join(proc_root, "4321"))
+        with open(
+            os.path.join(proc_root, "sys", "kernel", "random", "boot_id"),
+            "w",
+            encoding="ascii",
+        ) as output:
+            output.write(first_hysteria_identity["boot_id"] + "\n")
+        with open(
+            os.path.join(proc_root, "4321", "stat"), "wb"
+        ) as output:
+            output.write(
+                b"4321 (hy) steria) S " + b"0 " * 18 + b"9876 0\n"
+            )
+        assert read_hysteria_identity(4321, proc_root) == {
+            "boot_id": first_hysteria_identity["boot_id"],
+            "pid": 4321,
+            "start_ticks": 9876,
+        }
+        with open(
+            os.path.join(proc_root, "4321", "stat"), "wb"
+        ) as output:
+            output.write(b"9999 (forged) S " + b"0 " * 18 + b"9876 0\n")
+        try:
+            read_hysteria_identity(4321, proc_root)
+            raise AssertionError("forged proc identity was accepted")
+        except OSError:
+            pass
         snapshot = {
             "full": True,
             "generated_at": now_ts(),
@@ -2139,15 +2390,57 @@ def self_test():
                 raise AssertionError("activation without a baseline seed succeeded")
             except AgentError:
                 pass
-            assert agent.seed_activation_baseline(
-                {
+            try:
+                agent.seed_activation_baseline({
                     "source_sha256": migration_digest,
                     "traffic": {device: {"tx": 100, "rx": 200}},
-                }
+                })
+                raise AssertionError("legacy activation seed was accepted")
+            except AgentError:
+                pass
+            for invalid_identity in (
+                {**first_hysteria_identity, "pid": True},
+                {**first_hysteria_identity, "start_ticks": 0},
+                {**first_hysteria_identity, "boot_id": "not-a-boot-id"},
+            ):
+                try:
+                    agent.seed_activation_baseline(
+                        make_seed(
+                            {device: {"tx": 100, "rx": 200}},
+                            identity=invalid_identity,
+                        )
+                    )
+                    raise AssertionError("invalid Hysteria identity was accepted")
+                except AgentError:
+                    pass
+            assert agent.seed_activation_baseline(
+                make_seed({device: {"tx": 100, "rx": 200}})
             ) == {device: {"tx": 100, "rx": 200}}
             assert agent.status()["activation_baseline_source_sha256"] == (
                 migration_digest
             )
+            current_hysteria_identity[0] = second_hysteria_identity
+            try:
+                agent.activate()
+                raise AssertionError("activation accepted a changed Hysteria process")
+            except AgentError:
+                pass
+            current_hysteria_identity[0] = first_hysteria_identity
+            identity_reads = iter(
+                (first_hysteria_identity, second_hysteria_identity)
+            )
+            agent.hysteria_identity = lambda: dict(next(identity_reads))
+            try:
+                agent.activate()
+                raise AssertionError("activation accepted a mid-read process change")
+            except AgentError:
+                pass
+            finally:
+                agent.hysteria_identity = fake_hysteria_identity
+            with closing(db_connect(config["db"])) as db:
+                assert meta_value(db, "mode") == "shadow"
+                assert meta_value(db, ACTIVATION_HYSTERIA_IDENTITY_META) is not None
+                assert not db.execute("SELECT 1 FROM activation_usage").fetchone()
             state["traffic"][blocked_device] = {"tx": 1, "rx": 1}
             try:
                 agent.activate()
@@ -2166,6 +2459,7 @@ def self_test():
             assert agent.mode() == "active"
             assert agent.status()["activation_baseline_source_sha256"] is None
             with closing(db_connect(config["db"])) as db:
+                assert meta_value(db, ACTIVATION_HYSTERIA_IDENTITY_META) is None
                 assert [row["device_id"] for row in db.execute(
                     "SELECT device_id FROM traffic_baseline ORDER BY device_id"
                 )] == [device]
@@ -2221,6 +2515,7 @@ def self_test():
             except OSError:
                 pass
             restarted = NodeAgent(config)
+            restarted.hysteria_identity = fake_hysteria_identity
             restarted.cfg["auth_port"] = auth_server.server_port
             restarted.post_event = fake_post
             assert restarted.instance_id == first_instance
@@ -2235,6 +2530,42 @@ def self_test():
             assert state["kicks"] == [[device]]
 
             traffic_blocks.clear()
+            with closing(db_connect(config["db"])) as db:
+                delete_meta(db, TRAFFIC_HYSTERIA_IDENTITY_META)
+            state["traffic"] = {device: {"tx": 140, "rx": 260}}
+            restarted.collect_traffic_once(sample_time + 1)
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {
+                device: {"tx": 10, "rx": 10}
+            }
+            assert restarted.send_once()
+
+            current_hysteria_identity[0] = second_hysteria_identity
+            state["traffic"] = {device: {"tx": 500, "rx": 600}}
+            restarted.collect_traffic_once(sample_time + 30)
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {
+                device: {"tx": 500, "rx": 600}
+            }
+            assert restarted.send_once()
+            identity_reads = iter(
+                (second_hysteria_identity, first_hysteria_identity)
+            )
+            restarted.hysteria_identity = lambda: dict(next(identity_reads))
+            state["traffic"] = {device: {"tx": 510, "rx": 620}}
+            try:
+                restarted.collect_traffic_once(sample_time + 45)
+                raise AssertionError("mid-read Hysteria restart was accepted")
+            except AgentError:
+                pass
+            finally:
+                restarted.hysteria_identity = fake_hysteria_identity
+            with closing(db_connect(config["db"])) as db:
+                baseline = db.execute(
+                    "SELECT tx, rx FROM traffic_baseline WHERE device_id = ?",
+                    (device,),
+                ).fetchone()
+                assert tuple(baseline) == (500, 600)
+                assert not db.execute("SELECT 1 FROM events").fetchone()
+
             state["traffic"] = {device: {"tx": 5, "rx": 6}}
             state["online"] = {device: 1}
             restarted.collect_traffic_once(sample_time + 60)
@@ -2435,10 +2766,9 @@ def self_test():
             assert restarted.collect_domains_once() is False
             assert restarted.collect_traffic_once() is False
             assert len(state["hits"]) == no_stats
-            restarted.seed_activation_baseline({
-                "source_sha256": migration_digest,
-                "traffic": {device: {"tx": 7, "rx": 9}},
-            })
+            restarted.seed_activation_baseline(
+                make_seed({device: {"tx": 7, "rx": 9}})
+            )
             with closing(db_connect(config["db"])) as db:
                 set_meta(db, "last_sync_at", now_ts() - CACHE_MAX_AGE - 1)
             try:
@@ -2474,10 +2804,9 @@ def self_test():
             state["traffic"] = {device: {"tx": 11, "rx": 12}}
             with closing(db_connect(config["db"])) as db:
                 set_meta(db, "last_sync_at", now_ts())
-            restarted.seed_activation_baseline({
-                "source_sha256": migration_digest,
-                "traffic": {device: {"tx": 11, "rx": 12}},
-            })
+            restarted.seed_activation_baseline(
+                make_seed({device: {"tx": 11, "rx": 12}})
+            )
             assert restarted.activate(require_fresh=False)
             with closing(db_connect(config["db"])) as db:
                 baseline = db.execute(
@@ -2501,6 +2830,7 @@ def self_test():
                 "sequence": checkpoint_event["sequence"],
                 "traffic": {device: {"tx": 41, "rx": 52}},
                 "usage": {device: {"tx": 41, "rx": 52}},
+                "hysteria_identity": dict(current_hysteria_identity[0]),
             }
             assert NodeAgent(config).checkpoint_handoff(checkpoint_time + 1) == handoff
             checkpoint_hits = len(state["hits"])
@@ -2532,6 +2862,9 @@ def self_test():
             assert handoff_status["handoff_usage"] == {
                 device: {"tx": 41, "rx": 52}
             }
+            assert handoff_status["handoff_hysteria_identity"] == (
+                current_hysteria_identity[0]
+            )
             assert handoff_status["handoff_sequence"] == checkpoint_event["sequence"]
             assert handoff_status["handoff_pending"] is True
             try:
@@ -2553,6 +2886,7 @@ def self_test():
             handoff_status = restarted.status()
             assert handoff_status["handoff_sequence"] is None
             assert handoff_status["handoff_usage"] is None
+            assert handoff_status["handoff_hysteria_identity"] is None
             state["traffic"] = {device: {"tx": 43, "rx": 55}}
             stats_hits = len(state["hits"])
             assert restarted.collect_traffic_once(checkpoint_time + 1)
@@ -2571,14 +2905,16 @@ def self_test():
             assert second_handoff["usage"] == {
                 device: {"tx": 44, "rx": 57}
             }
+            assert second_handoff["hysteria_identity"] == (
+                current_hysteria_identity[0]
+            )
             assert json.loads(restarted.current_event()["body"])["traffic"] == {
                 device: {"tx": 1, "rx": 2}
             }
             try:
-                restarted.seed_activation_baseline({
-                    "source_sha256": migration_digest,
-                    "traffic": second_handoff["traffic"],
-                })
+                restarted.seed_activation_baseline(
+                    make_seed(second_handoff["traffic"])
+                )
                 raise AssertionError("handoff checkpoint allowed baseline seed")
             except AgentError:
                 pass
@@ -2605,24 +2941,26 @@ def self_test():
             handoff_status = restarted.status()
             assert handoff_status["handoff_traffic"] is None
             assert handoff_status["handoff_usage"] is None
+            assert handoff_status["handoff_hysteria_identity"] is None
             assert handoff_status["handoff_sequence"] is None
             assert handoff_status["handoff_pending"] is None
 
             try:
-                restarted.seed_activation_baseline({
-                    "source_sha256": migration_digest,
-                    "traffic": {device: {"tx": 43, "rx": 55}},
-                })
+                restarted.seed_activation_baseline(
+                    make_seed({device: {"tx": 43, "rx": 55}})
+                )
                 raise AssertionError("pending event allowed baseline seed")
             except AgentError:
                 pass
             assert restarted.flush_events() == 1
             assert restarted.flush_events() == 0
             try:
-                restarted.seed_activation_baseline({
-                    "source_sha256": hashlib.sha256(b"wrong source").hexdigest(),
-                    "traffic": {device: {"tx": 43, "rx": 55}},
-                })
+                restarted.seed_activation_baseline(
+                    make_seed(
+                        {device: {"tx": 43, "rx": 55}},
+                        hashlib.sha256(b"wrong source").hexdigest(),
+                    )
+                )
                 raise AssertionError("mismatched source allowed baseline seed")
             except AgentError:
                 pass
@@ -2631,6 +2969,7 @@ def self_test():
             seed_document = {
                 "source_sha256": migration_digest,
                 "traffic": {device: {"tx": 42, "rx": 54}},
+                "hysteria_identity": dict(current_hysteria_identity[0]),
             }
             with open(seed_path, "w", encoding="utf-8") as output:
                 json.dump(seed_document, output)
@@ -2644,6 +2983,7 @@ def self_test():
             replacement_seed = {
                 "source_sha256": migration_digest,
                 "traffic": {device: {"tx": 43, "rx": 55}},
+                "hysteria_identity": dict(current_hysteria_identity[0]),
             }
             restarted.seed_activation_baseline(
                 replacement_seed, timestamp=first_seed_time + 60
