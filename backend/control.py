@@ -239,6 +239,10 @@ class NodeConflict(Exception):
     pass
 
 
+class NodeUnavailable(Exception):
+    pass
+
+
 class RequestReadAborted(Exception):
     pass
 
@@ -2890,6 +2894,131 @@ def node_health_status(agent, probe, timestamp, config_version=None):
     return "ok"
 
 
+def node_availability(node, timestamp, maintenance):
+    try:
+        health = json.loads(node["health_json"] or "{}")
+        agent = health.get("agent") if isinstance(health, dict) else None
+        probe = health.get("probe") if isinstance(health, dict) else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        agent, probe = None, None
+    status = node_health_status(agent, probe, timestamp, node["config_version"])
+    reason = None
+    if not node["enabled"] or not node["selectable"]:
+        reason = "closed"
+    elif maintenance:
+        reason = "maintenance"
+    elif not isinstance(agent, dict):
+        reason = "down"
+    elif agent.get("mode") != "active":
+        reason = "shadow" if agent.get("mode") == "shadow" else "down"
+    elif not bounded_int(
+        node["last_seen_at"], timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+        timestamp + 60,
+    ) or not bounded_int(
+        agent.get("checked_at"), timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+        timestamp + 60,
+    ):
+        reason = "stale"
+    elif agent.get("auth_ok") is not True:
+        reason = "down"
+    elif (
+        agent.get("cache_ok") is not True
+        or agent.get("cache_config_version") != node["config_version"]
+        or not bounded_int(agent.get("cache_age_seconds"), 0, 86400 - 1)
+        or not bounded_int(
+            agent.get("last_sync_at"), timestamp - 120, timestamp + 60
+        )
+    ):
+        reason = "cache_stale"
+    elif (
+        agent.get("stats_ok") is not True
+        or not bounded_int(
+            agent.get("last_report_at"), timestamp - 180, timestamp + 60
+        )
+    ):
+        reason = "stats_unavailable"
+    elif status in {"unknown", "down"}:
+        reason = "down"
+    return {
+        "available": reason is None,
+        "status": status,
+        "unavailable_reason": reason,
+    }
+
+
+def v2_node_directory(db_path, token, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN")
+        account_session(db, token, timestamp)
+        maintenance = maintenance_enabled(db)
+        rows = list(db.execute(
+            """SELECT id, display_name, line_description, accent_token,
+                      usage_multiplier_tenths, active, enabled, selectable,
+                      config_version, last_seen_at, health_json
+                 FROM nodes WHERE enabled = 1
+             ORDER BY priority, display_name"""
+        ))
+    nodes = []
+    for row in rows:
+        availability = node_availability(row, timestamp, maintenance)
+        nodes.append({
+            "node_id": row["id"],
+            "display_name": row["display_name"],
+            "line_description": row["line_description"],
+            "accent_token": row["accent_token"],
+            "usage_multiplier_tenths": row["usage_multiplier_tenths"],
+            "default": bool(row["active"]),
+            "selectable": bool(row["selectable"]),
+            **availability,
+        })
+    return {"nodes": nodes}
+
+
+def v2_node_config(db_path, token, node_id, timestamp=None):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            session = account_session(db, token, timestamp)
+            if account_billing_state(db, session["account_id"], timestamp)[-1]:
+                raise ActivationError
+            node = db.execute(
+                """SELECT id, server_host, port_start, port_end, sni,
+                          config_version, active, enabled, selectable,
+                          last_seen_at, health_json
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not node or not node_availability(
+                node, timestamp, maintenance_enabled(db)
+            )["available"]:
+                raise NodeUnavailable
+            db.execute(
+                """UPDATE devices SET last_profile_at = ?, last_node_id = ?
+                     WHERE id = ? AND account_id = ?""",
+                (
+                    timestamp, node_id, session["device_id"],
+                    session["account_id"],
+                ),
+            )
+            result = {
+                "connection": {
+                    "node_id": node["id"],
+                    "server": node_server_endpoint(node),
+                    "tls": {"sni": node["sni"]},
+                    "config_version": node["config_version"],
+                }
+            }
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+
+
 def public_auth_status(db_path, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     nodes = []
@@ -3441,6 +3570,7 @@ def admin_overview(db_path, timestamp=None):
     period_start, _ = month_bounds(timestamp)
     hour_start = timestamp - timestamp % 3600 - 23 * 3600
     with closing(db_connect(db_path)) as db:
+        maintenance = maintenance_enabled(db)
         try:
             last_stats = int(meta_value(db, "last_stats_at") or "0")
         except ValueError:
@@ -3470,7 +3600,9 @@ def admin_overview(db_path, timestamp=None):
             (hour_start,),
         ).fetchone()
         node_rows = list(db.execute(
-            """SELECT id, display_name, active, config_version, last_seen_at,
+            """SELECT id, display_name, line_description, accent_token,
+                      usage_multiplier_tenths, usage_multiplier_effective_at,
+                      active, enabled, selectable, config_version, last_seen_at,
                       health_status, health_json
                  FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
         ))
@@ -3488,12 +3620,10 @@ def admin_overview(db_path, timestamp=None):
             agent = json.loads(row["health_json"] or "{}").get("agent", {})
         except (TypeError, ValueError, json.JSONDecodeError):
             agent = {}
-        status = row["health_status"]
-        if not row["last_seen_at"] or row["last_seen_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS:
-            status = "down"
+        availability = node_availability(row, timestamp, maintenance)
         nodes.append({
             **dict(row),
-            "status": status,
+            **availability,
             "agent_version": agent.get("agent_version") if isinstance(agent, dict) else None,
             "mode": agent.get("mode") if isinstance(agent, dict) else None,
         })
@@ -3685,19 +3815,46 @@ def admin_overview_page(data, csrf, flash=None):
         rows.append('<tr><td colspan="8" class="empty">暂无账号</td></tr>')
     node_rows = []
     status_labels = {"ok": "正常", "degraded": "降级", "down": "离线", "unknown": "未知"}
+    reason_labels = {
+        "closed": "未开放", "maintenance": "维护中", "shadow": "影子模式",
+        "stale": "心跳过期", "stats_unavailable": "统计不可用",
+        "cache_stale": "缓存未同步", "down": "离线",
+    }
     for node in data["nodes"]:
         status = status_labels.get(node["status"], "未知")
-        status_class = "status good" if node["status"] == "ok" else "status"
+        availability = (
+            "客户端可用" if node["available"]
+            else reason_labels.get(node["unavailable_reason"], "不可用")
+        )
+        status_class = "status good" if node["available"] else "status"
+        rate = (
+            f"{node['usage_multiplier_tenths'] // 10}."
+            f"{node['usage_multiplier_tenths'] % 10}×"
+        )
+        effective = (
+            "未设置" if node["usage_multiplier_effective_at"] is None
+            else format_cn_time(node["usage_multiplier_effective_at"])
+        )
+        node_id = urllib.parse.quote(node["id"], safe="")
+        target = 0 if node["selectable"] else 1
+        button = "关闭" if node["selectable"] else "开放"
         node_rows.append(
-            f"<tr><td>{html.escape(node['display_name'])}</td><td class=\"{status_class}\">{status}</td>"
-            f"<td>{'主节点' if node['active'] else '备用'}</td><td>{html.escape(node['mode'] or '—')}</td>"
-            f"<td>{html.escape(node['agent_version'] or '—')}</td><td>{node['config_version']}</td>"
-            f"<td>{format_cn_time(node['last_seen_at']) if node['last_seen_at'] else '从未'}</td></tr>"
+            f"<tr><td><strong>{html.escape(node['display_name'])}</strong><br>"
+            f"<span class=\"hint\">{html.escape(node['line_description'] or '—')}</span></td>"
+            f"<td>{html.escape(node['accent_token'])}</td><td>{rate}</td><td>{effective}</td>"
+            f"<td class=\"{status_class}\">{availability}<br><span class=\"hint\">{status}</span></td>"
+            f"<td>{'主节点' if node['active'] else '备用'} / {html.escape(node['mode'] or '—')}</td>"
+            f"<td>{html.escape(node['agent_version'] or '—')} / v{node['config_version']}<br>"
+            f"<span class=\"hint\">{format_cn_time(node['last_seen_at']) if node['last_seen_at'] else '从未'}</span></td>"
+            f"<td><form action=\"/admin/node/{node_id}/selectable\" method=\"post\">"
+            f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+            f"<input type=\"hidden\" name=\"selectable\" value=\"{target}\">"
+            f"<button type=\"submit\">{button}</button></form></td></tr>"
         )
     if not node_rows:
-        node_rows.append('<tr><td colspan="7" class="empty">尚未登记节点</td></tr>')
+        node_rows.append('<tr><td colspan="8" class="empty">尚未登记节点</td></tr>')
     content = f"""
-<section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>Auth 状态</th><th>角色</th><th>模式</th><th>Agent 版本</th><th>配置版本</th><th>最后上报</th></tr></thead>
+<section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>线路</th><th>色彩</th><th>计费倍率</th><th>生效时间</th><th>客户端可选</th><th>角色 / 模式</th><th>Agent / 配置</th><th>操作</th></tr></thead>
 <tbody>{''.join(node_rows)}</tbody></table></div></section>
 <section><h2>服务概况</h2><div class="metrics">
 <div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
@@ -4396,7 +4553,16 @@ def make_handler(cfg, master_key, public, runtime=None):
             device_action = re.fullmatch(
                 r"/admin/device/([A-Za-z0-9_-]{16,128})/revoke", target.path
             )
-            if target.path not in valid_paths and not account_action and not device_action:
+            node_action = re.fullmatch(
+                r"/admin/node/([a-z0-9][a-z0-9_-]{0,63})/selectable",
+                target.path,
+            )
+            if (
+                target.path not in valid_paths
+                and not account_action
+                and not device_action
+                and not node_action
+            ):
                 self.send_admin_not_found()
                 return True
             token, session = self.admin_session()
@@ -4502,6 +4668,21 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-password-reset"
                     action_target = account_id
+                elif node_action:
+                    node_id = node_action.group(1)
+                    if form.get("selectable") not in {"0", "1"}:
+                        raise ValueError("invalid node selection state")
+                    selectable = form["selectable"] == "1"
+                    node_selectable_set(
+                        cfg["db"], node_id, selectable, timestamp
+                    )
+                    admin_state.set_flash(
+                        token, "success",
+                        "线路已开放给客户端" if selectable else "线路已停止新选择",
+                    )
+                    redirect = "/admin/"
+                    action_name = "node-selectable"
+                    action_target = node_id
                 else:
                     device_id = urllib.parse.unquote(device_action.group(1))
                     account_id = device_revoke(cfg["db"], device_id)
@@ -4532,6 +4713,9 @@ def make_handler(cfg, master_key, public, runtime=None):
                 elif account_action:
                     message = "操作失败：账号不存在或迁移状态已变化"
                     redirect = f"/admin/account/{account_action.group(1)}"
+                elif node_action:
+                    message = "操作失败：请先确认线路健康、退出维护，且默认节点已迁走"
+                    redirect = "/admin/"
                 else:
                     message = "撤销失败：设备不存在"
                     redirect = "/admin/"
@@ -4886,6 +5070,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
 
         def route_v2_post(self):
             routes = {
+                "/api/v2/nodes/config": {"node_id"},
                 "/api/v2/session/upgrade": {
                     "device_id", "platform", "client_version"
                 },
@@ -4914,6 +5099,23 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 and set(data) == expected - {"password"}
             ):
                 self.send_json(400, {"error": "invalid request"})
+                return True
+            if self.path == "/api/v2/nodes/config":
+                try:
+                    self.send_json(
+                        200,
+                        v2_node_config(
+                            cfg["db"], self.bearer(), data["node_id"]
+                        ),
+                    )
+                except NodeUnavailable:
+                    self.send_json(409, {"error": "node_unavailable"})
+                except ActivationError:
+                    self.send_json(401, {"error": "unauthorized"})
+                except ValueError:
+                    self.send_json(400, {"error": "invalid request"})
+                except Exception:
+                    self.send_json(503, {"error": "service unavailable"})
                 return True
             if self.path == "/api/v2/session/upgrade":
                 try:
@@ -4985,6 +5187,16 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                         },
                     )
                 return True
+            if self.path == "/api/v2/nodes":
+                try:
+                    self.send_json(
+                        200, v2_node_directory(cfg["db"], self.bearer())
+                    )
+                except ActivationError:
+                    self.send_json(401, {"error": "unauthorized"})
+                except Exception:
+                    self.send_json(503, {"error": "service unavailable"})
+                return True
             if self.path != "/api/v2/profile":
                 return False
             try:
@@ -5002,6 +5214,9 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 if self.route_internal_post():
                     return
                 with maintenance_lock(cfg["db"], False):
+                    if self.path == "/api/v2/nodes/config":
+                        if self.route_v2_post():
+                            return
                     if self.maintenance_blocks_public_write():
                         return
                     if self.route_admin_post():
@@ -5198,6 +5413,118 @@ def validate_node_config(
     return server_host, sni
 
 
+def node_metadata_set(
+    db_path, node_id, display_name, line_description, accent_token,
+    usage_multiplier_tenths, usage_multiplier_effective_at,
+):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
+    if (
+        not isinstance(display_name, str)
+        or not 1 <= len(display_name) <= 64
+        or not display_name.isprintable()
+        or not isinstance(line_description, str)
+        or len(line_description) > 128
+        or line_description != "" and not line_description.isprintable()
+    ):
+        raise ValueError("invalid node metadata")
+    if (
+        not isinstance(accent_token, str)
+        or accent_token not in {"gold", "blue", "orange"}
+    ):
+        raise ValueError("invalid node accent")
+    if not bounded_int(usage_multiplier_tenths, 1, 1000) or not bounded_int(
+        usage_multiplier_effective_at, 0, MAX_SQLITE_INTEGER
+    ):
+        raise ValueError("invalid node usage multiplier")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                """SELECT usage_multiplier_tenths,
+                          usage_multiplier_effective_at,
+                          usage_multiplier_locked_at
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not row:
+                raise ValueError("node not found")
+            if row["usage_multiplier_locked_at"] is not None and (
+                row["usage_multiplier_tenths"] != usage_multiplier_tenths
+                or row["usage_multiplier_effective_at"]
+                != usage_multiplier_effective_at
+            ):
+                raise ValueError("node usage multiplier is locked")
+            db.execute(
+                """UPDATE nodes
+                      SET display_name = ?, line_description = ?, accent_token = ?,
+                          usage_multiplier_tenths = ?,
+                          usage_multiplier_effective_at = ?
+                    WHERE id = ?""",
+                (
+                    display_name, line_description, accent_token,
+                    usage_multiplier_tenths, usage_multiplier_effective_at,
+                    node_id,
+                ),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_selectable_set(db_path, node_id, selectable, timestamp=None):
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or type(selectable) is not bool
+    ):
+        raise ValueError("invalid node selection state")
+    timestamp = now_ts() if timestamp is None else timestamp
+    if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER):
+        raise ValueError("invalid timestamp")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute(
+                """SELECT id, active, enabled, selectable, config_version,
+                          last_seen_at, health_json
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not row:
+                raise ValueError("node not found")
+            if selectable:
+                candidate = dict(row)
+                candidate["selectable"] = 1
+                availability = node_availability(
+                    candidate, timestamp, maintenance_enabled(db)
+                )
+                if not availability["available"]:
+                    raise ValueError(availability["unavailable_reason"])
+                db.execute(
+                    """UPDATE nodes SET selectable = 1, drain_started_at = NULL
+                         WHERE id = ?""",
+                    (node_id,),
+                )
+            else:
+                if row["active"]:
+                    raise ValueError("default node cannot be closed")
+                db.execute(
+                    """UPDATE nodes
+                          SET selectable = 0,
+                              drain_started_at = CASE
+                                WHEN selectable = 1 THEN ? ELSE drain_started_at END
+                        WHERE id = ?""",
+                    (timestamp, node_id),
+                )
+            db.commit()
+            return selectable
+        except Exception:
+            db.rollback()
+            raise
+
+
 def next_node_config_version(db):
     maximum = db.execute("SELECT COALESCE(MAX(config_version), 0) FROM nodes").fetchone()[0]
     try:
@@ -5307,10 +5634,12 @@ def node_config_set(
         db.execute("BEGIN IMMEDIATE")
         try:
             row = db.execute(
-                "SELECT display_name FROM nodes WHERE id = ?", (node_id,)
+                "SELECT display_name, selectable FROM nodes WHERE id = ?", (node_id,)
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
+            if active is True and not row["selectable"]:
+                raise ValueError("default node must be selectable")
             server_host, sni = validate_node_config(
                 node_id, row["display_name"], server_host, port_start,
                 port_end, sni, priority,
@@ -5329,9 +5658,8 @@ def node_config_set(
             else:
                 sql = """UPDATE nodes SET server_host = ?, port_start = ?, port_end = ?,
                                 sni = ?, priority = ?, active = ?, enabled = 1,
-                                selectable = CASE WHEN ? THEN 1 ELSE selectable END,
                                 config_version = ? WHERE id = ?"""
-                parameters.extend((int(active), int(active)))
+                parameters.append(int(active))
             parameters.extend((version, node_id))
             if db.execute(sql, parameters).rowcount != 1:
                 raise ValueError("node not found")
@@ -5348,14 +5676,18 @@ def node_disable(db_path, node_id):
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            if not db.execute(
-                "SELECT 1 FROM nodes WHERE id = ? AND enabled = 1", (node_id,)
-            ).fetchone():
+            row = db.execute(
+                """SELECT active, selectable FROM nodes
+                     WHERE id = ? AND enabled = 1""",
+                (node_id,),
+            ).fetchone()
+            if not row:
                 raise ValueError("node not found")
+            if row["active"] or row["selectable"]:
+                raise ValueError("node must be inactive and closed")
             version = next_node_config_version(db)
             db.execute(
-                """UPDATE nodes SET enabled = 0, active = 0, selectable = 0,
-                                      config_version = ?
+                """UPDATE nodes SET enabled = 0, config_version = ?
                      WHERE id = ?""",
                 (version, node_id),
             )
@@ -7373,6 +7705,49 @@ def self_test():
             deadline_server.server_close()
             deadline_thread.join()
 
+        admin_node_time = now_ts()
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, line_description, accent_token,
+                        usage_multiplier_tenths, usage_multiplier_effective_at,
+                        server_host, port_start, port_end, sni, priority,
+                        active, enabled, selectable, config_version, key_ref)
+                     VALUES ('admin-node', 'Admin test line', 'Ready for clients',
+                             'blue', 10, 0, 'admin-node.example.test', 17729,
+                             17749, 'admin-node.example.test', 50, 0, 1, 0, 4,
+                             '/run/admin-node.key')"""
+            )
+        try:
+            node_selectable_set(db_path, "admin-node", True, admin_node_time)
+            raise AssertionError("unhealthy node was opened")
+        except ValueError:
+            pass
+        admin_node_agent = {
+            "checked_at": admin_node_time,
+            "mode": "active",
+            "auth_ok": True,
+            "auth_latency_ms": 5,
+            "cache_ok": True,
+            "cache_age_seconds": 0,
+            "cache_config_version": 4,
+            "stats_ok": True,
+            "last_sync_at": admin_node_time,
+            "last_report_at": admin_node_time,
+            "agent_version": "self-test",
+        }
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_status = 'degraded',
+                                    health_json = ? WHERE id = 'admin-node'""",
+                (
+                    admin_node_time,
+                    json.dumps(
+                        {"agent": admin_node_agent}, separators=(",", ":")
+                    ),
+                ),
+            )
+
         public_server = LimitedHTTPServer(
             ("127.0.0.1", 0), make_handler(cfg, master, True)
         )
@@ -7502,12 +7877,58 @@ def self_test():
         overview_text = overview_page.decode("utf-8")
         assert status == 200 and "管理总览" in overview_text and "alice" in overview_text
         assert "account-search" in overview_text and "节点与 Auth" in overview_text
+        assert all(value in overview_text for value in (
+            "Admin test line", "Ready for clients", "1.0×",
+            "/admin/node/admin-node/selectable", "客户端可选",
+        ))
         csrf = re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"', overview_text).group(1)
         action_headers = {
             "Cookie": cookie_pair,
             "Content-Type": "application/x-www-form-urlencoded",
             "Origin": "https://example.com:17748",
         }
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "1"}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        with closing(db_connect(db_path)) as db:
+            assert tuple(db.execute(
+                """SELECT selectable, drain_started_at FROM nodes
+                     WHERE id = 'admin-node'"""
+            ).fetchone()) == (1, None)
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "0"}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        with closing(db_connect(db_path)) as db:
+            drain_started_at = db.execute(
+                "SELECT drain_started_at FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0]
+            assert drain_started_at is not None
+        node_selectable_set(
+            db_path, "admin-node", False, drain_started_at + 10
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT drain_started_at FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == drain_started_at
+        status, headers, _ = public_request(
+            "POST",
+            "/admin/node/test-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "0"}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT selectable FROM nodes WHERE id = 'test-node'"
+            ).fetchone()[0] == 1
         status, _, account_page = public_request(
             "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
         )
@@ -8134,6 +8555,10 @@ def self_test():
         central_device_2 = "central_device_02"
         central_probe = "central_probe_000"
         central_credential_1 = "central-credential-one"
+        central_credential_2 = "central-credential-two"
+        central_directory_session = "central_directory_session_0001"
+        central_expired_session = "central_expired_session_0001"
+        central_setup_time = now_ts()
         with closing(db_connect(central_path)) as db:
             db.execute(
                 "INSERT INTO accounts (id, name, tag, quota_bytes, created_at) "
@@ -8155,7 +8580,20 @@ def self_test():
                 """INSERT INTO devices
                        (id, account_id, platform, credential_hash, activated_at)
                      VALUES (?, 2, 'android', ?, ?)""",
-                (central_device_2, secret_hash("central-credential-two"), now_ts()),
+                (central_device_2, secret_hash(central_credential_2), now_ts()),
+            )
+            db.executemany(
+                "INSERT INTO account_sessions VALUES (?, 1, ?, ?, ?)",
+                (
+                    (
+                        secret_hash(central_directory_session), central_device_1,
+                        central_setup_time, central_setup_time + 86400,
+                    ),
+                    (
+                        secret_hash(central_expired_session), central_device_1,
+                        central_setup_time - 20, central_setup_time - 10,
+                    ),
+                ),
             )
 
         key_dir = os.path.join(tmp, "node-keys")
@@ -8203,7 +8641,7 @@ def self_test():
             ),
             node_register(
                 central_path, key_dir, "node-b", "Node B", "192.0.2.11",
-                17729, 17749, "b.example.test", node_key_b_path, 10, False,
+                17729, 17749, "b.example.test", node_key_b_path, 10, True,
             ),
         ]
         node_versions.append(
@@ -8212,7 +8650,41 @@ def self_test():
                 "b.example.test", 5, True,
             )
         )
+        try:
+            node_disable(central_path, "node-a")
+            raise AssertionError("selectable node was disabled")
+        except ValueError:
+            pass
+        node_selectable_set(central_path, "node-a", False)
+        try:
+            node_selectable_set(central_path, "node-b", False)
+            raise AssertionError("default node was closed")
+        except ValueError:
+            pass
         node_versions.append(node_disable(central_path, "node-a"))
+        node_metadata_set(
+            central_path, "node-a", "Osaka,Japan", "SoftBank 普通线路",
+            "orange", 10, 0,
+        )
+        parsed_metadata = build_parser().parse_args([
+            "node-metadata-set", "node-a", "Osaka,Japan",
+            "SoftBank 普通线路", "orange", "10", "0",
+        ])
+        assert parsed_metadata.usage_multiplier_tenths == 10
+        for invalid_metadata in (
+            ("Bad\nName", "line", "orange", 10, 0),
+            ("Node", "bad\nline", "orange", 10, 0),
+            ("Node", "line", "purple", 10, 0),
+            ("Node", "line", "orange", 0, 0),
+            ("Node", "line", "orange", 10, -1),
+        ):
+            try:
+                node_metadata_set(
+                    central_path, "node-a", *invalid_metadata
+                )
+                raise AssertionError("invalid node metadata was accepted")
+            except ValueError:
+                pass
         assert node_versions == sorted(set(node_versions))
         with closing(db_connect(central_path)) as db:
             assert [row["id"] for row in db.execute(
@@ -8900,16 +9372,21 @@ def self_test():
                 central_path, "node-a", "192.0.2.10", 17729, 17749,
                 "a.example.test", 20, False,
             )
+            try:
+                node_config_set(
+                    central_path, "node-a", "192.0.2.10", 17729, 17749,
+                    "a.example.test", 20, True,
+                )
+                raise AssertionError("closed node became the default")
+            except ValueError:
+                pass
             with closing(db_connect(central_path)) as db:
                 db.execute("UPDATE accounts SET expires_at = NULL WHERE id = 2")
-                db.execute(
-                    """UPDATE nodes
-                          SET usage_multiplier_tenths = 22,
-                              usage_multiplier_effective_at = ?,
-                              usage_multiplier_locked_at = NULL
-                        WHERE id = 'node-b'""",
-                    (multiplier_effective_at,),
-                )
+            node_metadata_set(
+                central_path, "node-b", "Kumpur,Malaysia",
+                "CN2 GIA 高速跨国专线 · 2.2× 用量", "gold", 22,
+                multiplier_effective_at,
+            )
             node_a_instance = "mixed_node_a_0001"
             node_a_traffic = {
                 "sampled_at": mixed_request_time - 5,
@@ -8981,6 +9458,27 @@ def self_test():
             )
             assert retry_after == after_response
             assert_signed(retry_after, retry_after_canonical, 15)
+            for locked_rate, locked_effective in (
+                (23, multiplier_effective_at),
+                (22, multiplier_effective_at + 1),
+            ):
+                try:
+                    node_metadata_set(
+                        central_path, "node-b", "Kumpur,Malaysia",
+                        "CN2 GIA 高速跨国专线 · 2.2× 用量", "gold",
+                        locked_rate, locked_effective,
+                    )
+                    raise AssertionError("locked node rate was changed")
+                except ValueError:
+                    pass
+            node_metadata_set(
+                central_path, "node-a", "Osaka test", "Temporary label",
+                "orange", 10, 0,
+            )
+            node_metadata_set(
+                central_path, "node-a", "Osaka,Japan", "SoftBank 普通线路",
+                "orange", 10, 0,
+            )
 
             period_start, next_period_start = month_bounds(mixed_request_time)
             session_token = "central_session_two_0001"
@@ -9091,6 +9589,260 @@ def self_test():
                     raise AssertionError("exhausted billed account was accepted")
                 except ActivationError:
                     pass
+
+            directory_time = now_ts()
+            with closing(db_connect(central_path)) as db:
+                node_a_version = db.execute(
+                    "SELECT config_version FROM nodes WHERE id = 'node-a'"
+                ).fetchone()[0]
+            node_a_heartbeat = {
+                "checked_at": directory_time,
+                "agent_version": "0.2.0",
+                "mode": "active",
+                "auth": {"ok": True, "latency_ms": 8},
+                "cache": {
+                    "ok": True, "age_seconds": 0,
+                    "config_version": node_a_version,
+                },
+                "stats": {"ok": True},
+                "last_sync_at": directory_time,
+                "last_report_at": directory_time,
+                "connections": {
+                    "observed_at": directory_time,
+                    "devices": {},
+                },
+            }
+            closed_heartbeat, closed_heartbeat_canonical, _ = node_http(
+                "/internal/v1/heartbeat", node_a_heartbeat, 1,
+                instance=node_a_instance, request_time=directory_time,
+                node_id="node-a", node_key=bytes(reversed(range(32))),
+            )
+            assert closed_heartbeat[0] == 200
+            assert_signed(
+                closed_heartbeat, closed_heartbeat_canonical, 1,
+                node_a_instance, "node-a", bytes(reversed(range(32))),
+            )
+            with closing(db_connect(central_path)) as db:
+                closed_node = db.execute(
+                    """SELECT id, active, enabled, selectable, config_version,
+                              last_seen_at, health_json
+                         FROM nodes WHERE id = 'node-a'"""
+                ).fetchone()
+            assert node_availability(
+                closed_node, directory_time, False
+            )["unavailable_reason"] == "closed"
+            available_node = dict(closed_node)
+            available_node["selectable"] = 1
+            assert node_availability(available_node, directory_time, False) == {
+                "available": True,
+                "status": "degraded",
+                "unavailable_reason": None,
+            }
+            assert node_availability(
+                available_node, directory_time, True
+            )["unavailable_reason"] == "maintenance"
+            stale_node = {**available_node, "last_seen_at": directory_time - 46}
+            assert node_availability(
+                stale_node, directory_time, False
+            )["unavailable_reason"] == "stale"
+            base_health = json.loads(available_node["health_json"])
+            for change, reason in (
+                ({"mode": "shadow", "stats_ok": None}, "shadow"),
+                ({"cache_config_version": node_a_version + 1}, "cache_stale"),
+                ({"stats_ok": False}, "stats_unavailable"),
+            ):
+                changed = dict(available_node)
+                changed["health_json"] = json.dumps(
+                    {"agent": {**base_health["agent"], **change}},
+                    separators=(",", ":"),
+                )
+                assert node_availability(
+                    changed, directory_time, False
+                )["unavailable_reason"] == reason
+            down_node = {**available_node, "health_json": "{}"}
+            assert node_availability(
+                down_node, directory_time, False
+            )["unavailable_reason"] == "down"
+
+            node_selectable_set(
+                central_path, "node-a", True, directory_time
+            )
+            authorization = (
+                ("Authorization", f"Bearer {central_directory_session}"),
+            )
+            assert central_http("GET", "/api/v2/nodes")[0] == 401
+            assert central_http(
+                "GET", "/api/v2/nodes",
+                extra_headers=((
+                    "Authorization", f"Bearer {central_expired_session}"
+                ),),
+            )[0] == 401
+            directory_status, _, directory_raw = central_http(
+                "GET", "/api/v2/nodes", extra_headers=authorization
+            )
+            directory = json.loads(directory_raw)
+            assert directory_status == 200
+            assert all(set(item) == {
+                "node_id", "display_name", "line_description", "accent_token",
+                "usage_multiplier_tenths", "default", "selectable",
+                "available", "status", "unavailable_reason",
+            } for item in directory["nodes"])
+            directory_nodes = {
+                item["node_id"]: item for item in directory["nodes"]
+            }
+            assert directory_nodes["node-a"] == {
+                "node_id": "node-a",
+                "display_name": "Osaka,Japan",
+                "line_description": "SoftBank 普通线路",
+                "accent_token": "orange",
+                "usage_multiplier_tenths": 10,
+                "default": False,
+                "selectable": True,
+                "available": True,
+                "status": "degraded",
+                "unavailable_reason": None,
+            }
+            assert directory_nodes["node-b"]["default"] is True
+            assert directory_nodes["node-b"]["available"] is False
+            assert directory_nodes["node-b"]["unavailable_reason"] == "stale"
+            assert all(secret not in directory_raw for secret in (
+                central_credential_1.encode(), b"server_host", b'"sni"',
+                b'"auth"',
+            ))
+
+            status, _, profile_raw = central_http(
+                "GET", "/api/v2/profile", extra_headers=authorization
+            )
+            assert status == 200
+            assert json.loads(profile_raw)["connection"]["node_id"] == "node-b"
+            node_config_body = json.dumps({"node_id": "node-a"}).encode()
+            assert central_http(
+                "POST", "/api/v2/nodes/config", node_config_body
+            )[0] == 401
+            invalid_config_body = json.dumps({
+                "node_id": "node-a", "extra": True,
+            }).encode()
+            assert central_http(
+                "POST", "/api/v2/nodes/config", invalid_config_body,
+                authorization,
+            )[0] == 400
+            unknown_config_body = json.dumps(
+                {"node_id": "unknown-node"}
+            ).encode()
+            status, _, raw = central_http(
+                "POST", "/api/v2/nodes/config", unknown_config_body,
+                authorization,
+            )
+            assert status == 409 and json.loads(raw) == {
+                "error": "node_unavailable"
+            }
+            status, _, config_raw = central_http(
+                "POST", "/api/v2/nodes/config", node_config_body,
+                authorization,
+            )
+            config_result = json.loads(config_raw)
+            assert status == 200 and set(config_result) == {"connection"}
+            assert config_result["connection"] == {
+                "node_id": "node-a",
+                "server": "192.0.2.10:17729-17749",
+                "tls": {"sni": "a.example.test"},
+                "config_version": node_a_version,
+            }
+            assert all(secret not in config_raw for secret in (
+                central_credential_1.encode(), central_credential_2.encode(),
+                b'"auth"',
+            ))
+            with closing(db_connect(central_path)) as db:
+                assert db.execute(
+                    "SELECT last_node_id FROM devices WHERE id = ?",
+                    (central_device_1,),
+                ).fetchone()[0] == "node-a"
+                assert db.execute(
+                    "SELECT last_node_id FROM devices WHERE id = ?",
+                    (central_device_2,),
+                ).fetchone()[0] != "node-a"
+
+            node_selectable_set(
+                central_path, "node-a", False, directory_time + 1
+            )
+            status, _, closed_raw = central_http(
+                "GET", "/api/v2/nodes", extra_headers=authorization
+            )
+            closed_directory = {
+                item["node_id"]: item
+                for item in json.loads(closed_raw)["nodes"]
+            }
+            assert status == 200
+            assert closed_directory["node-a"]["unavailable_reason"] == "closed"
+            status, _, raw = central_http(
+                "POST", "/api/v2/nodes/config", node_config_body,
+                authorization,
+            )
+            assert status == 409 and json.loads(raw) == {
+                "error": "node_unavailable"
+            }
+            node_selectable_set(
+                central_path, "node-a", True, directory_time + 2
+            )
+
+            with closing(db_connect(central_path)) as db:
+                set_meta(db, MAINTENANCE_META, 1)
+            try:
+                status, _, maintenance_raw = central_http(
+                    "GET", "/api/v2/nodes", extra_headers=authorization
+                )
+                maintenance_directory = {
+                    item["node_id"]: item
+                    for item in json.loads(maintenance_raw)["nodes"]
+                }
+                assert status == 200
+                assert maintenance_directory["node-a"][
+                    "unavailable_reason"
+                ] == "maintenance"
+                status, _, raw = central_http(
+                    "POST", "/api/v2/nodes/config", node_config_body,
+                    authorization,
+                )
+                assert status == 409 and json.loads(raw) == {
+                    "error": "node_unavailable"
+                }
+            finally:
+                with closing(db_connect(central_path)) as db:
+                    set_meta(db, MAINTENANCE_META, 0)
+
+            shadow_agent = {
+                **base_health["agent"], "mode": "shadow", "stats_ok": None,
+                "last_report_at": None,
+            }
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    """UPDATE nodes SET health_status = 'degraded', health_json = ?
+                         WHERE id = 'node-a'""",
+                    (json.dumps(
+                        {"agent": shadow_agent}, separators=(",", ":")
+                    ),),
+                )
+            status, _, shadow_raw = central_http(
+                "GET", "/api/v2/nodes", extra_headers=authorization
+            )
+            shadow_directory = {
+                item["node_id"]: item
+                for item in json.loads(shadow_raw)["nodes"]
+            }
+            assert status == 200
+            assert shadow_directory["node-a"]["unavailable_reason"] == "shadow"
+            assert central_http(
+                "POST", "/api/v2/nodes/config", node_config_body,
+                authorization,
+            )[0] == 409
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    """UPDATE nodes SET health_status = 'degraded', health_json = ?
+                         WHERE id = 'node-a'""",
+                    (json.dumps(
+                        {"agent": base_health["agent"]}, separators=(",", ":")
+                    ),),
+                )
         finally:
             central.shutdown()
             central.server_close()
@@ -9176,6 +9928,13 @@ def build_parser():
     active = node_config.add_mutually_exclusive_group()
     active.add_argument("--active", dest="active", action="store_const", const=True)
     active.add_argument("--inactive", dest="active", action="store_const", const=False)
+    node_metadata = sub.add_parser("node-metadata-set")
+    node_metadata.add_argument("node_id")
+    node_metadata.add_argument("display_name")
+    node_metadata.add_argument("line_description")
+    node_metadata.add_argument("accent_token")
+    node_metadata.add_argument("usage_multiplier_tenths", type=int)
+    node_metadata.add_argument("usage_multiplier_effective_at", type=int)
     node_disable_parser = sub.add_parser("node-disable")
     node_disable_parser.add_argument("node_id")
     probe_reset = sub.add_parser("node-probe-reset")
@@ -9268,6 +10027,13 @@ def main():
         node_config_set(
             cfg["db"], args.node_id, args.server_host, args.port_start,
             args.port_end, args.sni, args.priority, args.active,
+        )
+    elif args.command == "node-metadata-set":
+        node_metadata_set(
+            cfg["db"], args.node_id, args.display_name,
+            args.line_description, args.accent_token,
+            args.usage_multiplier_tenths,
+            args.usage_multiplier_effective_at,
         )
     elif args.command == "node-disable":
         node_disable(cfg["db"], args.node_id)
