@@ -69,9 +69,12 @@ require_file() {
 }
 
 cleanup_migration() {
+  if [ "${migration_critical:-0}" -eq 1 ]; then
+    systemctl stop sam-control >/dev/null 2>&1 || true
+  fi
   [ -z "${init_output:-}" ] || rm -f -- "$init_output"
   [ -z "${config_tmp:-}" ] || rm -f -- "$config_tmp"
-  if [ "${central_was_active:-0}" -eq 1 ]; then
+  if [ "${migration_critical:-0}" -eq 1 ]; then
     echo "central upgrade failed; sam-control remains stopped" >&2
   fi
 }
@@ -90,33 +93,69 @@ EOF
   chmod 0700 "$test_root/systemctl"
   export SAM_INSTALL_TEST_LOG=$test_log
   central_was_active=1
+  migration_critical=$central_was_active
   cleanup_message=$(PATH="$test_root:$PATH" cleanup_migration 2>&1)
   [ ! -e "$config_tmp" ] && [ ! -e "$init_output" ] || \
     fail "migration cleanup left temporary files"
-  [ ! -s "$test_log" ] || fail "migration cleanup tried to restart the service"
+  [ "$(cat "$test_log")" = "stop sam-control" ] || \
+    fail "migration cleanup did not force sam-control to stop"
   case "$cleanup_message" in
     *"sam-control remains stopped"*) ;;
     *) fail "migration cleanup did not report fail-stop state" ;;
   esac
-  rm -f -- "$test_root/systemctl" "$test_log"
+  signal_log=$test_root/signal.log
+  if SAM_SIGNAL_TEST_LOG=$signal_log /bin/sh -c '
+    trap "echo cleanup >> \"$SAM_SIGNAL_TEST_LOG\"" EXIT
+    trap "exit 1" HUP INT TERM
+    kill -TERM "$$"
+    echo continued >> "$SAM_SIGNAL_TEST_LOG"
+  '; then
+    fail "termination signal returned success"
+  fi
+  [ "$(cat "$signal_log")" = cleanup ] || \
+    fail "termination signal continued after cleanup"
+  rm -f -- "$test_root/systemctl" "$test_log" "$signal_log"
   rmdir "$test_root"
 
   marker_line() {
     awk -v marker="$1" '$0 == marker { print NR; exit }' \
       "$SOURCE_DIR/install-central.sh"
   }
+  marker_line_after() {
+    awk -v marker="$1" -v after="$2" \
+      'NR > after && $0 == marker { print NR; exit }' \
+      "$SOURCE_DIR/install-central.sh"
+  }
+  validated_self=$(marker_line 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" --self-test')
   prepared=$(marker_line 'config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")')
-  stopped=$(marker_line '  systemctl stop sam-control')
+  validated_db=$(marker_line '  PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null')
+  recorded=$(marker_line 'if [ "$central_unit_exists" -eq 1 ] && systemctl is-active --quiet sam-control; then')
+  critical=$(marker_line 'migration_critical=1')
+  exit_trap=$(marker_line 'trap cleanup_migration EXIT')
+  signal_trap=$(marker_line "trap 'exit 1' HUP INT TERM")
+  stopped=$(marker_line 'if ! systemctl stop sam-control >/dev/null 2>&1; then')
+  confirmed=$(marker_line '  central_state=$(systemctl show -p ActiveState --value sam-control)')
   backed_up=$(marker_line '  /bin/sh "$SOURCE_DIR/backup-control.sh"')
   installed=$(marker_line 'install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root')
   activated=$(marker_line 'mv -f "$config_tmp" "$CONFIG_DIR/config.json"')
   initialized=$(marker_line '  --config "$CONFIG_DIR/config.json" init > "$init_output"')
-  [ -n "$prepared" ] && [ -n "$stopped" ] && [ -n "$backed_up" ] && \
-    [ -n "$installed" ] && [ -n "$activated" ] && [ -n "$initialized" ] || \
-    fail "central upgrade markers are missing"
-  [ "$prepared" -lt "$stopped" ] && [ "$stopped" -lt "$backed_up" ] && \
+  started=$(marker_line '  systemctl start sam-control')
+  active=$(marker_line '  systemctl is-active --quiet sam-control || fail "sam-control did not become active"')
+  ready=$(marker_line_after '  until ss -ltn | grep -Eq "127[.]0[.]0[.]1:$CONTROL_PORT([[:space:]]|$)"; do' "$active")
+  signal_released=$(marker_line 'trap - HUP INT TERM')
+  exit_released=$(marker_line 'trap - EXIT')
+  cleared=$(marker_line 'migration_critical=0')
+  [ "$validated_self" -lt "$prepared" ] && \
+    [ "$prepared" -lt "$validated_db" ] && [ "$validated_db" -lt "$recorded" ] && \
+    [ "$recorded" -lt "$critical" ] && [ "$critical" -lt "$exit_trap" ] && \
+    [ "$exit_trap" -lt "$signal_trap" ] && [ "$signal_trap" -lt "$stopped" ] && \
+    [ "$stopped" -lt "$confirmed" ] && [ "$confirmed" -lt "$backed_up" ] && \
     [ "$backed_up" -lt "$installed" ] && [ "$installed" -lt "$activated" ] && \
-    [ "$activated" -lt "$initialized" ] || \
+    [ "$activated" -lt "$initialized" ] && [ "$initialized" -lt "$started" ] && \
+    [ "$started" -lt "$active" ] && [ "$active" -lt "$ready" ] && \
+    [ "$ready" -lt "$signal_released" ] && \
+    [ "$signal_released" -lt "$exit_released" ] && \
+    [ "$exit_released" -lt "$cleared" ] || \
     fail "central upgrade order is unsafe"
   echo "self-test: OK"
 }
@@ -286,7 +325,8 @@ valid_host "$DOWNLOAD_HOST" || fail "invalid DOWNLOAD_HOST"
 [ "$API_HOST" != "$ADMIN_HOST" ] && [ "$API_HOST" != "$DOWNLOAD_HOST" ] && \
   [ "$ADMIN_HOST" != "$DOWNLOAD_HOST" ] || fail "the three hosts must be distinct"
 
-for file in control.py probe.py backup-control.sh THIRD-PARTY-NOTICES.md \
+for file in control.py probe.py validate-migration.py backup-control.sh \
+  THIRD-PARTY-NOTICES.md \
   static/admin/tabler.min.css static/admin/manrope-latin.woff2 \
   deploy/nginx.conf deploy/sam-control.service deploy/sam-probe.service \
   deploy/sam-probe.timer deploy/sam-control-backup.service \
@@ -353,6 +393,7 @@ install -d -m 0750 -o root -g samutcheck-monitor "$STATUS_CONFIG_DIR"
 
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/control.py" self-test
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/probe.py" self-test
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" --self-test
 
 install_atomic() {
   source=$1
@@ -530,12 +571,37 @@ PY
 chmod 0640 "$config_tmp"
 chown root:"$SERVICE_USER" "$config_tmp"
 
-central_was_active=0
-if systemctl is-active --quiet sam-control; then
-  central_was_active=1
-  systemctl stop sam-control
+if [ -s "$STATE_DIR/control.db" ]; then
+  PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
 fi
-trap cleanup_migration EXIT HUP INT TERM
+
+central_load_state=$(systemctl show -p LoadState --value sam-control 2>/dev/null || true)
+central_unit_exists=0
+case "$central_load_state" in
+  loaded) central_unit_exists=1 ;;
+  not-found)
+    [ ! -e "$APP_DIR/control.py" ] && [ ! -e "$CONFIG_DIR/config.json" ] && \
+      [ ! -e "$STATE_DIR/control.db" ] || fail "sam-control unit is missing"
+    ;;
+  *) fail "cannot determine sam-control unit state" ;;
+esac
+central_was_active=0
+if [ "$central_unit_exists" -eq 1 ] && systemctl is-active --quiet sam-control; then
+  central_was_active=1
+fi
+migration_critical=1
+trap cleanup_migration EXIT
+trap 'exit 1' HUP INT TERM
+if ! systemctl stop sam-control >/dev/null 2>&1; then
+  [ "$central_unit_exists" -eq 0 ] || fail "failed to stop sam-control"
+fi
+if [ "$central_unit_exists" -eq 1 ]; then
+  central_state=$(systemctl show -p ActiveState --value sam-control)
+  case "$central_state" in
+    inactive|failed) ;;
+    *) fail "sam-control did not stop" ;;
+  esac
+fi
 
 if [ -s "$STATE_DIR/control.db" ]; then
   /bin/sh "$SOURCE_DIR/backup-control.sh"
@@ -566,11 +632,20 @@ fi
 rm -f -- "$init_output"
 init_output=
 
-if [ "$central_was_active" -eq 1 ]; then
+if [ "$central_unit_exists" -eq 1 ]; then
   systemctl start sam-control
+  systemctl is-active --quiet sam-control || fail "sam-control did not become active"
+  attempt=0
+  until ss -ltn | grep -Eq "127[.]0[.]0[.]1:$CONTROL_PORT([[:space:]]|$)"; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 10 ] || fail "central control port did not become ready"
+    sleep 1
+  done
 fi
+trap - HUP INT TERM
+trap - EXIT
+migration_critical=0
 central_was_active=0
-trap - EXIT HUP INT TERM
 
 if [ -n "$PROBE_CONFIG_SOURCE" ]; then
   if [ -e "$CONFIG_DIR/probe.json" ]; then
