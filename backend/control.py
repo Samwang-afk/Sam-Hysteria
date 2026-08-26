@@ -248,6 +248,10 @@ class NodeUnavailable(Exception):
     pass
 
 
+class ConnectionsIncomplete(OSError):
+    pass
+
+
 class RequestReadAborted(Exception):
     pass
 
@@ -2663,20 +2667,29 @@ class NodeRuntimeState:
                     for device_id in device_ids:
                         current["devices"].pop(device_id, None)
 
-    def account_hostnames(self, node_id, device_ids, timestamp):
+    def account_hostnames(self, expected_nodes, device_ids, timestamp):
         with self.lock:
-            current = self.connections.get(node_id)
-            if (
-                current is None
-                or current["observed_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS
-                or current["received_at"] < timestamp - NODE_HEARTBEAT_FRESH_SECONDS
-            ):
-                raise OSError("current connections unavailable")
-            hostnames = {
-                hostname
-                for device_id in device_ids
-                for hostname in current["devices"].get(device_id, ())
-            }
+            hostnames = set()
+            for node_id, heartbeat_times in expected_nodes.items():
+                current = self.connections.get(node_id)
+                if current is None or not all(
+                    bounded_int(
+                        value,
+                        timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+                        timestamp + 60,
+                    )
+                    for value in (
+                        *heartbeat_times,
+                        current["observed_at"],
+                        current["received_at"],
+                    )
+                ):
+                    raise ConnectionsIncomplete
+                hostnames.update(
+                    hostname
+                    for device_id in device_ids
+                    for hostname in current["devices"].get(device_id, ())
+                )
         ordered = sorted(hostnames)
         return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
 
@@ -2697,12 +2710,34 @@ def current_account_connections(db_path, cfg, account_id, runtime=None):
         return [], False
     if runtime is not None:
         with closing(db_connect(db_path)) as db:
-            active_node = db.execute(
-                "SELECT id FROM nodes WHERE active = 1 AND enabled = 1"
-            ).fetchone()
-        if not active_node:
-            raise OSError("current connections unavailable")
-        return runtime.account_hostnames(active_node["id"], device_ids, now_ts())
+            rows = list(db.execute(
+                "SELECT id, last_seen_at, health_json FROM nodes WHERE enabled = 1"
+            ))
+        timestamp = now_ts()
+        expected_nodes = {}
+        for row in rows:
+            try:
+                agent = json.loads(row["health_json"] or "{}").get("agent")
+            except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                isinstance(agent, dict)
+                and agent.get("mode") == "active"
+                and bounded_int(
+                    row["last_seen_at"],
+                    timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+                    timestamp + 60,
+                )
+                and bounded_int(
+                    agent.get("checked_at"),
+                    timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+                    timestamp + 60,
+                )
+            ):
+                expected_nodes[row["id"]] = (
+                    row["last_seen_at"], agent["checked_at"]
+                )
+        return runtime.account_hostnames(expected_nodes, device_ids, timestamp)
     with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
         secret = source.read().strip()
     payload = fetch_json(cfg["stats_url"], "/dump/streams", secret)
@@ -3155,21 +3190,29 @@ def validate_heartbeat(data, timestamp):
     ):
         raise ValueError
     if "drain" in data:
-        validate_drain(data["drain"], timestamp, data["stats"]["ok"], checked_at)
+        validate_drain(
+            data["drain"], timestamp, data["stats"]["ok"], checked_at
+        )
     return data
 
 
-def node_health_status(agent, probe, timestamp, config_version=None):
+def agent_health_has_exact_fields(agent):
     required = {
         "checked_at", "mode", "auth_ok", "auth_latency_ms", "cache_ok",
         "cache_age_seconds", "cache_config_version", "stats_ok",
         "last_sync_at", "last_report_at", "agent_version",
     }
     optional = {"applied_auth_revision", "drain"}
+    return (
+        isinstance(agent, dict)
+        and required.issubset(agent)
+        and not set(agent) - required - optional
+    )
+
+
+def node_health_status(agent, probe, timestamp, config_version=None):
     if (
-        not isinstance(agent, dict)
-        or not required.issubset(agent)
-        or set(agent) - required - optional
+        not agent_health_has_exact_fields(agent)
     ):
         return "down"
     if "drain" in agent:
@@ -3295,6 +3338,49 @@ def account_delete_readiness(db, account, timestamp):
             "confirmed_at": confirmed_at,
         })
     return {"ready": ready, "nodes": nodes, "reason": None}
+def node_drain_ready(node, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    try:
+        health = json.loads(node["health_json"] or "{}")
+        agent = health.get("agent")
+        if not agent_health_has_exact_fields(agent):
+            return False
+        drain = agent.get("drain") if isinstance(agent, dict) else None
+        validate_drain(
+            drain, timestamp, agent.get("stats_ok"), agent.get("checked_at")
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        node["active"]
+        or node["selectable"]
+        or not bounded_int(node["drain_started_at"], 0, timestamp + 60)
+        or not bounded_int(
+            node["last_seen_at"],
+            timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+            timestamp + 60,
+        )
+        or agent.get("mode") != "active"
+        or not bounded_int(
+            agent.get("checked_at"),
+            timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+            timestamp + 60,
+        )
+        or agent.get("stats_ok") is not True
+        or not bounded_int(
+            agent.get("last_report_at"), timestamp - 180, timestamp + 60
+        )
+        or drain["ordinary_online_devices"] != 0
+        or drain["pending_events"] != 0
+    ):
+        return False
+    zero_since = drain["ordinary_online_zero_since"]
+    acked_at = drain["last_traffic_sample_acked_at"]
+    return (
+        bounded_int(zero_since, 0, timestamp + 60)
+        and bounded_int(acked_at, 0, timestamp + 60)
+        and acked_at >= max(node["drain_started_at"], zero_since)
+    )
 
 
 def node_availability(node, timestamp, maintenance):
@@ -3430,7 +3516,8 @@ def public_auth_status(db_path, timestamp=None):
         maintenance = maintenance_enabled(db)
         source_digest = migration_source_sha256(db)
         rows = db.execute(
-            """SELECT id, display_name, active, config_version, last_seen_at, health_json
+            """SELECT id, display_name, active, selectable, drain_started_at,
+                      config_version, last_seen_at, health_json
                  FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
         )
         for row in rows:
@@ -3476,6 +3563,8 @@ def public_auth_status(db_path, timestamp=None):
                     "id": row["id"],
                     "name": row["display_name"],
                     "active": bool(row["active"]),
+                    "selectable": bool(row["selectable"]),
+                    "drain_ready": node_drain_ready(row, timestamp),
                     "status": status,
                     "auth_latency_ms": latency,
                     "cache_sync": cache_sync,
@@ -4470,7 +4559,7 @@ def admin_account_page(data, csrf, flash=None):
 {deletion_html}
 <script>(()=>{{const rows=document.getElementById("current-connections"),status=document.getElementById("current-connections-status");
 const draw=items=>{{rows.replaceChildren();if(!items.length){{const row=rows.insertRow(),cell=row.insertCell();cell.className="empty";cell.textContent="当前没有可识别的代理 TCP 域名连接";return}}items.forEach(hostname=>{{const row=rows.insertRow();row.insertCell().textContent=hostname}})}};
-async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});if(!response.ok)throw new Error();const data=await response.json();draw(data.hostnames);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent="当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
+async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});const data=await response.json();if(!response.ok)throw new Error(data.error);draw(data.hostnames);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent=error.message==="connections_incomplete"?"数据不完整，将在 5 秒后重试。":"当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
     return admin_page(
         account["name"],
         "账号详情、近 48 小时流量与近 24 小时域名审计。",
@@ -4955,6 +5044,10 @@ def make_handler(cfg, master_key, public, runtime=None):
                             "updated_at": format_cn_time(now_ts()),
                         },
                         head_only,
+                    )
+                except ConnectionsIncomplete:
+                    self.send_json(
+                        503, {"error": "connections_incomplete"}, head_only
                     )
                 except Exception:
                     self.send_json(
@@ -6229,14 +6322,16 @@ def node_disable(db_path, node_id):
         db.execute("BEGIN IMMEDIATE")
         try:
             row = db.execute(
-                """SELECT active, selectable FROM nodes
+                """SELECT active, selectable, drain_started_at, last_seen_at,
+                          health_json
+                     FROM nodes
                      WHERE id = ? AND enabled = 1""",
                 (node_id,),
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
-            if row["active"] or row["selectable"]:
-                raise ValueError("node must be inactive and closed")
+            if not node_drain_ready(row):
+                raise ValueError("node must be inactive, closed, and drained")
             version = next_node_config_version(db)
             db.execute(
                 """UPDATE nodes SET enabled = 0, required_auth_revision = NULL,
@@ -9193,6 +9288,7 @@ def self_test():
 
         central_path = os.path.join(tmp, "central.db")
         migrate_db(central_path)
+        central_admin_password = ensure_admin_credentials(central_path)
         central_device_1 = "central_device_01"
         central_device_2 = "central_device_02"
         central_probe = "central_probe_000"
@@ -9301,12 +9397,87 @@ def self_test():
             raise AssertionError("selectable node was disabled")
         except ValueError:
             pass
-        node_selectable_set(central_path, "node-a", False)
+        drain_time = now_ts()
+        node_selectable_set(central_path, "node-a", False, drain_time)
         try:
             node_selectable_set(central_path, "node-b", False)
             raise AssertionError("default node was closed")
         except ValueError:
             pass
+        drain = {
+            "ordinary_online_devices": 0,
+            "ordinary_online_zero_since": drain_time,
+            "pending_events": 0,
+            "last_traffic_sample_acked_at": drain_time,
+        }
+        drain_agent = {
+            "checked_at": drain_time,
+            "agent_version": "0.2.0",
+            "mode": "active",
+            "auth_ok": True,
+            "auth_latency_ms": 1,
+            "cache_ok": True,
+            "cache_age_seconds": 0,
+            "cache_config_version": node_versions[-1],
+            "stats_ok": True,
+            "last_sync_at": drain_time,
+            "last_report_at": drain_time,
+            "drain": drain,
+        }
+        ready_node = {
+            "active": 0,
+            "selectable": 0,
+            "drain_started_at": drain_time,
+            "last_seen_at": drain_time,
+            "health_json": json.dumps({"agent": drain_agent}),
+        }
+        assert node_drain_ready(ready_node, drain_time)
+        blocked_drain_nodes = [
+            {**ready_node, "active": 1},
+            {**ready_node, "selectable": 1},
+            {**ready_node, "drain_started_at": None},
+            {**ready_node, "last_seen_at": drain_time - 46},
+            {
+                **ready_node,
+                "health_json": json.dumps({
+                    "agent": {
+                        key: value for key, value in drain_agent.items()
+                        if key != "auth_ok"
+                    }
+                }),
+            },
+        ]
+        for agent_change, drain_change in (
+            ({"mode": "shadow", "stats_ok": None}, {}),
+            ({"checked_at": drain_time - 46}, {}),
+            ({"stats_ok": False}, {
+                "ordinary_online_devices": None,
+                "ordinary_online_zero_since": None,
+            }),
+            ({"last_report_at": drain_time - 181}, {}),
+            ({}, {"ordinary_online_devices": 1,
+                  "ordinary_online_zero_since": None}),
+            ({}, {"pending_events": 1}),
+            ({}, {"ordinary_online_zero_since": drain_time + 1,
+                  "last_traffic_sample_acked_at": drain_time}),
+            ({}, {"last_traffic_sample_acked_at": drain_time - 1}),
+        ):
+            changed_agent = {**drain_agent, **agent_change}
+            changed_agent["drain"] = {**drain, **drain_change}
+            blocked_drain_nodes.append({
+                **ready_node,
+                "health_json": json.dumps({"agent": changed_agent}),
+            })
+        assert all(
+            not node_drain_ready(candidate, drain_time)
+            for candidate in blocked_drain_nodes
+        )
+        with closing(db_connect(central_path)) as db:
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE id = 'node-a'""",
+                (drain_time, ready_node["health_json"]),
+            )
         node_versions.append(node_disable(central_path, "node-a"))
         node_metadata_set(
             central_path, "node-a", "Osaka,Japan", "SoftBank 普通线路",
@@ -9433,6 +9604,7 @@ def self_test():
         def central_http(
             method, path, body=None, extra_headers=(), host=api_host,
             real_ip="198.51.100.9", scheme="https", server=central,
+            content_type="application/json",
         ):
             connection = http.client.HTTPConnection(
                 "127.0.0.1", server.server_port, timeout=2
@@ -9442,7 +9614,7 @@ def self_test():
             connection.putheader("X-Real-IP", real_ip)
             connection.putheader("X-Forwarded-Proto", scheme)
             if body is not None:
-                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Type", content_type)
                 connection.putheader("Content-Length", str(len(body)))
             for name, value in extra_headers:
                 connection.putheader(name, str(value))
@@ -9866,19 +10038,25 @@ def self_test():
                         central_probe: ["probe.example.com"],
                     },
                 },
+                "drain": {
+                    "ordinary_online_devices": 1,
+                    "ordinary_online_zero_since": None,
+                    "pending_events": 0,
+                    "last_traffic_sample_acked_at": heartbeat_time,
+                },
             }
             assert validate_heartbeat(
                 {**heartbeat, "applied_auth_revision": 1}, heartbeat_time + 5
             )["applied_auth_revision"] == 1
-            valid_drain = {
-                "ordinary_online_devices": 1,
-                "ordinary_online_zero_since": None,
-                "pending_events": 0,
-                "last_traffic_sample_acked_at": heartbeat_time,
+            old_heartbeat = {
+                key: value for key, value in heartbeat.items() if key != "drain"
             }
+            assert "drain" not in validate_heartbeat(
+                old_heartbeat, heartbeat_time + 5
+            )
             assert validate_heartbeat(
-                {**heartbeat, "drain": valid_drain}, heartbeat_time + 5
-            )["drain"] == valid_drain
+                heartbeat, heartbeat_time + 5
+            )["drain"] == heartbeat["drain"]
             for invalid_revision in (None, 0, True, MAX_SQLITE_INTEGER + 1):
                 try:
                     validate_heartbeat(
@@ -9886,6 +10064,26 @@ def self_test():
                         heartbeat_time + 5,
                     )
                     raise AssertionError("invalid applied auth revision accepted")
+                except ValueError:
+                    pass
+            for invalid_drain in (
+                {**heartbeat["drain"], "extra": 0},
+                {**heartbeat["drain"], "pending_events": -1},
+                {
+                    **heartbeat["drain"],
+                    "ordinary_online_devices": 0,
+                    "ordinary_online_zero_since": None,
+                },
+                {
+                    **heartbeat["drain"],
+                    "last_traffic_sample_acked_at": heartbeat_time + 1,
+                },
+            ):
+                try:
+                    validate_heartbeat(
+                        {**heartbeat, "drain": invalid_drain}, heartbeat_time + 5
+                    )
+                    raise AssertionError("invalid drain telemetry was accepted")
                 except ValueError:
                     pass
             invalid_shadow = {
@@ -9902,6 +10100,11 @@ def self_test():
             )
             assert heartbeat_response[0] == 200
             assert_signed(heartbeat_response, heartbeat_canonical, 8)
+            with closing(db_connect(central_path)) as db:
+                stored_agent = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])["agent"]
+            assert stored_agent["drain"] == heartbeat["drain"]
             assert current_account_connections(
                 central_path, central_cfg, 1, central.runtime
             ) == (["api.example.com"], False)
@@ -9910,11 +10113,13 @@ def self_test():
             assert status == 200 and public_status["maintenance"] is False
             assert public_status["nodes"][0]["status"] == "degraded"
             assert set(public_status["nodes"][0]) == {
-                "id", "name", "active", "status", "auth_latency_ms",
-                "cache_sync", "checked_at",
+                "id", "name", "active", "selectable", "drain_ready",
+                "status", "auth_latency_ms", "cache_sync", "checked_at",
             }
             assert public_status["nodes"][0]["id"] == "node-b"
             assert public_status["nodes"][0]["active"] is True
+            assert public_status["nodes"][0]["selectable"] is True
+            assert public_status["nodes"][0]["drain_ready"] is False
             assert central_device_1.encode() not in raw and b"server_host" not in raw
             assert record_probe_status(
                 central_path, "node-b", "ok", heartbeat_time
@@ -9952,6 +10157,12 @@ def self_test():
                 "connections": None,
                 "last_sync_at": unavailable_time,
                 "last_report_at": unavailable_time,
+                "drain": {
+                    "ordinary_online_devices": None,
+                    "ordinary_online_zero_since": None,
+                    "pending_events": 0,
+                    "last_traffic_sample_acked_at": heartbeat_time,
+                },
             }
             assert node_http(
                 "/internal/v1/heartbeat", unavailable_heartbeat, 9
@@ -9980,7 +10191,9 @@ def self_test():
             ) == ([], False)
             try:
                 central.runtime.account_hostnames(
-                    "node-b", {central_device_1}, now_ts() + 60
+                    {"node-b": (empty_time, empty_time)},
+                    {central_device_1},
+                    now_ts() + 60,
                 )
                 raise AssertionError("stale current connections accepted")
             except OSError:
@@ -10295,7 +10508,7 @@ def self_test():
                 "applied_auth_revision": 1,
                 "connections": {
                     "observed_at": directory_time,
-                    "devices": {},
+                    "devices": {central_device_1: ["a.example"]},
                 },
             }
             closed_heartbeat, closed_heartbeat_canonical, _ = node_http(
@@ -10308,7 +10521,82 @@ def self_test():
                 closed_heartbeat, closed_heartbeat_canonical, 1,
                 node_a_instance, "node-a", bytes(reversed(range(32))),
             )
+            node_b_merge_heartbeat = {
+                **heartbeat,
+                "checked_at": directory_time,
+                "last_sync_at": directory_time,
+                "last_report_at": directory_time,
+                "connections": {
+                    "observed_at": directory_time,
+                    "devices": {central_device_1: ["b.example"]},
+                },
+                "drain": {
+                    "ordinary_online_devices": 1,
+                    "ordinary_online_zero_since": None,
+                    "pending_events": 0,
+                    "last_traffic_sample_acked_at": directory_time,
+                },
+            }
+            assert node_http(
+                "/internal/v1/heartbeat", node_b_merge_heartbeat, 17,
+                request_time=directory_time,
+            )[0][0] == 200
+            assert current_account_connections(
+                central_path, central_cfg, 1, central.runtime
+            ) == (["a.example", "b.example"], False)
+            central_login = urllib.parse.urlencode({
+                "username": ADMIN_USERNAME,
+                "password": central_admin_password,
+            }).encode()
+            status, headers, _ = central_http(
+                "POST", "/admin/login", central_login,
+                extra_headers=(("Origin", f"https://{admin_host}"),),
+                host=admin_host,
+                content_type="application/x-www-form-urlencoded",
+            )
+            assert status == 303
+            central_admin_cookie = headers["set-cookie"].split(";", 1)[0]
+            admin_headers = (("Cookie", central_admin_cookie),)
+            status, _, admin_account_body = central_http(
+                "GET", "/admin/account/1", extra_headers=admin_headers,
+                host=admin_host,
+            )
+            assert status == 200 and "数据不完整".encode() in admin_account_body
+            status, _, merged_body = central_http(
+                "GET", "/admin/account/1/connections",
+                extra_headers=admin_headers, host=admin_host,
+            )
+            assert status == 200 and json.loads(merged_body)["hostnames"] == [
+                "a.example", "b.example",
+            ]
+            central.runtime.clear_connections("node-a", directory_time, 1)
+            try:
+                current_account_connections(
+                    central_path, central_cfg, 1, central.runtime
+                )
+                raise AssertionError("missing node snapshot was shown as complete")
+            except ConnectionsIncomplete:
+                pass
+            status, _, incomplete_body = central_http(
+                "GET", "/admin/account/1/connections",
+                extra_headers=admin_headers, host=admin_host,
+            )
+            assert status == 503 and json.loads(incomplete_body) == {
+                "error": "connections_incomplete"
+            }
             with closing(db_connect(central_path)) as db:
+                node_b_health = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])
+                node_b_health["agent"]["checked_at"] = directory_time - 60
+                db.execute(
+                    "UPDATE nodes SET last_seen_at = ?, health_json = ? "
+                    "WHERE id = 'node-b'",
+                    (
+                        directory_time - 60,
+                        json.dumps(node_b_health, separators=(",", ":")),
+                    ),
+                )
                 closed_node = db.execute(
                     """SELECT id, active, enabled, selectable, config_version,
                               last_seen_at, health_json, required_auth_revision

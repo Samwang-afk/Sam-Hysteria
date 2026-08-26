@@ -1635,8 +1635,13 @@ if (
 ):
     raise SystemExit("central maintenance gate is closed")
 nodes = [item for item in central["nodes"] if isinstance(item, dict) and item.get("id") == node_id]
-if len(nodes) != 1 or nodes[0].get("active") is not False:
-    raise SystemExit("central node must be inactive during Auth transition")
+if (
+    len(nodes) != 1
+    or nodes[0].get("active") is not False
+    or nodes[0].get("selectable") is not False
+    or nodes[0].get("drain_ready") is not True
+):
+    raise SystemExit("central node must be inactive, closed, and drained during Auth transition")
 if operation == "rollback":
     raise SystemExit(0)
 if nodes[0].get("cache_sync") != "ok":
