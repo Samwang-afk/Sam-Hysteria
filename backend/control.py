@@ -3778,7 +3778,8 @@ def make_handler(cfg, master_key, public, runtime=None):
             path = os.path.join(asset_dir, filename)
             with open(path, "rb") as source:
                 body = source.read()
-            if hashlib.sha256(body).hexdigest() != expected_hash:
+            hash_body = body.replace(b"\r\n", b"\n") if content_type.startswith("text/") else body
+            if hashlib.sha256(hash_body).hexdigest() != expected_hash:
                 raise ValueError(f"administrator asset checksum mismatch: {filename}")
             admin_assets[route] = (body, content_type)
     artifacts = {} if central else {
