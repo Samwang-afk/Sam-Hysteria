@@ -5364,8 +5364,8 @@ def make_handler(cfg, master_key, public, runtime=None):
                 return
             file_prefix = "/files" if central else "/download"
             windows_url = (
-                "/files/Sam-Hysteria2-Windows-0.2.0-x64-setup.exe" if central else
-                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/clients-v0.2.0/Sam-Hysteria2-Windows-0.2.0-x64-setup.exe"
+                "/files/Sam-Hysteria2-Windows-0.2.1-x64-setup.exe" if central else
+                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/clients-v0.2.1/Sam-Hysteria2-Windows-0.2.1-x64-setup.exe"
             )
             macos_url = (
                 "/files/Sam-Hysteria2-macOS-0.1.2-universal.dmg" if central else
@@ -5384,7 +5384,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <a class="download" href="{file_prefix}/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 0.2.0，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 0.2.1，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
@@ -9163,7 +9163,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.2.0-x64-setup.exe" in page
+            assert "Sam-Hysteria2-Windows-0.2.1-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
