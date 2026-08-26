@@ -16,7 +16,7 @@ use std::{
 };
 use std::{
     fs,
-    net::{IpAddr, TcpListener},
+    net::{IpAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -758,6 +758,24 @@ fn parse_server_endpoint(value: &str) -> Result<(String, String), String> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_server_ip(server: &str) -> Result<IpAddr, String> {
+    if let Ok(address) = server.parse() {
+        return Ok(address);
+    }
+    let mut fallback = None;
+    for address in (server, 0)
+        .to_socket_addrs()
+        .map_err(|_| "无法解析节点地址，请检查 DNS")?
+    {
+        if address.ip().is_ipv4() {
+            return Ok(address.ip());
+        }
+        fallback = Some(address.ip());
+    }
+    fallback.ok_or_else(|| "无法解析节点地址，请检查 DNS".into())
+}
+
 fn merge_v2(
     current: Option<&Session>,
     local_auth: &str,
@@ -995,6 +1013,8 @@ fn make_config(
     geoip: &Path,
 ) -> Result<Value, String> {
     let (server, server_ports) = parse_server_endpoint(&session.connection.server)?;
+    #[cfg(target_os = "windows")]
+    let server = resolve_server_ip(&server)?;
     Ok(json!({
         "log": {"level": "warn", "output": ""},
         "dns": {
@@ -1033,15 +1053,18 @@ fn make_config(
 }
 
 #[cfg(target_os = "windows")]
-fn make_inbounds(_proxy_port: u16, server: &str) -> Value {
-    let mut inbound = json!({"type": "tun", "tag": "tun-in", "interface_name": "SamHysteria", "address": ["172.19.0.1/30"], "mtu": 1400, "auto_route": true, "strict_route": true, "stack": "system"});
-    if let Ok(address) = server.parse::<IpAddr>() {
-        inbound["route_exclude_address"] = json!([format!(
-            "{address}/{}",
-            if address.is_ipv4() { 32 } else { 128 }
-        )]);
-    }
-    json!([inbound])
+fn make_inbounds(_proxy_port: u16, server: &IpAddr) -> Value {
+    json!([{
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": "SamHysteria",
+        "address": ["172.19.0.1/30"],
+        "mtu": 1400,
+        "auto_route": true,
+        "strict_route": true,
+        "route_exclude_address": [format!("{server}/{}", if server.is_ipv4() { 32 } else { 128 })],
+        "stack": "system"
+    }])
 }
 
 #[cfg(target_os = "macos")]
@@ -2660,6 +2683,27 @@ mod tests {
             .unwrap()["experimental"]["clash_api"]["default_mode"],
             "Global"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn hostname_node_is_excluded_from_the_tun_route() {
+        let mut session = test_session("secret");
+        session.connection.server = "localhost:17729-17749".into();
+        let config = make_config(
+            &session,
+            "rule",
+            19090,
+            19091,
+            "api-secret",
+            Path::new("geosite-cn.srs"),
+            Path::new("geoip-cn.srs"),
+        )
+        .unwrap();
+        assert!(!config["inbounds"][0]["route_exclude_address"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
