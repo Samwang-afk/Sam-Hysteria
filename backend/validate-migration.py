@@ -25,13 +25,19 @@ ADMIN_STEPUP = {"admin_stepup_salt", "admin_stepup_hash"}
 EXPECTED_USAGE_MONTHLY_COLUMNS = {
     "account_id", "period_start", "tx", "rx", "charged_decibytes",
 }
+EXPECTED_ACCOUNT_COLUMNS = {
+    "id", "name", "tag", "quota_bytes", "enabled", "created_at",
+    "expires_at", "bonus_period_start", "bonus_bytes", "password_salt",
+    "password_hash", "password_set_at", "account_uid", "disabled_at",
+    "disabled_revision",
+}
 EXPECTED_NODE_COLUMNS = {
     "id", "display_name", "server_host", "port_start", "port_end", "sni",
     "priority", "active", "enabled", "selectable", "line_description",
     "accent_token", "usage_multiplier_tenths", "usage_multiplier_effective_at",
     "usage_multiplier_locked_at", "drain_started_at", "config_version",
     "key_ref", "probe_credential_hash", "probe_device_id", "last_seen_at",
-    "health_status", "health_json",
+    "health_status", "health_json", "required_auth_revision",
 }
 EXPECTED_NODE_STATE_TRIGGERS = {
     "nodes_valid_state_insert", "nodes_valid_state_update",
@@ -151,6 +157,24 @@ def validate_admin_meta(values, required):
     if "admin_nfc_hash" in values:
         decode_record(values["admin_nfc_hash"], 32)
     return bool(primary)
+
+
+def validate_auth_revision(values):
+    value = values.get("auth_revision")
+    valid = (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+        and not value.startswith("0")
+        and len(value) <= len(str(control.MAX_SQLITE_INTEGER))
+    )
+    require(valid, "invalid authentication revision metadata")
+    revision = int(value)
+    require(
+        str(revision) == value and 1 <= revision <= control.MAX_SQLITE_INTEGER,
+        "invalid authentication revision metadata",
+    )
+    return revision
 
 
 def check_integrity(db, stage):
@@ -274,6 +298,10 @@ def verify_quota_policy(db):
 
 def verify_metered_schema(db, backfilled_usage, migrated_selectable):
     require(
+        set(table_columns(db, "accounts")) == EXPECTED_ACCOUNT_COLUMNS,
+        "accounts schema is not current",
+    )
+    require(
         set(table_columns(db, "usage_monthly"))
         == EXPECTED_USAGE_MONTHLY_COLUMNS,
         "usage_monthly schema is not current",
@@ -281,6 +309,61 @@ def verify_metered_schema(db, backfilled_usage, migrated_selectable):
     require(
         set(table_columns(db, "nodes")) == EXPECTED_NODE_COLUMNS,
         "nodes schema is not current",
+    )
+    uid_index = next(
+        (
+            row
+            for row in db.execute("PRAGMA index_list(accounts)")
+            if row[1] == "accounts_account_uid"
+        ),
+        None,
+    )
+    require(
+        uid_index is not None and uid_index[2] == 1 and uid_index[4] == 0,
+        "account UID unique index is missing",
+    )
+    require(
+        [row[2] for row in db.execute("PRAGMA index_info(accounts_account_uid)")]
+        == ["account_uid"],
+        "account UID unique index is invalid",
+    )
+    require(
+        not db.execute(
+            """SELECT 1 FROM accounts
+                 WHERE typeof(account_uid) != 'text' OR account_uid = '' LIMIT 1"""
+        ).fetchone(),
+        "account UID is missing",
+    )
+    revision = validate_auth_revision(meta_rows(db))
+    require(
+        not db.execute(
+            """SELECT 1 FROM accounts
+                 WHERE enabled NOT IN (0, 1)
+                    OR (enabled = 1 AND (
+                      disabled_at IS NOT NULL OR disabled_revision IS NOT NULL
+                    ))
+                    OR (enabled = 0 AND (
+                      typeof(disabled_at) != 'integer' OR disabled_at < 0
+                      OR typeof(disabled_revision) != 'integer'
+                      OR disabled_revision < 1 OR disabled_revision > ?
+                    ))
+                 LIMIT 1""",
+            (revision,),
+        ).fetchone(),
+        "account disabled state is invalid",
+    )
+    require(
+        not db.execute(
+            """SELECT 1 FROM nodes
+                 WHERE required_auth_revision IS NOT NULL AND (
+                   typeof(required_auth_revision) != 'integer'
+                   OR required_auth_revision < 1 OR required_auth_revision > ?
+                   OR enabled != 1 OR active != 0 OR selectable != 0
+                 )
+                 LIMIT 1""",
+            (revision,),
+        ).fetchone(),
+        "node required authentication revision is invalid",
     )
     triggers = {
         row[0]
@@ -315,6 +398,8 @@ def verify_metered_schema(db, backfilled_usage, migrated_selectable):
         "invalid node state exists",
     )
     return {
+        "account_uids": count_rows(db, "accounts"),
+        "auth_revision": revision,
         "charged_rows": count_rows(db, "usage_monthly"),
         "active_selectable": db.execute(
             "SELECT count(*) FROM nodes WHERE active = 1 AND selectable = 1"
@@ -464,8 +549,8 @@ def self_test():
                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
             )
             db.executemany(
-                "INSERT INTO accounts VALUES (?, ?, ?, ?, 1, 1, NULL, NULL, 0)",
-                ((1, "sammod", "6738", 1), (2, "alice", "0001", 2)),
+                "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, 1, NULL, NULL, 0)",
+                ((1, "sammod", "6738", 1, 1), (2, "alice", "0001", 2, 0)),
             )
             db.execute("INSERT INTO devices VALUES ('device-1', 2, 'android', ?, 1, 1, 2)",
                        (bytes([1]) * 32,))
@@ -512,12 +597,102 @@ def self_test():
         }
         assert result["quota_policy"] == {"owner": 1, "others": 1, "unused_codes": 1}
         assert result["metered_schema"] == {
+            "account_uids": 2,
+            "auth_revision": 2,
             "charged_rows": 1,
             "active_selectable": 1,
             "inactive_unselectable": 1,
             "triggers": ["nodes_valid_state_insert", "nodes_valid_state_update"],
         }
         assert result["idempotent"] is True
+        current_path = os.path.join(temporary, "current.db")
+        assert control.init_db(current_path) is not None
+        with closing(sqlite3.connect(current_path)) as db:
+            db.executemany(
+                """INSERT INTO accounts
+                          (id, name, tag, quota_bytes, enabled, created_at,
+                           account_uid, disabled_at, disabled_revision)
+                     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+                (
+                    (
+                        1, "sammod", "6738", control.OWNER_QUOTA_BYTES, 1,
+                        "0" * 32, None, None,
+                    ),
+                    (
+                        2, "alice", "0001", control.DEFAULT_QUOTA_BYTES, 0,
+                        "1" * 32, 1, 1,
+                    ),
+                ),
+            )
+            db.commit()
+        current_result = validate(current_path)
+        assert current_result["metered_schema"] == {
+            "account_uids": 2,
+            "auth_revision": 1,
+            "charged_rows": 0,
+            "active_selectable": 0,
+            "inactive_unselectable": 0,
+            "triggers": ["nodes_valid_state_insert", "nodes_valid_state_update"],
+        }
+        assert current_result["idempotent"] is True
+        for invalid in (None, "", "0", "01", "-1", "1.0",
+                        str(control.MAX_SQLITE_INTEGER + 1)):
+            try:
+                validate_auth_revision({"auth_revision": invalid})
+                raise AssertionError("invalid authentication revision accepted")
+            except ValidationError:
+                pass
+        unknown_path = os.path.join(temporary, "unknown-column.db")
+        with closing(sqlite3.connect(path)) as source, closing(
+            sqlite3.connect(unknown_path)
+        ) as target:
+            source.backup(target)
+            target.execute("ALTER TABLE accounts ADD COLUMN unexpected TEXT")
+            target.commit()
+        try:
+            validate(unknown_path)
+            raise AssertionError("unknown account column accepted")
+        except ValidationError as error:
+            assert str(error) == "accounts schema is not current"
+
+        bad_index_path = os.path.join(temporary, "bad-index.db")
+        with closing(sqlite3.connect(current_path)) as source, closing(
+            sqlite3.connect(bad_index_path)
+        ) as target:
+            source.backup(target)
+            target.execute("DROP INDEX accounts_account_uid")
+            target.execute(
+                "CREATE UNIQUE INDEX accounts_account_uid ON accounts(tag)"
+            )
+            target.commit()
+        try:
+            validate(bad_index_path)
+            raise AssertionError("invalid account UID index accepted")
+        except sqlite3.IntegrityError as error:
+            assert str(error) == "invalid account UID index"
+
+        bad_node_path = os.path.join(temporary, "bad-node-stage.db")
+        with closing(sqlite3.connect(current_path)) as source, closing(
+            sqlite3.connect(bad_node_path)
+        ) as target:
+            source.backup(target)
+            target.execute("DROP TRIGGER nodes_valid_state_insert")
+            target.execute("DROP TRIGGER nodes_valid_state_update")
+            target.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, selectable, config_version,
+                        key_ref, required_auth_revision)
+                     VALUES ('bad-stage', 'Bad stage', '192.0.2.50', 17729,
+                             17749, 'bad.example.test', 1, 0, 0, 0, 1,
+                             '/tmp/bad-stage.key', 1)"""
+            )
+            target.commit()
+        try:
+            validate(bad_node_path)
+            raise AssertionError("invalid node authentication stage accepted")
+        except sqlite3.IntegrityError as error:
+            assert str(error) == "invalid auth revision state"
     print("self-test: OK")
 
 

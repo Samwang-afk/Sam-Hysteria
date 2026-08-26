@@ -84,14 +84,18 @@ LEGACY_STATS_HYSTERIA_IDENTITY_META = "legacy_stats_hysteria_identity_v1"
 HYSTERIA_SERVICE = "hysteria-server.service"
 MAINTENANCE_META = "maintenance_mode_v1"
 MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
+AUTH_REVISION_META = "auth_revision"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
   tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
+  account_uid TEXT NOT NULL,
   quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at INTEGER NOT NULL,
+  disabled_at INTEGER,
+  disabled_revision INTEGER,
   expires_at INTEGER,
   bonus_period_start INTEGER,
   bonus_bytes INTEGER NOT NULL DEFAULT 0 CHECK (bonus_bytes >= 0),
@@ -128,6 +132,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   health_status TEXT NOT NULL DEFAULT 'unknown'
     CHECK (health_status IN ('unknown', 'ok', 'degraded', 'down')),
   health_json TEXT,
+  required_auth_revision INTEGER,
   CHECK (active <= enabled),
   CHECK (selectable <= enabled),
   CHECK (active <= selectable),
@@ -268,6 +273,35 @@ def set_meta(db, key, value):
     )
 
 
+def auth_revision(db):
+    raw = meta_value(db, AUTH_REVISION_META)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise sqlite3.IntegrityError("invalid auth revision") from None
+    if str(value) != raw or not 1 <= value <= MAX_SQLITE_INTEGER:
+        raise sqlite3.IntegrityError("invalid auth revision")
+    return value
+
+
+def next_auth_revision(db):
+    value = auth_revision(db)
+    if value == MAX_SQLITE_INTEGER:
+        raise sqlite3.IntegrityError("auth revision exhausted")
+    value += 1
+    set_meta(db, AUTH_REVISION_META, value)
+    return value
+
+
+def new_account_uid(db):
+    while True:
+        value = secrets.token_hex(16)
+        if not db.execute(
+            "SELECT 1 FROM accounts WHERE account_uid = ?", (value,)
+        ).fetchone():
+            return value
+
+
 def maintenance_enabled(db):
     value = meta_value(db, MAINTENANCE_META)
     if value not in {None, "0", "1"}:
@@ -392,6 +426,11 @@ def apply_current_schema(db):
         "password_salt": "ALTER TABLE accounts ADD COLUMN password_salt BLOB",
         "password_hash": "ALTER TABLE accounts ADD COLUMN password_hash BLOB",
         "password_set_at": "ALTER TABLE accounts ADD COLUMN password_set_at INTEGER",
+        "account_uid": "ALTER TABLE accounts ADD COLUMN account_uid TEXT",
+        "disabled_at": "ALTER TABLE accounts ADD COLUMN disabled_at INTEGER",
+        "disabled_revision": (
+            "ALTER TABLE accounts ADD COLUMN disabled_revision INTEGER"
+        ),
     }
     for name, statement in additions.items():
         if name not in account_columns:
@@ -432,16 +471,96 @@ def apply_current_schema(db):
             "ALTER TABLE nodes ADD COLUMN usage_multiplier_locked_at INTEGER"
         ),
         "drain_started_at": "ALTER TABLE nodes ADD COLUMN drain_started_at INTEGER",
+        "required_auth_revision": (
+            "ALTER TABLE nodes ADD COLUMN required_auth_revision INTEGER"
+        ),
     }
     for name, statement in node_additions.items():
         if name not in node_columns:
             db.execute(statement)
     db.execute("UPDATE nodes SET selectable = 1 WHERE active = 1")
-    for suffix, operation in (("insert", "INSERT"), ("update", "UPDATE")):
+    for row in db.execute(
+        "SELECT id FROM accounts WHERE account_uid IS NULL OR account_uid = ''"
+    ):
         db.execute(
-            f"""CREATE TRIGGER IF NOT EXISTS nodes_valid_state_{suffix}
+            "UPDATE accounts SET account_uid = ? WHERE id = ?",
+            (new_account_uid(db), row["id"]),
+        )
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS accounts_account_uid ON accounts(account_uid)"
+    )
+    uid_index = next(
+        (
+            row for row in db.execute("PRAGMA index_list(accounts)")
+            if row["name"] == "accounts_account_uid"
+        ),
+        None,
+    )
+    if (
+        uid_index is None
+        or uid_index["unique"] != 1
+        or uid_index["partial"] != 0
+        or [row["name"] for row in db.execute(
+            "PRAGMA index_info(accounts_account_uid)"
+        )] != ["account_uid"]
+    ):
+        raise sqlite3.IntegrityError("invalid account UID index")
+    current_revision = meta_value(db, AUTH_REVISION_META)
+    if current_revision is None:
+        set_meta(db, AUTH_REVISION_META, 1)
+    else:
+        auth_revision(db)
+    db.execute(
+        "UPDATE accounts SET disabled_at = NULL, disabled_revision = NULL WHERE enabled = 1"
+    )
+    legacy_disabled = db.execute(
+        """SELECT 1 FROM accounts
+             WHERE enabled = 0
+               AND (disabled_at IS NULL OR disabled_revision IS NULL)
+             LIMIT 1"""
+    ).fetchone()
+    if legacy_disabled:
+        revision = next_auth_revision(db)
+        timestamp = now_ts()
+        db.execute(
+            """UPDATE accounts SET disabled_at = ?, disabled_revision = ?
+                 WHERE enabled = 0
+                   AND (disabled_at IS NULL OR disabled_revision IS NULL)""",
+            (timestamp, revision),
+        )
+    current_revision = auth_revision(db)
+    if db.execute(
+        """SELECT 1 FROM accounts
+             WHERE enabled = 0 AND (
+               typeof(disabled_at) != 'integer' OR disabled_at < 0 OR
+               typeof(disabled_revision) != 'integer' OR
+               disabled_revision < 1 OR disabled_revision > ?
+             ) LIMIT 1""",
+        (current_revision,),
+    ).fetchone() or db.execute(
+        """SELECT 1 FROM nodes
+             WHERE required_auth_revision IS NOT NULL AND (
+               typeof(required_auth_revision) != 'integer' OR
+               required_auth_revision < 1 OR required_auth_revision > ? OR
+               enabled != 1 OR active != 0 OR selectable != 0
+             ) LIMIT 1""",
+        (current_revision,),
+    ).fetchone():
+        raise sqlite3.IntegrityError("invalid auth revision state")
+    for suffix, operation in (("insert", "INSERT"), ("update", "UPDATE")):
+        db.execute(f"DROP TRIGGER IF EXISTS nodes_valid_state_{suffix}")
+        reenable_guard = (
+            " OR (OLD.enabled = 0 AND NEW.enabled = 1 "
+            "AND NEW.required_auth_revision IS NULL)"
+            if operation == "UPDATE" else ""
+        )
+        db.execute(
+            f"""CREATE TRIGGER nodes_valid_state_{suffix}
                 BEFORE {operation} ON nodes
                 WHEN NEW.selectable > NEW.enabled OR NEW.active > NEW.selectable
+                  OR (NEW.required_auth_revision IS NOT NULL
+                      AND (NEW.enabled = 0 OR NEW.active = 1 OR NEW.selectable = 1))
+                  {reenable_guard}
                 BEGIN
                   SELECT RAISE(ABORT, 'invalid node state');
                 END"""
@@ -1080,6 +1199,11 @@ def month_bounds(timestamp):
     return timezone_month_bounds(timestamp, BEIJING_TZ)
 
 
+def hourly_keep_from(timestamp):
+    current_hour = timestamp - timestamp % 3600
+    return current_hour - 47 * 3600
+
+
 def migrate_billing_timezone_utc8(db_path, timestamp=None):
     db = db_connect(db_path)
     try:
@@ -1263,9 +1387,10 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
             tag = allocate_tag(db)
             account_id = db.execute(
                 """INSERT INTO accounts
-                       (name, tag, quota_bytes, enabled, created_at, expires_at)
-                     VALUES (?, ?, ?, 1, ?, ?)""",
-                (account_name, tag, row["quota_bytes"], timestamp,
+                       (name, tag, account_uid, quota_bytes, enabled,
+                        created_at, expires_at)
+                     VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
                  timestamp + ACCOUNT_TERM_SECONDS),
             ).lastrowid
             db.execute(
@@ -1729,16 +1854,25 @@ def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
     try:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            "SELECT id FROM accounts WHERE name = ? ORDER BY id LIMIT 1", (name,)
+            "SELECT id, enabled FROM accounts WHERE name = ? ORDER BY id LIMIT 1",
+            (name,),
         ).fetchone()
         if row:
-            db.execute("UPDATE accounts SET enabled = 1 WHERE id = ?", (row["id"],))
+            if not row["enabled"]:
+                next_auth_revision(db)
+                db.execute(
+                    """UPDATE accounts
+                          SET enabled = 1, disabled_at = NULL,
+                              disabled_revision = NULL
+                        WHERE id = ?""",
+                    (row["id"],),
+                )
         else:
             db.execute(
                 """INSERT INTO accounts
-                       (name, tag, quota_bytes, enabled, created_at)
-                     VALUES (?, ?, ?, 1, ?)""",
-                (name, allocate_tag(db), quota_bytes, timestamp),
+                       (name, tag, account_uid, quota_bytes, enabled, created_at)
+                     VALUES (?, ?, ?, ?, 1, ?)""",
+                (name, allocate_tag(db), new_account_uid(db), quota_bytes, timestamp),
             )
         db.commit()
     except Exception:
@@ -1748,12 +1882,116 @@ def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
         db.close()
 
 
-def account_disable(db_path, name):
+def account_disable(db_path, name, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER):
+        raise ValueError("invalid timestamp")
     with closing(db_connect(db_path)) as db:
-        rows = list(db.execute("SELECT id FROM accounts WHERE name = ? AND enabled = 1", (name,)))
-        if len(rows) != 1:
-            raise ValueError("account not found")
-        db.execute("UPDATE accounts SET enabled = 0 WHERE id = ?", (rows[0]["id"],))
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            rows = list(db.execute(
+                "SELECT id FROM accounts WHERE name = ? AND enabled = 1", (name,)
+            ))
+            if len(rows) != 1:
+                raise ValueError("account not found")
+            revision = next_auth_revision(db)
+            db.execute(
+                """UPDATE accounts
+                      SET enabled = 0, disabled_at = ?, disabled_revision = ?
+                    WHERE id = ?""",
+                (timestamp, revision, rows[0]["id"]),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+
+def account_delete(db_path, account_id, account_uid, runtime=None, timestamp=None):
+    if (
+        not bounded_int(account_id, 1, MAX_SQLITE_INTEGER)
+        or not isinstance(account_uid, str)
+        or not 1 <= len(account_uid) <= 128
+        or timestamp is not None
+        and not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER)
+    ):
+        raise ValueError("account cannot be deleted")
+    try:
+        submitted_uid = hashlib.sha256(account_uid.encode("utf-8")).digest()
+    except UnicodeError:
+        raise ValueError("account cannot be deleted") from None
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            timestamp = now_ts() if timestamp is None else timestamp
+            account = db.execute(
+                """SELECT id, enabled, disabled_revision, account_uid
+                     FROM accounts WHERE id = ?""",
+                (account_id,),
+            ).fetchone()
+            if (
+                not account
+                or not isinstance(account["account_uid"], str)
+                or not hmac.compare_digest(
+                    hashlib.sha256(
+                        account["account_uid"].encode("utf-8")
+                    ).digest(),
+                    submitted_uid,
+                )
+                or not account_delete_readiness(db, account, timestamp)["ready"]
+            ):
+                raise ValueError("account cannot be deleted")
+            device_ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM devices WHERE account_id = ?", (account_id,)
+                )
+            ]
+            revision = next_auth_revision(db)
+            db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
+            db.execute("DELETE FROM migration_codes WHERE account_id = ?", (account_id,))
+            db.execute(
+                """DELETE FROM activation_codes
+                     WHERE account_id = ? OR device_id IN (
+                       SELECT id FROM devices WHERE account_id = ?
+                     )""",
+                (account_id, account_id),
+            )
+            db.execute(
+                """DELETE FROM usage_hourly WHERE device_id IN (
+                       SELECT id FROM devices WHERE account_id = ?
+                     )""",
+                (account_id,),
+            )
+            db.execute(
+                """DELETE FROM legacy_stats_baseline WHERE device_id IN (
+                       SELECT id FROM devices WHERE account_id = ?
+                     )""",
+                (account_id,),
+            )
+            db.execute("DELETE FROM usage_monthly WHERE account_id = ?", (account_id,))
+            db.execute(
+                "DELETE FROM domain_observations WHERE account_id = ?", (account_id,)
+            )
+            db.execute("DELETE FROM devices WHERE account_id = ?", (account_id,))
+            if db.execute(
+                "DELETE FROM accounts WHERE id = ?", (account_id,)
+            ).rowcount != 1:
+                raise sqlite3.IntegrityError("account delete failed")
+            db.execute(
+                """UPDATE node_events
+                      SET response_status = 409,
+                          response_body = ?
+                    WHERE path = '/internal/v1/auth/snapshot'""",
+                (b'{"error":"snapshot_superseded"}',),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if runtime is not None:
+        runtime.forget_devices(device_ids, revision)
+    return {"account_id": account_id, "auth_revision": revision}
 
 
 def code_create(
@@ -1876,7 +2114,7 @@ def _record_stats(
     if not bounded_int(usage_multiplier_tenths, 1, 1000):
         raise ValueError("invalid usage multiplier")
     hour = timestamp - timestamp % 3600
-    cutoff = hour - 90 * 86400
+    hourly_current = hour >= hourly_keep_from(policy_timestamp)
     period_start, _ = month_bounds(timestamp)
     policy_period_start, _ = month_bounds(policy_timestamp)
     keep_from, _ = month_bounds(period_start - 1)
@@ -1897,15 +2135,16 @@ def _record_stats(
         charged = raw * usage_multiplier_tenths
         if raw > MAX_SQLITE_INTEGER or charged > MAX_SQLITE_INTEGER:
             raise ValueError("traffic usage is too large")
-        current = db.execute(
-            "SELECT tx, rx FROM usage_hourly WHERE device_id = ? AND hour = ?",
-            (device_id, hour),
-        ).fetchone()
-        if current and (
-            current["tx"] > MAX_SQLITE_INTEGER - tx
-            or current["rx"] > MAX_SQLITE_INTEGER - rx
-        ):
-            raise ValueError("traffic usage is too large")
+        if hourly_current:
+            current = db.execute(
+                "SELECT tx, rx FROM usage_hourly WHERE device_id = ? AND hour = ?",
+                (device_id, hour),
+            ).fetchone()
+            if current and (
+                current["tx"] > MAX_SQLITE_INTEGER - tx
+                or current["rx"] > MAX_SQLITE_INTEGER - rx
+            ):
+                raise ValueError("traffic usage is too large")
         account_id = known[device_id]
         accumulated = monthly_deltas.setdefault(account_id, [0, 0, 0])
         accumulated[0] += tx
@@ -1926,14 +2165,15 @@ def _record_stats(
         ):
             raise ValueError("traffic usage is too large")
     for device_id, account_id, tx, rx, charged in entries:
-        db.execute(
-            """INSERT INTO usage_hourly (device_id, hour, tx, rx)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(device_id, hour) DO UPDATE SET
-                   tx = tx + excluded.tx,
-                   rx = rx + excluded.rx""",
-            (device_id, hour, tx, rx),
-        )
+        if hourly_current:
+            db.execute(
+                """INSERT INTO usage_hourly (device_id, hour, tx, rx)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(device_id, hour) DO UPDATE SET
+                       tx = tx + excluded.tx,
+                       rx = rx + excluded.rx""",
+                (device_id, hour, tx, rx),
+            )
         db.execute(
             """INSERT INTO usage_monthly
                        (account_id, period_start, tx, rx, charged_decibytes)
@@ -1948,20 +2188,24 @@ def _record_stats(
     for device_id, count in online.items():
         if device_id not in known or not isinstance(count, int) or count <= 0:
             continue
-        db.execute(
-            """INSERT INTO usage_hourly (device_id, hour, online_seconds)
-                 VALUES (?, ?, ?)
-                 ON CONFLICT(device_id, hour) DO UPDATE SET
-                   online_seconds = online_seconds + excluded.online_seconds""",
-            (device_id, hour, interval),
-        )
+        if hourly_current:
+            db.execute(
+                """INSERT INTO usage_hourly (device_id, hour, online_seconds)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(device_id, hour) DO UPDATE SET
+                       online_seconds = online_seconds + excluded.online_seconds""",
+                (device_id, hour, interval),
+            )
         db.execute(
             """UPDATE devices SET last_seen_at = CASE
                    WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END
                  WHERE id = ?""",
             (timestamp, timestamp, device_id),
         )
-    db.execute("DELETE FROM usage_hourly WHERE hour < ?", (cutoff,))
+    db.execute(
+        "DELETE FROM usage_hourly WHERE hour < ?",
+        (hourly_keep_from(policy_timestamp),),
+    )
     db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_from,))
     previous = meta_value(db, "last_stats_at")
     try:
@@ -2252,7 +2496,6 @@ def cleanup_domain_observations(db_path, timestamp=None):
 
 def cleanup_retained_data(db_path, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
-    hour = timestamp - timestamp % 3600
     period_start, _ = month_bounds(timestamp)
     keep_month, _ = month_bounds(period_start - 1)
     with closing(db_connect(db_path)) as db:
@@ -2261,7 +2504,9 @@ def cleanup_retained_data(db_path, timestamp=None):
             "DELETE FROM domain_observations WHERE bucket_start < ?",
             (timestamp - DOMAIN_RETENTION_SECONDS,),
         )
-        db.execute("DELETE FROM usage_hourly WHERE hour < ?", (hour - 90 * 86400,))
+        db.execute(
+            "DELETE FROM usage_hourly WHERE hour < ?", (hourly_keep_from(timestamp),)
+        )
         db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_month,))
         db.execute(
             """DELETE FROM node_events AS old
@@ -2375,20 +2620,48 @@ class NodeRuntimeState:
     def __init__(self):
         self.lock = threading.Lock()
         self.connections = {}
+        self.minimum_connection_revision = 0
 
-    def update_connections(self, node_id, observed_at, devices, received_at):
+    def update_connections(
+        self, node_id, observed_at, devices, received_at, revision
+    ):
         with self.lock:
+            if revision < self.minimum_connection_revision:
+                return
             current = self.connections.get(node_id)
-            if current is None or observed_at >= current["observed_at"]:
+            if current is None or revision > current["revision"] or (
+                revision == current["revision"]
+                and observed_at >= current["observed_at"]
+            ):
                 self.connections[node_id] = {
                     "observed_at": observed_at,
                     "received_at": received_at,
-                    "devices": devices,
+                    "revision": revision,
+                    "devices": dict(devices),
                 }
 
-    def clear_connections(self, node_id):
+    def clear_connections(self, node_id, observed_at, revision):
         with self.lock:
-            self.connections.pop(node_id, None)
+            if revision < self.minimum_connection_revision:
+                return
+            current = self.connections.get(node_id)
+            if (
+                current is None
+                or revision > current["revision"]
+                or revision == current["revision"]
+                and observed_at >= current["observed_at"]
+            ):
+                self.connections.pop(node_id, None)
+
+    def forget_devices(self, device_ids, revision):
+        with self.lock:
+            self.minimum_connection_revision = max(
+                self.minimum_connection_revision, revision
+            )
+            for current in self.connections.values():
+                if current["revision"] < revision:
+                    for device_id in device_ids:
+                        current["devices"].pop(device_id, None)
 
     def account_hostnames(self, node_id, device_ids, timestamp):
         with self.lock:
@@ -2624,6 +2897,7 @@ def node_auth_snapshot(db, node_id, timestamp):
         "full": True,
         "generated_at": timestamp,
         "config_version": node["config_version"],
+        "auth_revision": auth_revision(db),
         "devices": devices,
     }
     source_digest = migration_source_sha256(db)
@@ -2798,12 +3072,49 @@ def validate_connections_event(data, timestamp, probe_device_id):
     return observed_at, cleaned
 
 
+def validate_drain(drain, timestamp, stats_ok, checked_at):
+    if (
+        not isinstance(drain, dict)
+        or set(drain) != {
+            "ordinary_online_devices", "ordinary_online_zero_since",
+            "pending_events", "last_traffic_sample_acked_at",
+        }
+        or not bounded_int(drain["pending_events"], 0, MAX_SQLITE_INTEGER)
+        or drain["last_traffic_sample_acked_at"] is not None
+        and (
+            not bounded_int(
+                drain["last_traffic_sample_acked_at"], 0, timestamp + 60
+            )
+            or not bounded_int(checked_at, 0, timestamp + 60)
+            or drain["last_traffic_sample_acked_at"] > checked_at
+        )
+    ):
+        raise ValueError
+    online = drain["ordinary_online_devices"]
+    zero_since = drain["ordinary_online_zero_since"]
+    if stats_ok is True:
+        if (
+            not bounded_int(online, 0, 4096)
+            or online == 0 and not bounded_int(zero_since, 0, timestamp + 60)
+            or online > 0 and zero_since is not None
+        ):
+            raise ValueError
+    elif online is not None or zero_since is not None:
+        raise ValueError
+    return drain
+
+
 def validate_heartbeat(data, timestamp):
     expected = {
         "checked_at", "agent_version", "mode", "auth", "cache", "stats",
         "last_sync_at", "last_report_at", "connections",
     }
-    if not isinstance(data, dict) or set(data) != expected:
+    optional = {"applied_auth_revision", "drain"}
+    if (
+        not isinstance(data, dict)
+        or not expected.issubset(data)
+        or set(data) - expected - optional
+    ):
         raise ValueError
     checked_at = data["checked_at"]
     if (
@@ -2836,8 +3147,15 @@ def validate_heartbeat(data, timestamp):
             or set(data["connections"]) != {"observed_at", "devices"}
         )
         or data["mode"] == "shadow" and data["connections"] is not None
+        or "applied_auth_revision" in data
+        and not bounded_int(
+            data["applied_auth_revision"], 1, MAX_SQLITE_INTEGER
+        )
+        or "drain" in data and data["mode"] != "active"
     ):
         raise ValueError
+    if "drain" in data:
+        validate_drain(data["drain"], timestamp, data["stats"]["ok"], checked_at)
     return data
 
 
@@ -2847,8 +3165,21 @@ def node_health_status(agent, probe, timestamp, config_version=None):
         "cache_age_seconds", "cache_config_version", "stats_ok",
         "last_sync_at", "last_report_at", "agent_version",
     }
-    if not isinstance(agent, dict) or set(agent) != required:
+    optional = {"applied_auth_revision", "drain"}
+    if (
+        not isinstance(agent, dict)
+        or not required.issubset(agent)
+        or set(agent) - required - optional
+    ):
         return "down"
+    if "drain" in agent:
+        try:
+            validate_drain(
+                agent["drain"], timestamp, agent.get("stats_ok"),
+                agent.get("checked_at"),
+            )
+        except ValueError:
+            return "down"
     if (
         type(agent["auth_ok"]) is not bool
         or type(agent["cache_ok"]) is not bool
@@ -2859,6 +3190,11 @@ def node_health_status(agent, probe, timestamp, config_version=None):
         or not bounded_int(agent["cache_config_version"], 0, (1 << 63) - 1)
         or agent["mode"] not in {"shadow", "active"}
         or not (agent["stats_ok"] is None or type(agent["stats_ok"]) is bool)
+        or "applied_auth_revision" in agent
+        and agent["applied_auth_revision"] is not None
+        and not bounded_int(
+            agent["applied_auth_revision"], 1, MAX_SQLITE_INTEGER
+        )
         or agent["cache_age_seconds"] >= 86400
     ):
         return "down"
@@ -2892,6 +3228,73 @@ def node_health_status(agent, probe, timestamp, config_version=None):
     ):
         return "degraded"
     return "ok"
+
+
+def node_auth_confirmation(
+    last_seen_at, agent, minimum_revision, maximum_revision, timestamp
+):
+    if (
+        not bounded_int(minimum_revision, 1, MAX_SQLITE_INTEGER)
+        or not bounded_int(
+            maximum_revision, minimum_revision, MAX_SQLITE_INTEGER
+        )
+    ):
+        return False, "账号停用状态无效", None
+    if not bounded_int(
+        last_seen_at,
+        timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+        timestamp + 60,
+    ):
+        return False, "等待新心跳", None
+    if not isinstance(agent, dict) or not bounded_int(
+        agent.get("checked_at"),
+        timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
+        timestamp + 60,
+    ):
+        return False, "等待 Agent 确认", None
+    if agent.get("auth_ok") is not True:
+        return False, "Auth 尚未就绪", None
+    if agent.get("cache_ok") is not True or not bounded_int(
+        agent.get("last_sync_at"), timestamp - 120, timestamp + 60
+    ):
+        return False, "认证缓存尚未同步", None
+    if not bounded_int(
+        agent.get("applied_auth_revision"), minimum_revision,
+        maximum_revision,
+    ):
+        return False, "等待停用快照", None
+    return True, "已确认停用", agent["checked_at"]
+
+
+def account_delete_readiness(db, account, timestamp):
+    if account["enabled"] or not bounded_int(
+        account["disabled_revision"], 1, MAX_SQLITE_INTEGER
+    ):
+        return {"ready": False, "nodes": [], "reason": "账号尚未安全停用"}
+    nodes = []
+    ready = True
+    current_revision = auth_revision(db)
+    for row in db.execute(
+        """SELECT display_name, last_seen_at, health_json
+             FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
+    ):
+        try:
+            health = json.loads(row["health_json"] or "{}")
+            agent = health.get("agent") if isinstance(health, dict) else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            agent = None
+        confirmed, status, confirmed_at = node_auth_confirmation(
+            row["last_seen_at"], agent, account["disabled_revision"],
+            current_revision, timestamp,
+        )
+        ready = ready and confirmed
+        nodes.append({
+            "name": row["display_name"],
+            "confirmed": confirmed,
+            "status": status,
+            "confirmed_at": confirmed_at,
+        })
+    return {"ready": ready, "nodes": nodes, "reason": None}
 
 
 def node_availability(node, timestamp, maintenance):
@@ -3126,7 +3529,8 @@ def record_probe_status(db_path, node_id, status, checked_at=None):
 def node_payload(db, node_id, path, data, timestamp, runtime):
     node = db.execute(
         """SELECT config_version, probe_device_id, health_json,
-                  usage_multiplier_tenths, usage_multiplier_effective_at
+                  usage_multiplier_tenths, usage_multiplier_effective_at,
+                  required_auth_revision
              FROM nodes WHERE id = ? AND enabled = 1""",
         (node_id,),
     ).fetchone()
@@ -3165,6 +3569,12 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         return 200, {"ok": True, "stored": stored}, None
     if path == "/internal/v1/heartbeat":
         heartbeat = validate_heartbeat(data, timestamp)
+        current_revision = auth_revision(db)
+        applied_revision = heartbeat.get("applied_auth_revision")
+        if applied_revision is not None and not bounded_int(
+            applied_revision, 1, current_revision
+        ):
+            raise ValueError
         observed_at, devices = heartbeat["checked_at"], None
         if heartbeat["connections"] is not None:
             observed_at, devices = validate_connections_event(
@@ -3195,25 +3605,46 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
             "stats_ok": heartbeat["stats"]["ok"],
             "last_sync_at": heartbeat["last_sync_at"],
             "last_report_at": heartbeat["last_report_at"],
+            "applied_auth_revision": heartbeat.get("applied_auth_revision"),
         }
+        if "drain" in heartbeat:
+            agent["drain"] = heartbeat["drain"]
         health = {"agent": agent}
         if isinstance(probe, dict):
             health["probe"] = probe
         status = node_health_status(
             agent, probe, timestamp, node["config_version"]
         )
+        clear_required = (
+            node["required_auth_revision"] is not None
+            and node_auth_confirmation(
+                timestamp, agent, node["required_auth_revision"],
+                current_revision, timestamp,
+            )[0]
+        )
         db.execute(
-            """UPDATE nodes SET last_seen_at = ?, health_status = ?, health_json = ?
+            """UPDATE nodes SET last_seen_at = ?, health_status = ?, health_json = ?,
+                                required_auth_revision = CASE
+                                  WHEN ? THEN NULL ELSE required_auth_revision END
                  WHERE id = ?""",
-            (timestamp, status, json.dumps(health, separators=(",", ":")), node_id),
+            (
+                timestamp, status, json.dumps(health, separators=(",", ":")),
+                int(clear_required), node_id,
+            ),
         )
-        callback = (
-            (lambda: runtime.clear_connections(node_id))
-            if devices is None
-            else lambda: runtime.update_connections(
-                node_id, observed_at, devices, timestamp
+        callback = None
+        if applied_revision == current_revision:
+            callback = (
+                (
+                    lambda: runtime.clear_connections(
+                        node_id, observed_at, applied_revision
+                    )
+                )
+                if devices is None
+                else lambda: runtime.update_connections(
+                    node_id, observed_at, devices, timestamp, applied_revision
+                )
             )
-        )
         return 200, {
             "ok": True,
             "server_time": timestamp,
@@ -3535,6 +3966,19 @@ def format_duration(seconds):
     return f"{seconds} 秒"
 
 
+def format_audit_duration(seconds):
+    seconds = max(0, int(seconds or 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def format_hour_range(timestamp):
+    start = datetime.datetime.fromtimestamp(timestamp, BEIJING_TZ)
+    end = start + datetime.timedelta(seconds=3599)
+    return f"{start:%Y-%m-%d %H:%M:%S}–{end:%H:%M:%S} UTC+8"
+
+
 def format_cn_time(timestamp):
     if timestamp is None:
         return "长期有效"
@@ -3649,7 +4093,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     period_start, _ = month_bounds(timestamp)
     current_hour = timestamp - timestamp % 3600
-    first_hour = current_hour - (90 * 24 - 1) * 3600
+    first_hour = hourly_keep_from(timestamp)
     with closing(db_connect(db_path)) as db:
         row = db.execute(
             """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx,
@@ -3706,6 +4150,9 @@ def admin_account_detail(db_path, account_id, timestamp=None):
                 WHERE account_id = ? AND used_at IS NULL AND expires_at > ?""",
             (account_id, timestamp),
         ).fetchone()
+        deletion = (
+            None if row["enabled"] else account_delete_readiness(db, row, timestamp)
+        )
     domains = {}
     for item in domain_rows:
         date = datetime.datetime.fromtimestamp(
@@ -3742,6 +4189,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             "pending_codes": pending_migration_codes["count"],
             "latest_code_expiry": pending_migration_codes["expires_at"],
         },
+        "deletion": deletion,
     }
 
 
@@ -3749,14 +4197,33 @@ ADMIN_CSS = """
 @font-face{font-family:Manrope;src:url('/admin/static/manrope-v20-latin.woff2') format('woff2');font-style:normal;font-weight:200 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 :root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#536057;--accent:#164f36;--accent2:#eef4ec;--line:#d7ddd7;--field:#fff;--danger:#9d2929;--good:#17683f}
 @media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent2:#1b261e;--line:#36423a;--field:#182019;--danger:#ff9c9c;--good:#8bd4a5}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Manrope,system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1180px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800;letter-spacing:.02em}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:18px;margin-bottom:16px}.section-head h2{margin:0}.search{width:min(280px,100%)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--field) 80%,transparent)}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--field)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px ui-monospace,SFMono-Regular,Consolas,monospace}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(620px,100%);margin:8vh auto 0}.login form{display:grid;gap:18px;margin-top:24px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Manrope,system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1180px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800;letter-spacing:.02em}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}.account-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:.22em}.account-title>span:first-child{min-width:0;overflow-wrap:anywhere}.account-tag{white-space:nowrap;font-family:Manrope,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--muted);font-weight:650}.title-status{white-space:nowrap;font-size:.34em;color:var(--muted);font-weight:750}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55;cursor:not-allowed}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:18px;margin-bottom:16px}.section-head h2{margin:0}.search{width:min(280px,100%)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--field) 80%,transparent)}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--field)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.status{font-weight:750}.status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px Manrope,system-ui,sans-serif}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.danger-panel{border-color:var(--danger)}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(620px,100%);margin:8vh auto 0}.login form{display:grid;gap:18px;margin-top:24px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
 @media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split{grid-template-columns:1fr}.section-head{align-items:stretch;flex-direction:column}.primary{color:var(--bg)}}
 @media(max-width:430px){.metrics{grid-template-columns:1fr}.button,button{min-height:46px}}
 """
 
 
-def admin_page(title, lead, content, csrf=None, flash=None, login=False):
-    title_text = html.escape(str(title))
+def admin_page(
+    title, lead, content, csrf=None, flash=None, login=False,
+    title_tag=None, title_status=None,
+):
+    title_value = str(title)
+    title_text = html.escape(title_value)
+    document_title = html.escape(
+        " ".join(value for value in (title_value, title_tag) if value)
+    )
+    title_class = ""
+    title_html = title_text
+    if title_tag is not None:
+        title_class = ' class="account-title"'
+        title_html = (
+            f"<span>{title_text}</span>"
+            f'<span class="account-tag">{html.escape(str(title_tag))}</span>'
+        )
+        if title_status is not None:
+            title_html += (
+                f'<span class="title-status">{html.escape(str(title_status))}</span>'
+            )
     lead_text = html.escape(str(lead))
     if login:
         navigation = ""
@@ -3777,8 +4244,8 @@ def admin_page(title, lead, content, csrf=None, flash=None, login=False):
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:,"><link rel="stylesheet" href="/admin/static/tabler-1.4.0.min.css">
-<title>{title_text} · Sam’s Hysteria2</title><style>{ADMIN_CSS}</style></head>
-<body><main{main_class}><header class="top"><div><p class="brand">Sam’s Hysteria2 管理</p><h1>{title_text}</h1>
+<title>{document_title} · Sam’s Hysteria2</title><style>{ADMIN_CSS}</style></head>
+<body><main{main_class}><header class="top"><div><p class="brand">Sam’s Hysteria2 管理</p><h1{title_class}>{title_html}</h1>
 <p class="lead">{lead_text}</p></div>{navigation}</header>{flash_html}{content}
 {footer}</main></body></html>""".encode("utf-8")
 
@@ -3798,7 +4265,9 @@ def admin_overview_page(data, csrf, flash=None):
     updated = "尚无数据" if not data["last_stats"] else format_cn_time(data["last_stats"])
     rows = []
     for item in data["accounts"]:
-        identity = html.escape(f"{item['name']} #{item['tag']}")
+        identity = html.escape(f"{item['name']} #{item['tag']}", quote=True)
+        name = html.escape(item["name"])
+        tag = html.escape(f"#{item['tag']}")
         account_online = (
             f"暂不可确认 / {item['total_devices']}"
             if not data["stats_fresh"]
@@ -3806,13 +4275,13 @@ def admin_overview_page(data, csrf, flash=None):
         )
         status_class = "status good" if item["status"] == "正常" else "status"
         rows.append(
-            f"""<tr data-account-row data-search="{identity.lower()}"><td><a href="/admin/account/{item['id']}">{identity}</a></td>
-<td>{account_online}</td><td>{format_bytes(item['used'])}</td><td>{format_bytes(item['remaining'])}</td>
+            f"""<tr data-account-row data-search="{identity.lower()}"><td><a href="/admin/account/{item['id']}">{name}</a></td>
+<td><span class="account-tag">{tag}</span></td><td>{account_online}</td><td>{format_bytes(item['used'])}</td><td>{format_bytes(item['remaining'])}</td>
 <td>{format_bytes(item['bonus'])}</td><td>{format_cn_time(item['expires_at'])}</td>
 <td class="{status_class}">{item['status']}</td><td>{html.escape(item['migration'])}</td></tr>"""
         )
     if not rows:
-        rows.append('<tr><td colspan="8" class="empty">暂无账号</td></tr>')
+        rows.append('<tr><td colspan="9" class="empty">暂无账号</td></tr>')
     node_rows = []
     status_labels = {"ok": "正常", "degraded": "降级", "down": "离线", "unknown": "未知"}
     reason_labels = {
@@ -3869,7 +4338,7 @@ def admin_overview_page(data, csrf, flash=None):
 <label>兑换有效期（小时）<input name="ttl_hours" type="number" min="1" max="168" value="24" required></label>
 <button class="primary" type="submit">创建激活码</button></form></section>
 <section><div class="section-head"><h2>账号</h2><label class="search">搜索账号<input id="account-search" type="search" autocomplete="off" placeholder="名称或编号"></label></div>
-<div class="table-wrap"><table><thead><tr><th>账号</th><th>在线 / 总设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th><th>迁移</th></tr></thead>
+<div class="table-wrap"><table><thead><tr><th>账号</th><th>Tag</th><th>在线 / 总设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th><th>迁移</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></section>
 <script>(()=>{{const input=document.getElementById("account-search"),rows=[...document.querySelectorAll("[data-account-row]")];input?.addEventListener("input",()=>{{const query=input.value.trim().toLowerCase();rows.forEach(row=>row.hidden=!row.dataset.search.includes(query))}})}})();</script>"""
     return admin_page("管理总览", "查看账号、流量和设备状态。", content, csrf, flash)
@@ -3878,7 +4347,6 @@ def admin_overview_page(data, csrf, flash=None):
 def admin_account_page(data, csrf, flash=None):
     account = data["account"]
     csrf_value = html.escape(csrf, quote=True)
-    identity = html.escape(f"{account['name']} #{account['tag']}")
     expiry_value = ""
     if account["expires_at"] is not None:
         expiry_value = datetime.datetime.fromtimestamp(
@@ -3911,12 +4379,10 @@ def admin_account_page(data, csrf, flash=None):
         device_rows.append('<tr><td colspan="7" class="empty">暂无设备</td></tr>')
     hourly_rows = []
     for item in data["hourly"]:
-        hour = datetime.datetime.fromtimestamp(item["hour"], BEIJING_TZ).strftime(
-            "%m-%d %H:00 UTC+8"
-        )
+        hour = format_hour_range(item["hour"])
         hourly_rows.append(
             f"<tr><td>{hour}</td><td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
-            f"<td>{format_duration(item['online_seconds'])}</td></tr>"
+            f"<td>{format_audit_duration(item['online_seconds'])}</td></tr>"
         )
     domain_rows = [
         f"<tr><td>{item['date']}</td><td>{html.escape(item['hostname'])}</td><td>{format_duration(item['seconds'])}</td></tr>"
@@ -3931,6 +4397,45 @@ def admin_account_page(data, csrf, flash=None):
         f"{migration['pending_codes']} 个未使用，最近到期 {format_cn_time(migration['latest_code_expiry'])}"
         if migration["pending_codes"] else "没有未使用迁移码"
     )
+    deletion_html = ""
+    deletion = data["deletion"]
+    if deletion is not None:
+        confirmation_rows = []
+        for node in deletion["nodes"]:
+            state_class = "status good" if node["confirmed"] else "status"
+            confirmed_at = (
+                format_cn_time(node["confirmed_at"])
+                if node["confirmed_at"] is not None else "—"
+            )
+            confirmation_rows.append(
+                f"<tr><td>{html.escape(node['name'])}</td>"
+                f'<td class="{state_class}">{html.escape(node["status"])}</td>'
+                f"<td>{confirmed_at}</td></tr>"
+            )
+        if not confirmation_rows:
+            confirmation_rows.append(
+                '<tr><td colspan="3" class="empty">当前没有启用节点，无需等待节点确认</td></tr>'
+            )
+        disabled = "" if deletion["ready"] else " disabled aria-disabled=\"true\""
+        readiness = (
+            "所有启用节点已确认停用快照，可以永久删除。"
+            if deletion["ready"] else
+            "尚未满足安全删除条件；请等待所有启用节点确认。"
+        )
+        account_uid = html.escape(account["account_uid"], quote=True)
+        confirmation = html.escape(
+            f"永久删除 {account['name']} #{account['tag']}？"
+            "此操作会删除账号、设备、激活码、登录与迁移会话、流量和域名记录，且无法撤销。",
+            quote=True,
+        )
+        deletion_html = f"""
+<section><h2>永久删除账号</h2><div class="panel danger-panel">
+<p><strong>不可撤销。</strong> {readiness}</p>
+<div class="table-wrap"><table><thead><tr><th>启用节点</th><th>停用同步</th><th>确认时间</th></tr></thead>
+<tbody>{''.join(confirmation_rows)}</tbody></table></div>
+<form action="/admin/account/{account['id']}/delete" method="post" data-confirm="{confirmation}" onsubmit="return confirm(this.dataset.confirm)">
+<input type="hidden" name="csrf" value="{csrf_value}"><input type="hidden" name="account_uid" value="{account_uid}">
+<button class="danger" type="submit"{disabled}>永久删除账号</button></form></div></section>"""
     content = f"""
 <section><p><a href="/admin/">← 返回总览</a></p><div class="metrics">
 <div class="metric"><strong>{format_bytes(account['quota_bytes'])}</strong><span>基础月额度</span></div>
@@ -3953,8 +4458,8 @@ def admin_account_page(data, csrf, flash=None):
 <p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
 <div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
-<section><h2>最近 90 天小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
-<div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>设备-线路在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
+<section><h2>最近 48 小时流量审计</h2><p class="hint">固定显示含当前小时在内的 48 个北京时间（UTC+8）整点区间；空小时显示零值。</p>
+<div class="table-wrap"><table><thead><tr><th>固定时间段</th><th>上传</th><th>下载</th><th>在线总时长（设备累计）</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
 <div class="table-wrap"><table><thead><tr><th>当前可识别的完整主机名</th></tr></thead>
@@ -3962,10 +4467,19 @@ def admin_account_page(data, csrf, flash=None):
 <h3>最近 24 小时记录</h3>
 <p class="hint">最后成功观测：{domain_updated}。{'域名观测暂不可用。' if not data['domain_fresh'] else '观测运行正常。'}</p>
 <div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>
+{deletion_html}
 <script>(()=>{{const rows=document.getElementById("current-connections"),status=document.getElementById("current-connections-status");
 const draw=items=>{{rows.replaceChildren();if(!items.length){{const row=rows.insertRow(),cell=row.insertCell();cell.className="empty";cell.textContent="当前没有可识别的代理 TCP 域名连接";return}}items.forEach(hostname=>{{const row=rows.insertRow();row.insertCell().textContent=hostname}})}};
 async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});if(!response.ok)throw new Error();const data=await response.json();draw(data.hostnames);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent="当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
-    return admin_page(identity, "账号详情与近 24 小时审计。", content, csrf, flash)
+    return admin_page(
+        account["name"],
+        "账号详情、近 48 小时流量与近 24 小时域名审计。",
+        content,
+        csrf,
+        flash,
+        title_tag=f"#{account['tag']}",
+        title_status=account["status"],
+    )
 
 
 def normalize_http_host(value):
@@ -4485,7 +4999,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             address = self.source_address()
             timestamp = now_ts()
             if target.path == "/admin/login":
-                if self.headers.get("Origin") != admin_origin:
+                if self.headers.get_all("Origin", ()) != [admin_origin]:
                     self.send_admin_html(403, admin_login_page("账号或密码错误"))
                     return True
                 if admin_state.rate_limited(address, timestamp):
@@ -4547,7 +5061,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 "/admin/codes",
             }
             account_action = re.fullmatch(
-                r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset)",
+                r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset|delete)",
                 target.path,
             )
             device_action = re.fullmatch(
@@ -4569,7 +5083,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             if not session:
                 self.admin_redirect("/admin/login", status=303)
                 return True
-            if self.headers.get("Origin") != admin_origin:
+            if self.headers.get_all("Origin", ()) != [admin_origin]:
                 self.send_admin_html(
                     403,
                     admin_page("请求被拒绝", "请从管理页面重新提交。", "", session["csrf"]),
@@ -4668,6 +5182,16 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-password-reset"
                     action_target = account_id
+                elif account_action and account_action.group(2) == "delete":
+                    account_id = int(account_action.group(1))
+                    account_delete(
+                        cfg["db"], account_id, form.get("account_uid", ""),
+                        runtime,
+                    )
+                    admin_state.set_flash(token, "success", "账号已永久删除")
+                    redirect = "/admin/"
+                    action_name = "account-delete"
+                    action_target = account_id
                 elif node_action:
                     node_id = node_action.group(1)
                     if form.get("selectable") not in {"0", "1"}:
@@ -4709,6 +5233,9 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = f"/admin/account/{account_action.group(1)}"
                 elif account_action and account_action.group(2) == "expiry":
                     message = "保存失败：请选择有效的北京时间"
+                    redirect = f"/admin/account/{account_action.group(1)}"
+                elif account_action and account_action.group(2) == "delete":
+                    message = "删除失败：账号状态或节点同步确认已变化，请刷新后重试"
                     redirect = f"/admin/account/{account_action.group(1)}"
                 elif account_action:
                     message = "操作失败：账号不存在或迁移状态已变化"
@@ -5488,13 +6015,15 @@ def node_selectable_set(db_path, node_id, selectable, timestamp=None):
         try:
             row = db.execute(
                 """SELECT id, active, enabled, selectable, config_version,
-                          last_seen_at, health_json
+                          last_seen_at, health_json, required_auth_revision
                      FROM nodes WHERE id = ?""",
                 (node_id,),
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
             if selectable:
+                if row["required_auth_revision"] is not None:
+                    raise ValueError("node auth snapshot is not confirmed")
                 candidate = dict(row)
                 candidate["selectable"] = 1
                 availability = node_availability(
@@ -5634,17 +6163,40 @@ def node_config_set(
         db.execute("BEGIN IMMEDIATE")
         try:
             row = db.execute(
-                "SELECT display_name, selectable FROM nodes WHERE id = ?", (node_id,)
+                """SELECT display_name, active, enabled, selectable,
+                          required_auth_revision
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
-            if active is True and not row["selectable"]:
+            if active is True and (
+                not row["selectable"]
+                or row["required_auth_revision"] is not None
+            ):
                 raise ValueError("default node must be selectable")
             server_host, sni = validate_node_config(
                 node_id, row["display_name"], server_host, port_start,
                 port_end, sni, priority,
             )
             version = next_node_config_version(db)
+            if not row["enabled"]:
+                if active is True:
+                    raise ValueError("node must rejoin in staging")
+                db.execute(
+                    """UPDATE nodes
+                          SET server_host = ?, port_start = ?, port_end = ?,
+                              sni = ?, priority = ?, active = 0, enabled = 1,
+                              selectable = 0, required_auth_revision = ?,
+                              config_version = ?
+                        WHERE id = ?""",
+                    (
+                        server_host, port_start, port_end, sni, priority,
+                        auth_revision(db), version, node_id,
+                    ),
+                )
+                db.commit()
+                return version
             if active is True:
                 db.execute(
                     "UPDATE nodes SET active = 0, config_version = ? WHERE active = 1",
@@ -5687,7 +6239,8 @@ def node_disable(db_path, node_id):
                 raise ValueError("node must be inactive and closed")
             version = next_node_config_version(db)
             db.execute(
-                """UPDATE nodes SET enabled = 0, config_version = ?
+                """UPDATE nodes SET enabled = 0, required_auth_revision = NULL,
+                                    config_version = ?
                      WHERE id = ?""",
                 (version, node_id),
             )
@@ -5840,6 +6393,11 @@ def self_test():
             assert tuple(account) == (
                 1, "0000", DEFAULT_QUOTA_BYTES, None, None, 0, None, None, None
             )
+            legacy_uid = db.execute(
+                "SELECT account_uid FROM accounts WHERE id = 1"
+            ).fetchone()[0]
+            assert re.fullmatch(r"[0-9a-f]{32}", legacy_uid)
+            assert auth_revision(db) == 1
             assert "quota_bytes" in table_columns(db, "activation_codes")
             assert {
                 "client_version", "last_node_id", "last_profile_at"
@@ -5865,6 +6423,10 @@ def self_test():
             assert tuple(db.execute(
                 "SELECT tx, rx, online_seconds FROM usage_hourly"
             ).fetchone()) == (3, 4, 5)
+            assert db.execute(
+                "SELECT account_uid FROM accounts WHERE id = 1"
+            ).fetchone()[0] == legacy_uid
+            assert auth_revision(db) == 1
         try:
             migrate_db(corrupt_legacy_path)
             raise AssertionError("corrupt legacy database was migrated")
@@ -5985,7 +6547,7 @@ def self_test():
                 "usage_multiplier_effective_at", "usage_multiplier_locked_at",
                 "drain_started_at", "config_version", "key_ref",
                 "probe_credential_hash", "probe_device_id", "last_seen_at",
-                "health_status", "health_json",
+                "health_status", "health_json", "required_auth_revision",
             }
             assert db.execute(
                 "SELECT charged_decibytes FROM usage_monthly WHERE account_id = 7"
@@ -6047,14 +6609,14 @@ def self_test():
             db.executescript(SCHEMA)
             db.execute(
                 """INSERT INTO accounts
-                       (id, name, tag, quota_bytes, enabled, created_at)
-                     VALUES (1, 'sammod', '6738', ?, 1, 1)""",
+                       (id, name, tag, account_uid, quota_bytes, enabled, created_at)
+                     VALUES (1, 'sammod', '6738', '00000000000000000000000000000001', ?, 1, 1)""",
                 (OWNER_QUOTA_BYTES,),
             )
             db.execute(
                 """INSERT INTO accounts
-                       (id, name, tag, quota_bytes, enabled, created_at)
-                     VALUES (2, 'other', '1000', ?, 1, 1)""",
+                       (id, name, tag, account_uid, quota_bytes, enabled, created_at)
+                     VALUES (2, 'other', '1000', '00000000000000000000000000000002', ?, 1, 1)""",
                 (OWNER_QUOTA_BYTES,),
             )
             db.execute(
@@ -6089,9 +6651,12 @@ def self_test():
         with closing(db_connect(timezone_base_path)) as db:
             db.execute(
                 """INSERT INTO accounts
-                       (id, name, tag, quota_bytes, enabled, created_at, expires_at,
+                       (id, name, tag, account_uid, quota_bytes, enabled,
+                        created_at, expires_at,
                         bonus_period_start, bonus_bytes)
-                     VALUES (11, 'timezone', '0011', ?, 1, 111, 9999999999, ?, ?)""",
+                     VALUES (11, 'timezone', '0011',
+                             '00000000000000000000000000000011',
+                             ?, 1, 111, 9999999999, ?, ?)""",
                 (4 * 1024 ** 3, old_utc_august, 3 * 1024 ** 3),
             )
             db.execute(
@@ -6183,10 +6748,10 @@ def self_test():
             {"date": "2026-08-23", "hostname": "midnight.example", "seconds": 10}
         ]
         audit_page = admin_account_page(audit_detail, "timezone-csrf").decode("utf-8")
-        assert "08-23 00:00 UTC+8" in audit_page
+        assert "2026-08-23 00:00:00–00:59:59 UTC+8" in audit_page
         assert all(text in audit_page for text in (
             "当前北京时间自然月",
-            "按北京时间（UTC+8）整点",
+            "固定显示含当前小时在内的 48 个北京时间（UTC+8）整点区间",
             "流量月份均按北京时间（UTC+8）",
         ))
 
@@ -6405,8 +6970,9 @@ def self_test():
         credential = first["connection"]["auth"]
         with closing(db_connect(db_path)) as db:
             alice = db.execute(
-                "SELECT id, tag FROM accounts WHERE name = 'alice'"
+                "SELECT id, tag, account_uid FROM accounts WHERE name = 'alice'"
             ).fetchone()
+            assert re.fullmatch(r"[0-9a-f]{32}", alice["account_uid"])
             alice_id, alice_tag = alice["id"], alice["tag"]
             assert db.execute(
                 "SELECT expires_at FROM accounts WHERE id = ?", (alice_id,)
@@ -7087,7 +7653,7 @@ def self_test():
             db.execute(
                 """INSERT INTO usage_hourly (device_id, hour, tx, rx)
                      VALUES (?, ?, 1, 1)""",
-                (request["device_id"], domain_time - domain_time % 3600 - 91 * 86400),
+                (request["device_id"], hourly_keep_from(domain_time) - 3600),
             )
         cleanup_retained_data(db_path, domain_time)
         with closing(db_connect(db_path)) as db:
@@ -7099,7 +7665,7 @@ def self_test():
             ).fetchone()
             assert not db.execute(
                 "SELECT 1 FROM usage_hourly WHERE hour < ?",
-                (domain_time - domain_time % 3600 - 90 * 86400,),
+                (hourly_keep_from(domain_time),),
             ).fetchone()
         detail = admin_account_detail(db_path, alice_id, domain_time)
         assert any(item["hostname"] == "boundary.example" for item in detail["domains"])
@@ -7877,6 +8443,7 @@ def self_test():
         overview_text = overview_page.decode("utf-8")
         assert status == 200 and "管理总览" in overview_text and "alice" in overview_text
         assert "account-search" in overview_text and "节点与 Auth" in overview_text
+        assert "<th>Tag</th>" in overview_text and "account-tag" in overview_text
         assert all(value in overview_text for value in (
             "Admin test line", "Ready for clients", "1.0×",
             "/admin/node/admin-node/selectable", "客户端可选",
@@ -7935,7 +8502,8 @@ def self_test():
         account_text = account_page.decode("utf-8")
         assert status == 200 and "域名观测" in account_text
         assert "current-connections" in account_text and "5000" in account_text
-        assert "最近 90 天小时流量审计" in account_text and "迁移与登录" in account_text
+        assert "最近 48 小时流量审计" in account_text and "迁移与登录" in account_text
+        assert "account-title" in account_text and "永久删除账号" not in account_text
         status, headers, _ = public_request(
             "GET", f"/admin/account/{bob_id}/connections"
         )
@@ -7980,6 +8548,80 @@ def self_test():
         assert status == 503 and json.loads(live_error) == {
             "error": "current connections unavailable"
         }
+
+        web_delete_time = now_ts()
+        account_add(db_path, "delete-web", web_delete_time - 1)
+        account_disable(db_path, "delete-web", web_delete_time)
+        with closing(db_connect(db_path)) as db:
+            web_delete_account = db.execute(
+                """SELECT id, account_uid, disabled_revision
+                     FROM accounts WHERE name = 'delete-web'"""
+            ).fetchone()
+            web_agent = {
+                "checked_at": web_delete_time,
+                "agent_version": "0.2.0",
+                "mode": "shadow",
+                "auth_ok": True,
+                "auth_latency_ms": 1,
+                "cache_ok": True,
+                "cache_age_seconds": 0,
+                "cache_config_version": 1,
+                "stats_ok": None,
+                "last_sync_at": web_delete_time,
+                "last_report_at": None,
+                "applied_auth_revision": web_delete_account[
+                    "disabled_revision"
+                ],
+            }
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE enabled = 1""",
+                (
+                    web_delete_time,
+                    json.dumps({"agent": web_agent}, separators=(",", ":")),
+                ),
+            )
+        web_delete_id = web_delete_account["id"]
+        web_delete_uid = web_delete_account["account_uid"]
+        assert public_request(
+            "GET", f"/admin/account/{web_delete_id}/delete",
+            headers={"Cookie": cookie_pair},
+        )[0] == 404
+        status, _, web_delete_page = public_request(
+            "GET", f"/admin/account/{web_delete_id}",
+            headers={"Cookie": cookie_pair},
+        )
+        web_delete_text = web_delete_page.decode("utf-8")
+        assert status == 200 and "永久删除账号" in web_delete_text
+        assert "所有启用节点已确认停用快照" in web_delete_text
+        assert "account-title" in web_delete_text and "#" in web_delete_text
+        assert "192.0.2." not in web_delete_text
+        status, headers, _ = public_request(
+            "POST",
+            f"/admin/account/{web_delete_id}/delete",
+            urllib.parse.urlencode({"csrf": csrf, "account_uid": "0" * 32}),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == (
+            f"/admin/account/{web_delete_id}"
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT 1 FROM accounts WHERE id = ?", (web_delete_id,)
+            ).fetchone()
+        status, headers, _ = public_request(
+            "POST",
+            f"/admin/account/{web_delete_id}/delete",
+            urllib.parse.urlencode({
+                "csrf": csrf, "account_uid": web_delete_uid,
+            }),
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM accounts WHERE id = ?", (web_delete_id,)
+            ).fetchone()
         status, headers, _ = public_request(
             "POST",
             f"/admin/account/{bob_id}/quota",
@@ -8561,13 +9203,17 @@ def self_test():
         central_setup_time = now_ts()
         with closing(db_connect(central_path)) as db:
             db.execute(
-                "INSERT INTO accounts (id, name, tag, quota_bytes, created_at) "
-                "VALUES (1, 'central-a', '1001', ?, ?)",
+                "INSERT INTO accounts "
+                "(id, name, tag, account_uid, quota_bytes, created_at) "
+                "VALUES (1, 'central-a', '1001', "
+                "'00000000000000000000000000000101', ?, ?)",
                 (DEFAULT_QUOTA_BYTES, now_ts()),
             )
             db.execute(
-                "INSERT INTO accounts (id, name, tag, quota_bytes, created_at) "
-                "VALUES (2, 'central-b', '1002', ?, ?)",
+                "INSERT INTO accounts "
+                "(id, name, tag, account_uid, quota_bytes, created_at) "
+                "VALUES (2, 'central-b', '1002', "
+                "'00000000000000000000000000000102', ?, ?)",
                 (DEFAULT_QUOTA_BYTES, now_ts()),
             )
             db.execute(
@@ -9006,8 +9652,10 @@ def self_test():
             snapshot = json.loads(snapshot_response[2])
             assert snapshot["full"] is True
             assert set(snapshot) == {
-                "full", "generated_at", "config_version", "devices",
+                "full", "generated_at", "config_version", "auth_revision",
+                "devices",
             }
+            assert snapshot["auth_revision"] == 1
             assert any(
                 item["device_id"] == central_device_1
                 and item["credential_sha256"] == secret_hash(
@@ -9210,6 +9858,7 @@ def self_test():
                 "stats": {"ok": True},
                 "last_sync_at": heartbeat_time,
                 "last_report_at": heartbeat_time,
+                "applied_auth_revision": 1,
                 "connections": {
                     "observed_at": heartbeat_time,
                     "devices": {
@@ -9218,6 +9867,27 @@ def self_test():
                     },
                 },
             }
+            assert validate_heartbeat(
+                {**heartbeat, "applied_auth_revision": 1}, heartbeat_time + 5
+            )["applied_auth_revision"] == 1
+            valid_drain = {
+                "ordinary_online_devices": 1,
+                "ordinary_online_zero_since": None,
+                "pending_events": 0,
+                "last_traffic_sample_acked_at": heartbeat_time,
+            }
+            assert validate_heartbeat(
+                {**heartbeat, "drain": valid_drain}, heartbeat_time + 5
+            )["drain"] == valid_drain
+            for invalid_revision in (None, 0, True, MAX_SQLITE_INTEGER + 1):
+                try:
+                    validate_heartbeat(
+                        {**heartbeat, "applied_auth_revision": invalid_revision},
+                        heartbeat_time + 5,
+                    )
+                    raise AssertionError("invalid applied auth revision accepted")
+                except ValueError:
+                    pass
             invalid_shadow = {
                 **heartbeat,
                 "mode": "shadow",
@@ -9368,10 +10038,23 @@ def self_test():
 
             mixed_request_time = now_ts()
             multiplier_effective_at = mixed_request_time - 10
+            with closing(db_connect(central_path)) as db:
+                try:
+                    db.execute(
+                        "UPDATE nodes SET enabled = 1 WHERE id = 'node-a'"
+                    )
+                    raise AssertionError("node bypassed auth staging")
+                except sqlite3.IntegrityError:
+                    pass
             node_config_set(
                 central_path, "node-a", "192.0.2.10", 17729, 17749,
                 "a.example.test", 20, False,
             )
+            with closing(db_connect(central_path)) as db:
+                assert tuple(db.execute(
+                    """SELECT enabled, active, selectable, required_auth_revision
+                         FROM nodes WHERE id = 'node-a'"""
+                ).fetchone()) == (1, 0, 0, 1)
             try:
                 node_config_set(
                     central_path, "node-a", "192.0.2.10", 17729, 17749,
@@ -9428,17 +10111,19 @@ def self_test():
                 "traffic": {},
                 "online": {},
             }
+            lock_request_before = now_ts()
             at_response, at_canonical, _ = node_http(
                 "/internal/v1/traffic", at_effective, 14,
                 request_time=mixed_request_time,
             )
+            lock_request_after = now_ts()
             assert at_response[0] == 200
             assert_signed(at_response, at_canonical, 14)
             with closing(db_connect(central_path)) as db:
                 locked_at = db.execute(
                     "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
                 ).fetchone()[0]
-                assert locked_at == mixed_request_time
+                assert lock_request_before <= locked_at <= lock_request_after
 
             after_effective = {
                 "sampled_at": multiplier_effective_at + 1,
@@ -9607,6 +10292,7 @@ def self_test():
                 "stats": {"ok": True},
                 "last_sync_at": directory_time,
                 "last_report_at": directory_time,
+                "applied_auth_revision": 1,
                 "connections": {
                     "observed_at": directory_time,
                     "devices": {},
@@ -9625,9 +10311,13 @@ def self_test():
             with closing(db_connect(central_path)) as db:
                 closed_node = db.execute(
                     """SELECT id, active, enabled, selectable, config_version,
-                              last_seen_at, health_json
+                              last_seen_at, health_json, required_auth_revision
                          FROM nodes WHERE id = 'node-a'"""
                 ).fetchone()
+                assert closed_node["required_auth_revision"] is None
+                assert json.loads(closed_node["health_json"])["agent"][
+                    "applied_auth_revision"
+                ] == 1
             assert node_availability(
                 closed_node, directory_time, False
             )["unavailable_reason"] == "closed"
@@ -9866,6 +10556,567 @@ def self_test():
             missing_downloads.shutdown()
             missing_downloads.server_close()
             missing_thread.join()
+
+        bad_index_path = os.path.join(tmp, "bad-account-uid-index.db")
+        migrate_db(bad_index_path)
+        with closing(db_connect(bad_index_path)) as db:
+            db.execute("DROP INDEX accounts_account_uid")
+            db.execute(
+                "CREATE UNIQUE INDEX accounts_account_uid ON accounts(tag)"
+            )
+        try:
+            migrate_db(bad_index_path)
+            raise AssertionError("invalid account UID index was accepted")
+        except sqlite3.IntegrityError:
+            pass
+
+        bad_node_path = os.path.join(tmp, "bad-node-auth-stage.db")
+        migrate_db(bad_node_path)
+        with closing(db_connect(bad_node_path)) as db:
+            db.execute("DROP TRIGGER nodes_valid_state_insert")
+            db.execute("DROP TRIGGER nodes_valid_state_update")
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, selectable, config_version,
+                        key_ref, required_auth_revision)
+                     VALUES ('bad-stage', 'Bad stage', '192.0.2.50', 17729,
+                             17749, 'bad.example.test', 1, 0, 0, 0, 1,
+                             '/tmp/bad-stage.key', 1)"""
+            )
+        try:
+            migrate_db(bad_node_path)
+            raise AssertionError("invalid node authentication stage was accepted")
+        except sqlite3.IntegrityError:
+            pass
+
+        delete_path = os.path.join(tmp, "account-delete.db")
+        migrate_db(delete_path)
+        delete_time = 1_900_000_000
+        account_add(delete_path, "delete-me", delete_time - 3)
+        account_add(delete_path, "delete-me", delete_time - 3)
+        with closing(db_connect(delete_path)) as db:
+            delete_account = db.execute(
+                "SELECT id, account_uid FROM accounts WHERE name = 'delete-me'"
+            ).fetchone()
+            delete_account_id = delete_account["id"]
+            delete_account_uid = delete_account["account_uid"]
+            assert re.fullmatch(r"[0-9a-f]{32}", delete_account_uid)
+            assert auth_revision(db) == 1
+        try:
+            account_delete(
+                delete_path, delete_account_id, delete_account_uid,
+                timestamp=delete_time - 3,
+            )
+            raise AssertionError("enabled account was deleted")
+        except ValueError:
+            pass
+        account_disable(delete_path, "delete-me", delete_time - 2)
+        with closing(db_connect(delete_path)) as db:
+            disabled = db.execute(
+                """SELECT enabled, disabled_at, disabled_revision
+                     FROM accounts WHERE id = ?""",
+                (delete_account_id,),
+            ).fetchone()
+            assert tuple(disabled) == (0, delete_time - 2, 2)
+            assert auth_revision(db) == 2
+        account_add(delete_path, "delete-me", delete_time - 1)
+        with closing(db_connect(delete_path)) as db:
+            reenabled = db.execute(
+                """SELECT enabled, disabled_at, disabled_revision, account_uid
+                     FROM accounts WHERE id = ?""",
+                (delete_account_id,),
+            ).fetchone()
+            assert tuple(reenabled) == (1, None, None, delete_account_uid)
+            assert auth_revision(db) == 3
+        account_disable(delete_path, "delete-me", delete_time)
+        with closing(db_connect(delete_path)) as db:
+            disabled_revision = db.execute(
+                "SELECT disabled_revision FROM accounts WHERE id = ?",
+                (delete_account_id,),
+            ).fetchone()[0]
+            assert disabled_revision == 4 and auth_revision(db) == 4
+
+            agent = {
+                "checked_at": delete_time,
+                "agent_version": "0.2.0",
+                "mode": "shadow",
+                "auth_ok": True,
+                "auth_latency_ms": 1,
+                "cache_ok": True,
+                "cache_age_seconds": 0,
+                "cache_config_version": 1,
+                "stats_ok": None,
+                "last_sync_at": delete_time,
+                "last_report_at": None,
+            }
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, selectable, config_version,
+                        key_ref, last_seen_at, health_json)
+                     VALUES ('delete-node', 'Delete confirmation', '192.0.2.100',
+                             17729, 17749, 'delete.example.test', 1, 0, 1, 0,
+                             1, '/tmp/delete-node.key', ?, ?)""",
+                (
+                    delete_time,
+                    json.dumps({"agent": agent}, separators=(",", ":")),
+                ),
+            )
+            db.execute(
+                """INSERT INTO nodes
+                       (id, display_name, server_host, port_start, port_end, sni,
+                        priority, active, enabled, selectable, config_version,
+                        key_ref)
+                     VALUES ('retired-node', 'Retired node', '192.0.2.101',
+                             17729, 17749, 'retired.example.test', 2, 0, 0, 0,
+                             1, '/tmp/retired-node.key')"""
+            )
+            account = db.execute(
+                "SELECT enabled, disabled_revision FROM accounts WHERE id = ?",
+                (delete_account_id,),
+            ).fetchone()
+            blocked_readiness = account_delete_readiness(
+                db, account, delete_time
+            )
+            assert not blocked_readiness["ready"]
+            confirmed_agent = {**agent, "applied_auth_revision": disabled_revision}
+            assert node_auth_confirmation(
+                delete_time, confirmed_agent, disabled_revision,
+                disabled_revision, delete_time,
+            )[0]
+            assert not node_auth_confirmation(
+                delete_time - 46, confirmed_agent, disabled_revision,
+                disabled_revision, delete_time,
+            )[0]
+            assert not node_auth_confirmation(
+                delete_time, {**confirmed_agent, "cache_ok": False},
+                disabled_revision, disabled_revision, delete_time,
+            )[0]
+            assert not node_auth_confirmation(
+                delete_time,
+                {**confirmed_agent,
+                 "applied_auth_revision": disabled_revision + 1},
+                disabled_revision, disabled_revision, delete_time,
+            )[0]
+            db.execute(
+                "UPDATE nodes SET health_json = ? WHERE id = 'delete-node'",
+                (json.dumps(
+                    {"agent": confirmed_agent}, separators=(",", ":")
+                ),),
+            )
+            readiness = account_delete_readiness(db, account, delete_time)
+            assert readiness["ready"] and len(readiness["nodes"]) == 1
+            future_agent = {
+                **confirmed_agent,
+                "applied_auth_revision": disabled_revision + 1,
+            }
+            db.execute(
+                "UPDATE nodes SET health_json = ? WHERE id = 'delete-node'",
+                (json.dumps(
+                    {"agent": future_agent}, separators=(",", ":")
+                ),),
+            )
+            assert not account_delete_readiness(
+                db, account, delete_time
+            )["ready"]
+            db.execute(
+                "UPDATE nodes SET health_json = ? WHERE id = 'delete-node'",
+                (json.dumps(
+                    {"agent": confirmed_agent}, separators=(",", ":")
+                ),),
+            )
+            future_heartbeat = {
+                "checked_at": delete_time,
+                "agent_version": "0.2.0",
+                "mode": "shadow",
+                "auth": {"ok": True, "latency_ms": 1},
+                "cache": {
+                    "ok": True, "age_seconds": 0, "config_version": 1,
+                },
+                "stats": {"ok": None},
+                "last_sync_at": delete_time,
+                "last_report_at": None,
+                "connections": None,
+                "applied_auth_revision": disabled_revision + 1,
+            }
+            future_response = process_node_event(
+                delete_path, "delete-node", "future_revision_01", 1,
+                "POST", "/internal/v1/heartbeat",
+                json.dumps(
+                    future_heartbeat, separators=(",", ":")
+                ).encode(),
+                b"future", "/tmp/delete-node.key", delete_time,
+                NodeRuntimeState(),
+            )
+            assert future_response[:2] == (
+                400, b'{"error":"invalid request"}'
+            )
+
+            delete_device = "delete_device_0001"
+            delete_credential_hash = secret_hash("delete-credential")
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, activated_at)
+                     VALUES (?, ?, 'windows', ?, ?)""",
+                (
+                    delete_device, delete_account_id, delete_credential_hash,
+                    delete_time,
+                ),
+            )
+            db.execute(
+                """INSERT INTO activation_codes
+                       (code_hash, account_id, quota_bytes, expires_at,
+                        used_at, device_id)
+                     VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    secret_hash("delete-code"), delete_account_id,
+                    DEFAULT_QUOTA_BYTES, delete_time + 3600, delete_time,
+                    delete_device,
+                ),
+            )
+            db.execute(
+                """INSERT INTO account_sessions
+                       (token_hash, account_id, device_id, created_at, expires_at)
+                     VALUES (?, ?, ?, ?, ?)""",
+                (
+                    hashlib.sha256(b"delete-session").digest(),
+                    delete_account_id, delete_device, delete_time,
+                    delete_time + 3600,
+                ),
+            )
+            db.execute(
+                "INSERT INTO migration_codes VALUES (?, ?, ?, NULL)",
+                (
+                    hashlib.sha256(b"delete-migration").digest(),
+                    delete_account_id, delete_time + 3600,
+                ),
+            )
+            db.execute(
+                "INSERT INTO legacy_stats_baseline VALUES (?, 1, 2)",
+                (delete_device,),
+            )
+            db.execute(
+                "INSERT INTO domain_observations VALUES (?, ?, 'delete.example', 5)",
+                (delete_account_id, delete_time - delete_time % 300),
+            )
+            old_sample = hourly_keep_from(delete_time) - 3600
+            _record_stats(
+                db,
+                {delete_device: {"tx": 5, "rx": 7}},
+                {delete_device: 1},
+                old_sample,
+                60,
+                delete_time,
+            )
+            assert not db.execute(
+                "SELECT 1 FROM usage_hourly WHERE device_id = ? AND hour = ?",
+                (delete_device, old_sample),
+            ).fetchone()
+            assert tuple(db.execute(
+                "SELECT tx, rx FROM usage_monthly WHERE account_id = ?",
+                (delete_account_id,),
+            ).fetchone()) == (5, 7)
+            keep_from = hourly_keep_from(delete_time)
+            db.executemany(
+                """INSERT INTO usage_hourly
+                       (device_id, hour, tx, rx, online_seconds)
+                     VALUES (?, ?, 1, 2, 3)""",
+                (
+                    (delete_device, keep_from - 3600),
+                    (delete_device, keep_from),
+                ),
+            )
+            snapshot_request = b"{}"
+            db.execute(
+                """INSERT INTO node_events
+                       (node_id, instance_id, sequence, method, path, body_hash,
+                        received_at, response_status, response_body)
+                     VALUES ('delete-node', 'delete_instance_01', 1, 'POST',
+                             '/internal/v1/auth/snapshot', ?, ?, 200, ?)""",
+                (
+                    hashlib.sha256(snapshot_request).digest(), delete_time,
+                    delete_credential_hash.hex().encode(),
+                ),
+            )
+
+        cleanup_retained_data(delete_path, delete_time)
+        with closing(db_connect(delete_path)) as db:
+            assert [row[0] for row in db.execute(
+                "SELECT hour FROM usage_hourly ORDER BY hour"
+            )] == [hourly_keep_from(delete_time)]
+        detail = admin_account_detail(
+            delete_path, delete_account_id, delete_time
+        )
+        assert len(detail["hourly"]) == 48
+        assert detail["hourly"][0]["hour"] == delete_time - delete_time % 3600
+        assert detail["hourly"][-1]["hour"] == hourly_keep_from(delete_time)
+        audit_hour = delete_time - delete_time % 3600
+        for audit_time in (audit_hour, audit_hour + 1800):
+            audit_rows = admin_account_detail(
+                delete_path, delete_account_id, audit_time
+            )["hourly"]
+            assert len(audit_rows) == 48
+            assert audit_rows[0]["hour"] == audit_hour
+            assert audit_rows[-1]["hour"] == audit_hour - 47 * 3600
+        assert detail["deletion"]["ready"]
+        ready_page = admin_account_page(detail, "delete-csrf").decode("utf-8")
+        blocked_page = admin_account_page(
+            {**detail, "deletion": blocked_readiness}, "delete-csrf"
+        ).decode("utf-8")
+        assert '<th>固定时间段</th>' in ready_page
+        assert '<span class="account-tag">#' in ready_page
+        assert (
+            '<button class="danger" type="submit">永久删除账号</button>'
+            in ready_page
+        )
+        assert (
+            '<button class="danger" type="submit" disabled '
+            'aria-disabled="true">永久删除账号</button>' in blocked_page
+        )
+        assert "192.0.2.100" not in ready_page
+        assert format_audit_duration(360061) == "100:01:01"
+        assert re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2} (?P<hour>[0-9]{2}):00:00–"
+            r"(?P=hour):59:59 UTC\+8",
+            format_hour_range(hourly_keep_from(delete_time)),
+        )
+        with closing(db_connect(delete_path)) as db:
+            revision_before_rejected_delete = auth_revision(db)
+        for invalid_uid in (
+            "0" * 31, "0" * 33, "g" * 32, "é" * 32,
+        ):
+            try:
+                account_delete(
+                    delete_path, delete_account_id, invalid_uid,
+                    timestamp=delete_time,
+                )
+                raise AssertionError("invalid account uid was accepted")
+            except ValueError:
+                pass
+        try:
+            account_delete(
+                delete_path, delete_account_id, "0" * 32,
+                timestamp=delete_time,
+            )
+            raise AssertionError("stale account uid was accepted")
+        except ValueError:
+            pass
+        with closing(db_connect(delete_path)) as db:
+            assert auth_revision(db) == revision_before_rejected_delete
+            assert db.execute(
+                "SELECT 1 FROM accounts WHERE id = ?", (delete_account_id,)
+            ).fetchone()
+            db.execute(
+                """CREATE TRIGGER abort_delete_device
+                     BEFORE DELETE ON devices BEGIN
+                       SELECT RAISE(ABORT, 'test delete failure');
+                     END"""
+            )
+        try:
+            account_delete(
+                delete_path, delete_account_id, delete_account_uid,
+                timestamp=delete_time,
+            )
+            raise AssertionError("partial account delete committed")
+        except sqlite3.IntegrityError:
+            pass
+        with closing(db_connect(delete_path)) as db:
+            assert auth_revision(db) == revision_before_rejected_delete
+            assert db.execute(
+                "SELECT COUNT(*) FROM devices WHERE account_id = ?",
+                (delete_account_id,),
+            ).fetchone()[0] == 1
+            assert db.execute(
+                """SELECT response_status FROM node_events
+                     WHERE node_id = 'delete-node' AND sequence = 1
+                       AND path = '/internal/v1/auth/snapshot'"""
+            ).fetchone()[0] == 200
+            db.execute("DROP TRIGGER abort_delete_device")
+
+        delete_runtime = NodeRuntimeState()
+        old_connections = {delete_device: ("delete.example",)}
+        delete_runtime.update_connections(
+            "delete-node", delete_time, old_connections, delete_time,
+            disabled_revision,
+        )
+        late_callback = lambda: delete_runtime.update_connections(
+            "delete-node", delete_time + 100, old_connections,
+            delete_time + 100, disabled_revision,
+        )
+        late_clear = lambda: delete_runtime.clear_connections(
+            "delete-node", delete_time + 100, disabled_revision
+        )
+        assert account_delete(
+            delete_path, delete_account_id, delete_account_uid,
+            delete_runtime, delete_time,
+        ) == {"account_id": delete_account_id, "auth_revision": 5}
+        late_callback()
+        with delete_runtime.lock:
+            assert delete_device not in delete_runtime.connections[
+                "delete-node"
+            ]["devices"]
+        replacement_connections = {delete_device: ("replacement.example",)}
+        delete_runtime.update_connections(
+            "delete-node", delete_time + 2, replacement_connections,
+            delete_time + 2, 5,
+        )
+        late_callback()
+        late_clear()
+        with delete_runtime.lock:
+            assert delete_runtime.connections["delete-node"]["devices"] == (
+                replacement_connections
+            )
+        window_runtime = NodeRuntimeState()
+        window_runtime.update_connections(
+            "delete-node", delete_time, old_connections, delete_time,
+            disabled_revision,
+        )
+        window_runtime.update_connections(
+            "delete-node", delete_time + 1, replacement_connections,
+            delete_time + 1, 5,
+        )
+        window_runtime.forget_devices([delete_device], 5)
+        with window_runtime.lock:
+            assert window_runtime.connections["delete-node"]["devices"] == (
+                replacement_connections
+            )
+        with closing(db_connect(delete_path)) as db:
+            for table in (
+                "accounts", "devices", "activation_codes", "usage_hourly",
+                "usage_monthly", "legacy_stats_baseline",
+                "domain_observations", "account_sessions", "migration_codes",
+            ):
+                assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+            replay = db.execute(
+                """SELECT node_id, instance_id, sequence, method, path,
+                          body_hash, received_at, response_status, response_body
+                     FROM node_events
+                    WHERE node_id = 'delete-node'
+                      AND path = '/internal/v1/auth/snapshot'"""
+            ).fetchone()
+            assert tuple(replay) == (
+                "delete-node", "delete_instance_01", 1, "POST",
+                "/internal/v1/auth/snapshot",
+                hashlib.sha256(snapshot_request).digest(), delete_time,
+                409, b'{"error":"snapshot_superseded"}',
+            )
+            assert auth_revision(db) == 5
+        replay_response = process_node_event(
+            delete_path, "delete-node", "delete_instance_01", 1, "POST",
+            "/internal/v1/auth/snapshot", b"{}", b"retry",
+            "/tmp/delete-node.key", delete_time + 1, delete_runtime,
+        )
+        assert replay_response[:2] == (
+            409, b'{"error":"snapshot_superseded"}'
+        )
+        try:
+            process_node_event(
+                delete_path, "delete-node", "delete_instance_01", 1,
+                "POST", "/internal/v1/auth/snapshot", b'{"changed":true}',
+                b"conflict", "/tmp/delete-node.key", delete_time + 1,
+                delete_runtime,
+            )
+            raise AssertionError("changed replay body was accepted")
+        except NodeConflict:
+            pass
+        new_snapshot = process_node_event(
+            delete_path, "delete-node", "delete_instance_01", 2, "POST",
+            "/internal/v1/auth/snapshot", b"{}", b"new",
+            "/tmp/delete-node.key", delete_time + 1, delete_runtime,
+        )
+        assert new_snapshot[0] == 200
+        assert json.loads(new_snapshot[1])["auth_revision"] == 5
+        assert delete_device.encode() not in new_snapshot[1]
+
+        account_add(delete_path, "replacement", delete_time + 2)
+        with closing(db_connect(delete_path)) as db:
+            replacement = db.execute(
+                "SELECT id, account_uid FROM accounts WHERE name = 'replacement'"
+            ).fetchone()
+            assert replacement["id"] == delete_account_id
+            assert replacement["account_uid"] != delete_account_uid
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, activated_at)
+                     VALUES (?, ?, 'windows', ?, ?)""",
+                (
+                    delete_device, replacement["id"],
+                    secret_hash("replacement-credential"), delete_time + 2,
+                ),
+            )
+        old_cache_heartbeat = {
+            "checked_at": delete_time + 2,
+            "agent_version": "0.2.0",
+            "mode": "active",
+            "auth": {"ok": True, "latency_ms": 1},
+            "cache": {"ok": True, "age_seconds": 0, "config_version": 1},
+            "stats": {"ok": True},
+            "last_sync_at": delete_time + 2,
+            "last_report_at": delete_time + 2,
+            "connections": {
+                "observed_at": delete_time + 2,
+                "devices": {delete_device: ["stale.example"]},
+            },
+            "applied_auth_revision": disabled_revision,
+        }
+        old_cache_body = json.dumps(
+            old_cache_heartbeat, separators=(",", ":")
+        ).encode()
+        restarted_runtime = NodeRuntimeState()
+        assert process_node_event(
+            delete_path, "delete-node", "old_cache_reuse_01", 1,
+            "POST", "/internal/v1/heartbeat", old_cache_body,
+            b"old-cache", "/tmp/delete-node.key", delete_time + 2,
+            restarted_runtime,
+        )[0] == 200
+        missing_revision = dict(old_cache_heartbeat)
+        missing_revision.pop("applied_auth_revision")
+        assert process_node_event(
+            delete_path, "delete-node", "old_agent_reuse_01", 1,
+            "POST", "/internal/v1/heartbeat",
+            json.dumps(missing_revision, separators=(",", ":")).encode(),
+            b"old-agent", "/tmp/delete-node.key", delete_time + 2,
+            restarted_runtime,
+        )[0] == 200
+        with restarted_runtime.lock:
+            assert restarted_runtime.connections == {}
+        fresh_connections = {delete_device: ["fresh.example"]}
+        fresh_heartbeat = {
+            **old_cache_heartbeat,
+            "checked_at": delete_time + 3,
+            "last_sync_at": delete_time + 3,
+            "last_report_at": delete_time + 3,
+            "connections": {
+                "observed_at": delete_time + 3,
+                "devices": fresh_connections,
+            },
+            "applied_auth_revision": 5,
+        }
+        assert process_node_event(
+            delete_path, "delete-node", "fresh_cache_reuse_01", 1,
+            "POST", "/internal/v1/heartbeat",
+            json.dumps(fresh_heartbeat, separators=(",", ":")).encode(),
+            b"fresh-cache", "/tmp/delete-node.key", delete_time + 3,
+            restarted_runtime,
+        )[0] == 200
+        with restarted_runtime.lock:
+            assert restarted_runtime.connections["delete-node"]["devices"] == {
+                delete_device: ("fresh.example",)
+            }
+        account_disable(delete_path, "replacement", delete_time + 3)
+        try:
+            account_delete(
+                delete_path, delete_account_id, delete_account_uid,
+                timestamp=delete_time + 3,
+            )
+            raise AssertionError("reused numeric id accepted an old uid")
+        except ValueError:
+            pass
+        with closing(db_connect(delete_path)) as db:
+            assert db.execute(
+                "SELECT account_uid FROM accounts WHERE id = ?", (delete_account_id,)
+            ).fetchone()[0] == replacement["account_uid"]
 
         device_revoke(db_path, request["device_id"])
         assert record_stats(
