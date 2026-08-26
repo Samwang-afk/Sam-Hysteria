@@ -469,7 +469,10 @@ def self_test() -> None:
                     ),
                 )
             account_id = db.execute(
-                "INSERT INTO accounts(name, tag, quota_bytes, created_at) VALUES ('sentinel', '1234', 1024, 1)"
+                """INSERT INTO accounts
+                       (name, tag, account_uid, quota_bytes, created_at)
+                     VALUES ('sentinel', '1234',
+                             '00000000000000000000000000000001', 1024, 1)"""
             ).lastrowid
             db.execute(
                 """INSERT INTO devices
