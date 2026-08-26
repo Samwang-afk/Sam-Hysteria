@@ -468,33 +468,6 @@ fi
 rm -f -- "$init_output"
 trap - EXIT HUP INT TERM
 
-if ! runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$STATE_DIR/control.db" <<'PY'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-keys = {row[0] for row in db.execute("SELECT key FROM meta WHERE key IN ('admin_stepup_salt','admin_stepup_hash')")}
-raise SystemExit(0 if len(keys) == 2 else 1)
-PY
-then
-  stepup_tmp=$(mktemp /root/.sam-control-stepup.XXXXXX)
-  runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" \
-    --config "$CONFIG_DIR/config.json" admin-stepup-password-reset > "$stepup_tmp"
-  install -m 0600 -o root -g root "$stepup_tmp" /root/sam-control-initial-stepup.txt
-  rm -f -- "$stepup_tmp"
-fi
-
-if ! runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$STATE_DIR/control.db" <<'PY'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-raise SystemExit(0 if db.execute("SELECT 1 FROM meta WHERE key='admin_nfc_hash'").fetchone() else 1)
-PY
-then
-  nfc_tmp=$STATE_DIR/.nfc-url.$$
-  runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" \
-    --config "$CONFIG_DIR/config.json" admin-nfc-reset "$nfc_tmp" >/dev/null
-  install -m 0600 -o root -g root "$nfc_tmp" /root/sam-control-nfc-url.txt
-  rm -f -- "$nfc_tmp"
-fi
-
 if [ -n "$PROBE_CONFIG_SOURCE" ]; then
   if [ -e "$CONFIG_DIR/probe.json" ]; then
     /usr/bin/python3 - "$PROBE_CONFIG_SOURCE" "$CONFIG_DIR/probe.json" <<'PY'
@@ -616,5 +589,4 @@ done
 
 echo "central control package installed"
 echo "read and then delete any new /root/sam-control-initial-*.txt files"
-echo "NFC URL, if newly created: /root/sam-control-nfc-url.txt"
 echo "verify with: $APP_DIR/install-central.sh --check"
