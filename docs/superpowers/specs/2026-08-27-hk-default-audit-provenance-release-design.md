@@ -7,9 +7,11 @@ Status: Approved for implementation
 
 Deliver three linked production changes:
 
-1. Make `hk-prem` the default node after it passes the existing health gates.
-2. Publish the already-built Windows 0.2.2 client on the public download page.
+1. Make `hk-prem` the default node and make all three production nodes selectable after they pass the existing health gates.
+2. Fix stale monthly usage in Android and Windows, then publish release 0.2.3 on the public download page.
 3. Preserve and display the source node for current connections, domain observations, and hourly traffic audit data.
+4. Add coordinated client and node-version readiness gates before production activation.
+5. Complete automated, headless real-tunnel, and simulated account-lifecycle acceptance tests.
 
 Existing quota calculation, traffic multipliers, account totals, and explicit client node selections must remain unchanged.
 
@@ -17,9 +19,11 @@ Existing quota calculation, traffic multipliers, account totals, and explicit cl
 
 - `my-prem` is the healthy default and remains selectable.
 - `hk-prem` is switched to HTTP Auth but its Agent is still in `shadow` mode. It is closed centrally and cannot safely become default yet.
-- Windows 0.2.2 and its SHA-256 file are already present on the download server. The public page still renders 0.2.1 because the running `sam-control` uses older page code.
+- Windows 0.2.2 and its SHA-256 file are already present on the download server. The public page still renders 0.2.1 because the running `sam-control` uses older page code. The next coordinated client release is 0.2.3.
 - Signed node requests already carry a verified `node_id`. The central service drops that identity when writing domain and aggregate traffic records.
 - Historical domain and traffic rows cannot be attributed reliably to a node.
+- Both clients display `subscription.used_bytes` from an encrypted local session snapshot. Neither client refreshes the Profile periodically during a stable connection, so its monthly usage can remain stale until restart, reconnect, or another exceptional refresh trigger.
+- Node traffic is sampled every 60 seconds. Central Profile and administrator views both use the same weighted `charged_decibytes` value, so the expected visible delay after this fix is at most roughly two sampling periods rather than indefinite.
 
 ## Design
 
@@ -75,29 +79,49 @@ The same hostname observed through two nodes is displayed as two rows. Historica
 
 The existing node health and event records already carry node IDs and need no new general-purpose event viewer.
 
+### Client usage synchronization
+
+The central Profile remains the only source of truth for monthly usage. Local Core counters are used only for instantaneous upload/download rates and must never be added to the monthly total because they cannot reproduce multi-device aggregation, Rule-mode bypasses, or per-node billing multipliers.
+
+Android and Windows perform a quiet Profile refresh immediately when their foreground UI becomes active and every 60 seconds while the client is active. A successful response updates account, subscription, billing period, and access state without changing the selected connection or restarting the Core when connection metadata is unchanged. A timeout or ordinary server error keeps the last valid snapshot and does not surface a migration error or interrupt an existing tunnel.
+
+The refresh path is single-flight and uses the existing session revision/token checks so an older response cannot overwrite a concurrent login, line change, reconnect, or logout. If the server reports an expired, disabled, quota-exhausted, or unsupported client, that authoritative denial is committed and the client must not fall back to an older allowed snapshot.
+
+### Version readiness gates
+
+Client minimum versions are stored in the existing central `meta` table with one value for Android and one for Windows. A missing value means the gate is off. Versions use strict three-part numeric comparison.
+
+New Android and Windows clients send their current version on activation/login/upgrade and every authenticated Profile request. If a configured minimum is not met, account endpoints return HTTP 426 with `client_update_required`, the required version, and the HTTPS download-page URL. The clients treat this as the only Profile error that cannot fall back to cached credentials. Node Auth snapshots also mark under-minimum Android/Windows devices disabled, preventing an old Core from bypassing the startup check. iOS and macOS behavior is unchanged.
+
+Production rollout is staged: deploy the central capability with gates off, publish and verify 0.2.3, inspect active-device versions, then enable the lowest minimum that does not unexpectedly disconnect an existing supported device. Raising the minimum to 0.2.3 is a separate operational action after adoption is confirmed.
+
+Node readiness additionally rejects a selectable transition when the reported Agent version is not in the central supported-version set. This check uses the existing heartbeat `agent_version` and does not change the Agent wire format.
+
 ### Public download page
 
-Deploy the current Windows 0.2.2 page code and restart `sam-control`; the binary does not need to be rebuilt or uploaded again.
+Build and publish coordinated Android and Windows 0.2.3 artifacts after the client synchronization and version handling tests pass. Restart `sam-control` with the matching generated page.
 
-The central installer check must verify that the live page contains both the configured Windows artifact name and its displayed version. This keeps the static artifact and generated page from drifting again without adding a separate release service.
+The central installer and service startup checks must verify that the configured Android and Windows artifact names, displayed versions, files, and SHA-256 sidecars agree. This keeps the static artifacts and generated page from drifting again without adding a separate release service.
 
 ### Hong Kong default transition
 
 The production sequence is intentionally ordered:
 
 1. Deploy and verify the central schema and application update.
-2. Run `sam-standalone-node-agentctl commit` on Hong Kong.
-3. Wait until Hong Kong reports Agent `active`, fresh cache, successful Auth/Stats, and a successful central probe.
-4. Enable `selectable` for `hk-prem` through the existing administrator control.
-5. Recheck health immediately before changing the default.
-6. Set `hk-prem` as the sole central `active` node.
-7. Verify Hong Kong is default and both Hong Kong and Malaysia are selectable and cache-synchronized.
+2. Verify the supported Agent version on Malaysia, Hong Kong, and Japan.
+3. Commit the Hong Kong and Japan standalone Agents one at a time.
+4. Wait until each reports Agent `active`, fresh cache, successful Auth/Stats, and a successful central probe.
+5. Enable `selectable` for `hk-prem` and `jp-prem` through the existing administrator control.
+6. Recheck all three nodes immediately before changing the default.
+7. Set `hk-prem` as the sole central `active` node.
+8. Verify Hong Kong is default and all three nodes are selectable, healthy, and cache-synchronized.
 
-Malaysia remains enabled, selectable, and available as a manual fallback. Existing clients with an explicit saved node retain that choice; Hong Kong becomes the default for new or unselected clients.
+Malaysia and Japan remain enabled, selectable, and available as manual fallbacks. Existing clients with an explicit saved node retain that choice; Hong Kong becomes the default for new or unselected clients.
 
 ## Failure Handling and Rollback
 
 - If Hong Kong commit fails, run the existing standalone-node rollback and leave it closed.
+- If Japan commit fails, roll Japan back independently; do not change the healthy Malaysia/Hong Kong state.
 - If Hong Kong becomes unhealthy before the default switch, do not change the default.
 - If it fails after the switch, restore Malaysia as default before investigating Hong Kong.
 - Application deployment uses the existing backup and atomic replacement flow.
@@ -113,19 +137,22 @@ Automated checks must cover:
 - the existing global domain capacity limit across nodes;
 - traffic aggregate totals matching the sum of tagged and unknown provenance rows;
 - unchanged quota and 2.2x Malaysia billing behavior;
+- quiet Android and Windows Profile refresh, single-flight concurrency, ordinary-error fallback, and non-fallback HTTP 426 handling;
+- numeric client-version comparisons and disabled Auth snapshots for under-minimum Android/Windows devices;
+- node readiness rejection for an unsupported Agent version;
 - structured current connections retaining duplicate hostnames from different nodes;
 - HTML escaping and four-column empty states in the administrator tables;
-- download page references to Windows 0.2.2 and its checksum;
+- download page references to Android and Windows 0.2.3 and their checksums;
 - existing central self-test and migration validator.
 
 Production acceptance requires:
 
-- Windows 0.2.2 page link and displayed version return HTTP 200;
-- the remote Windows SHA-256 remains `1c7720680e512d06c939cbf98e1e02aba9a49671cf08788296ac9d40f992c82d`;
+- Android and Windows 0.2.3 page links, displayed versions, Range requests, and SHA-256 sidecars return valid responses;
 - `hk-prem` is default, healthy, selectable, and cache-synchronized;
-- `my-prem` remains healthy and selectable;
-- a dedicated test account can connect through Hong Kong and produce node-labeled current connection, domain, and hourly traffic rows;
+- `my-prem` and `jp-prem` remain healthy and selectable;
+- a disposable dedicated account can register, claim/login, obtain each line, establish a real tunnel through each of the three nodes, resolve DNS, reach an external HTTPS endpoint, and produce node-labeled current connection, domain, and hourly traffic rows;
 - account quota totals remain consistent before and after deployment.
+- simulated unsupported-version, expired, disabled, quota-exhausted, reconnect, and rollback paths behave as specified.
 
 ## Non-goals
 
@@ -134,3 +161,5 @@ Production acceptance requires:
 - Do not force existing clients away from a manually selected node.
 - Do not add a new audit/event page or a release-management service.
 - Do not change node pricing or traffic multipliers.
+- Do not estimate monthly account usage from local Core counters.
+- Do not enable a disruptive 0.2.3 minimum-version cutoff before active-device adoption has been inspected.
