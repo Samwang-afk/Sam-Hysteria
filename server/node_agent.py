@@ -49,6 +49,10 @@ DOMAIN_DEVICE_LIMIT = 256
 DOMAIN_TOTAL_LIMIT = 4096
 DOMAIN_EVENT_PAIR_LIMIT = 1024
 KICK_BATCH_LIMIT = 256
+FLUSH_EVENT_LIMIT = 10000
+MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
+HANDOFF_TRAFFIC_META = "handoff_traffic_v1"
+ACTIVATION_BASELINE_SOURCE_META = "activation_baseline_source_sha256_v1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -278,6 +282,31 @@ def read_private_file(path, limit=512):
     if not raw or len(raw) > limit:
         raise ValueError("invalid private file")
     return raw.rstrip(b"\r\n")
+
+
+def read_activation_seed_file(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("activation baseline seed path must be absolute")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError("invalid activation baseline seed")
+        if os.name != "nt" and (
+            details.st_uid not in {0, os.geteuid()}
+            or stat.S_IMODE(details.st_mode) & 0o027
+        ):
+            raise ValueError("insecure activation baseline seed")
+        raw = os.read(descriptor, MAX_STATS_BODY + 1)
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > MAX_STATS_BODY:
+        raise ValueError("invalid activation baseline seed")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("invalid activation baseline seed") from None
 
 
 def decode_node_key(value):
@@ -580,14 +609,20 @@ def stream_hostname(stream):
 
 
 def validate_snapshot(payload, timestamp):
-    if not isinstance(payload, dict) or set(payload) != {
-        "full", "generated_at", "config_version", "devices"
+    required = {"full", "generated_at", "config_version", "devices"}
+    if not isinstance(payload, dict) or frozenset(payload) not in {
+        frozenset(required), frozenset(required | {"migration_source_sha256"})
     }:
         raise AgentError("invalid auth snapshot")
+    source_digest = payload.get("migration_source_sha256")
     if (
         payload["full"] is not True
         or not bounded_int(payload["generated_at"], 0, timestamp + 60)
         or not bounded_int(payload["config_version"], 1, (1 << 63) - 1)
+        or source_digest is not None
+        and not isinstance(source_digest, str)
+        or isinstance(source_digest, str)
+        and not re.fullmatch(r"[0-9a-f]{64}", source_digest)
         or not isinstance(payload["devices"], list)
         or len(payload["devices"]) > 100000
     ):
@@ -645,6 +680,11 @@ def apply_snapshot(db, payload, timestamp, records=None):
     )
     set_meta(db, "last_sync_at", timestamp)
     set_meta(db, "config_version", payload["config_version"])
+    source_digest = payload.get("migration_source_sha256")
+    if source_digest is None:
+        delete_meta(db, MIGRATION_SOURCE_SHA256_META)
+    else:
+        set_meta(db, MIGRATION_SOURCE_SHA256_META, source_digest)
     probes = [record[0] for record in records if record[4]]
     if probes:
         set_meta(db, "probe_device_id", probes[0])
@@ -1000,6 +1040,16 @@ class NodeAgent:
                 pass
             return True
 
+    def flush_events(self, limit=FLUSH_EVENT_LIMIT):
+        if not bounded_int(limit, 1, FLUSH_EVENT_LIMIT):
+            raise AgentError("invalid event flush limit")
+        sent = 0
+        while sent < limit and self.send_once():
+            sent += 1
+        if self.current_event() is not None:
+            raise AgentError("too many pending events to flush")
+        return sent
+
     @mode_locked
     def flush_kicks(self):
         if self.mode() != "active":
@@ -1049,6 +1099,218 @@ class NodeAgent:
             cleaned[device_id] = count
         return cleaned
 
+    def persisted_handoff(self, db):
+        raw = meta_value(db, HANDOFF_TRAFFIC_META)
+        if raw is None:
+            return None
+        try:
+            handoff = json.loads(raw)
+            if (
+                not isinstance(handoff, dict)
+                or set(handoff) != {"sequence", "traffic"}
+                or not bounded_int(handoff["sequence"], 0, (1 << 63) - 1)
+            ):
+                raise AgentError("invalid handoff checkpoint")
+            traffic = self.validate_traffic(handoff["traffic"])
+        except (OSError, TypeError, json.JSONDecodeError):
+            raise AgentError("invalid handoff checkpoint") from None
+        return {"sequence": handoff["sequence"], "traffic": traffic}
+
+    def validate_activation_seed(self, document):
+        if (
+            not isinstance(document, dict)
+            or set(document) != {"source_sha256", "traffic"}
+            or not isinstance(document["source_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", document["source_sha256"])
+        ):
+            raise AgentError("invalid activation baseline seed")
+        try:
+            traffic = self.validate_traffic(document["traffic"])
+        except OSError:
+            raise AgentError("invalid activation baseline seed") from None
+        if set(traffic) != set(document["traffic"]):
+            raise AgentError("invalid activation baseline seed")
+        return document["source_sha256"], traffic
+
+    @mode_locked
+    def seed_activation_baseline(self, document, timestamp=None):
+        source_digest, traffic = self.validate_activation_seed(document)
+        timestamp = now_ts() if timestamp is None else timestamp
+        with closing(db_connect(self.cfg["db"])) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if meta_value(db, "mode") != "shadow":
+                    raise AgentError("Agent is not shadow")
+                if meta_value(db, HANDOFF_TRAFFIC_META) is not None:
+                    raise AgentError("handoff checkpoint is still present")
+                if db.execute("SELECT 1 FROM events LIMIT 1").fetchone():
+                    raise AgentError("pending events prevent baseline seed")
+                try:
+                    last_sync = int(meta_value(db, "last_sync_at"))
+                except (TypeError, ValueError):
+                    last_sync = None
+                if last_sync is None or not (
+                    timestamp - CACHE_MAX_AGE <= last_sync <= timestamp + 60
+                ):
+                    raise AgentError("auth cache is not fresh")
+                cached_source = meta_value(db, MIGRATION_SOURCE_SHA256_META)
+                if (
+                    cached_source is None
+                    or not re.fullmatch(r"[0-9a-f]{64}", cached_source)
+                    or not hmac.compare_digest(source_digest, cached_source)
+                ):
+                    raise AgentError("activation source does not match auth cache")
+                probe = meta_value(db, "probe_device_id")
+                known = {
+                    row["device_id"]
+                    for row in db.execute("SELECT device_id FROM auth_cache")
+                }
+                if any(
+                    device_id not in known or device_id == probe
+                    for device_id in traffic
+                ):
+                    raise AgentError("activation baseline does not match auth cache")
+                db.execute("DELETE FROM traffic_baseline")
+                db.executemany(
+                    "INSERT INTO traffic_baseline (device_id, tx, rx) VALUES (?, ?, ?)",
+                    (
+                        (device_id, counters["tx"], counters["rx"])
+                        for device_id, counters in traffic.items()
+                    ),
+                )
+                previous_source = meta_value(db, ACTIVATION_BASELINE_SOURCE_META)
+                try:
+                    previous_seeded_at = int(
+                        meta_value(db, "last_traffic_sample_at")
+                    )
+                except (TypeError, ValueError):
+                    previous_seeded_at = None
+                if previous_source != source_digest or previous_seeded_at is None:
+                    set_meta(db, "last_traffic_sample_at", timestamp)
+                set_meta(db, ACTIVATION_BASELINE_SOURCE_META, source_digest)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        return traffic
+
+    @mode_locked
+    def clear_handoff(self, sequence):
+        if not bounded_int(sequence, 0, (1 << 63) - 1):
+            raise AgentError("invalid handoff sequence")
+        with closing(db_connect(self.cfg["db"])) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if meta_value(db, "mode") != "shadow":
+                    raise AgentError("Agent is not shadow")
+                handoff = self.persisted_handoff(db)
+                if handoff is None:
+                    db.commit()
+                    return False
+                if handoff["sequence"] != sequence:
+                    raise AgentError("handoff sequence does not match")
+                if db.execute(
+                    "SELECT 1 FROM events WHERE sequence = ?", (sequence,)
+                ).fetchone():
+                    raise AgentError("handoff event is not acknowledged")
+                delete_meta(db, HANDOFF_TRAFFIC_META)
+                db.commit()
+                return True
+            except Exception:
+                db.rollback()
+                raise
+
+    def require_activation_seed(self, db, timestamp, require_fresh):
+        if meta_value(db, HANDOFF_TRAFFIC_META) is not None:
+            raise AgentError("handoff checkpoint is still present")
+        cached_source = meta_value(db, MIGRATION_SOURCE_SHA256_META)
+        seeded_source = meta_value(db, ACTIVATION_BASELINE_SOURCE_META)
+        if (
+            cached_source is None
+            or seeded_source is None
+            or not re.fullmatch(r"[0-9a-f]{64}", cached_source)
+            or not re.fullmatch(r"[0-9a-f]{64}", seeded_source)
+            or not hmac.compare_digest(cached_source, seeded_source)
+        ):
+            raise AgentError("activation baseline is not seeded for this source")
+        if require_fresh:
+            try:
+                last_sync = int(meta_value(db, "last_sync_at"))
+            except (TypeError, ValueError):
+                last_sync = None
+            if last_sync is None or not (
+                timestamp - CACHE_MAX_AGE <= last_sync <= timestamp + 60
+            ):
+                raise AgentError("auth cache is not fresh")
+        return seeded_source
+
+    def queue_traffic_sample(self, db, traffic, online, timestamp):
+        probe = meta_value(db, "probe_device_id")
+        known = {
+            row["device_id"]
+            for row in db.execute("SELECT device_id FROM auth_cache")
+        }
+        traffic = {
+            device_id: values
+            for device_id, values in traffic.items()
+            if device_id in known and device_id != probe
+        }
+        online = {
+            device_id: count
+            for device_id, count in online.items()
+            if device_id in known and device_id != probe
+        }
+        try:
+            previous_sample = int(meta_value(db, "last_traffic_sample_at"))
+            interval = max(1, min(300, timestamp - previous_sample))
+        except (TypeError, ValueError):
+            interval = 60
+        delta = {}
+        for device_id, values in traffic.items():
+            previous = db.execute(
+                "SELECT tx, rx FROM traffic_baseline WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+            if previous is None or (
+                values["tx"] < previous["tx"]
+                or values["rx"] < previous["rx"]
+            ):
+                tx, rx = values["tx"], values["rx"]
+            else:
+                tx = values["tx"] - previous["tx"]
+                rx = values["rx"] - previous["rx"]
+            if tx or rx:
+                delta[device_id] = {"tx": tx, "rx": rx}
+            db.execute(
+                """INSERT INTO traffic_baseline (device_id, tx, rx)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(device_id) DO UPDATE SET
+                       tx = excluded.tx, rx = excluded.rx""",
+                (device_id, values["tx"], values["rx"]),
+            )
+        missing = [
+            (row["device_id"],)
+            for row in db.execute("SELECT device_id FROM traffic_baseline")
+            if row["device_id"] not in traffic
+        ]
+        db.executemany(
+            "DELETE FROM traffic_baseline WHERE device_id = ?", missing
+        )
+        ensure_reportable_traffic(delta)
+        sequence = enqueue(
+            db,
+            "/internal/v1/traffic",
+            {
+                "sampled_at": timestamp,
+                "interval_seconds": interval,
+                "traffic": delta,
+                "online": online,
+            },
+            timestamp,
+        )
+        set_meta(db, "last_traffic_sample_at", timestamp)
+        return traffic, sequence
+
     @mode_locked
     def collect_traffic_once(self, timestamp=None):
         if self.mode() != "active":
@@ -1059,75 +1321,45 @@ class NodeAgent:
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                probe = meta_value(db, "probe_device_id")
-                known = {
-                    row["device_id"]
-                    for row in db.execute("SELECT device_id FROM auth_cache")
-                }
-                traffic = {
-                    device_id: values
-                    for device_id, values in traffic.items()
-                    if device_id in known and device_id != probe
-                }
-                online = {
-                    device_id: count
-                    for device_id, count in online.items()
-                    if device_id in known and device_id != probe
-                }
-                try:
-                    previous_sample = int(meta_value(db, "last_traffic_sample_at"))
-                    interval = max(1, min(300, timestamp - previous_sample))
-                except (TypeError, ValueError):
-                    interval = 60
-                delta = {}
-                for device_id, values in traffic.items():
-                    previous = db.execute(
-                        "SELECT tx, rx FROM traffic_baseline WHERE device_id = ?",
-                        (device_id,),
-                    ).fetchone()
-                    if previous is None or (
-                        values["tx"] < previous["tx"]
-                        or values["rx"] < previous["rx"]
-                    ):
-                        tx, rx = values["tx"], values["rx"]
-                    else:
-                        tx = values["tx"] - previous["tx"]
-                        rx = values["rx"] - previous["rx"]
-                    if tx or rx:
-                        delta[device_id] = {"tx": tx, "rx": rx}
-                    db.execute(
-                        """INSERT INTO traffic_baseline (device_id, tx, rx)
-                             VALUES (?, ?, ?)
-                             ON CONFLICT(device_id) DO UPDATE SET
-                               tx = excluded.tx, rx = excluded.rx""",
-                        (device_id, values["tx"], values["rx"]),
-                    )
-                missing = [
-                    (row["device_id"],)
-                    for row in db.execute("SELECT device_id FROM traffic_baseline")
-                    if row["device_id"] not in traffic
-                ]
-                db.executemany(
-                    "DELETE FROM traffic_baseline WHERE device_id = ?", missing
-                )
-                ensure_reportable_traffic(delta)
-                enqueue(
-                    db,
-                    "/internal/v1/traffic",
-                    {
-                        "sampled_at": timestamp,
-                        "interval_seconds": interval,
-                        "traffic": delta,
-                        "online": online,
-                    },
-                    timestamp,
-                )
-                set_meta(db, "last_traffic_sample_at", timestamp)
+                self.queue_traffic_sample(db, traffic, online, timestamp)
                 db.commit()
             except Exception:
                 db.rollback()
                 raise
         return True
+
+    @mode_locked
+    def checkpoint_handoff(self, timestamp=None):
+        mode = self.mode()
+        if mode == "shadow":
+            with closing(db_connect(self.cfg["db"])) as db:
+                return self.persisted_handoff(db)
+        if mode != "active":
+            return None
+        timestamp = now_ts() if timestamp is None else timestamp
+        traffic = self.validate_traffic(self._stats_json("/traffic"))
+        online = self.validate_online(self._stats_json("/online"))
+        with closing(db_connect(self.cfg["db"])) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                traffic, sequence = self.queue_traffic_sample(
+                    db, traffic, online, timestamp
+                )
+                handoff = {"sequence": sequence, "traffic": traffic}
+                set_meta(
+                    db,
+                    HANDOFF_TRAFFIC_META,
+                    json.dumps(handoff, separators=(",", ":"), sort_keys=True),
+                )
+                set_meta(db, "mode", "shadow")
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        with self._connections_lock:
+            self._connections = None
+            self._connections_at = None
+        return handoff
 
     def clear_domain_gap(self):
         with self._connections_lock:
@@ -1340,50 +1572,19 @@ class NodeAgent:
         timestamp = now_ts() if timestamp is None else timestamp
         if self.mode() == "active":
             return False
-        if require_fresh and not cache_state(self.cfg["db"], timestamp)[0]:
-            raise AgentError("auth cache is not fresh")
+        with closing(db_connect(self.cfg["db"])) as db:
+            self.require_activation_seed(db, timestamp, require_fresh)
         traffic = self.validate_traffic(self._stats_json("/traffic"))
-        online = self.validate_online(self._stats_json("/online"))
+        self.validate_online(self._stats_json("/online"))
         with closing(db_connect(self.cfg["db"])) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                db.execute("DELETE FROM traffic_baseline")
-                probe = meta_value(db, "probe_device_id")
-                known = {
-                    row["device_id"]
-                    for row in db.execute("SELECT device_id FROM auth_cache")
-                }
-                traffic = {
-                    device_id: values
-                    for device_id, values in traffic.items()
-                    if device_id in known and device_id != probe
-                }
-                online = {
-                    device_id: count
-                    for device_id, count in online.items()
-                    if device_id in known and device_id != probe
-                }
-                ensure_reportable_traffic(traffic)
-                db.executemany(
-                    "INSERT INTO traffic_baseline (device_id, tx, rx) VALUES (?, ?, ?)",
-                    (
-                        (device_id, values["tx"], values["rx"])
-                        for device_id, values in traffic.items()
-                    ),
-                )
-                enqueue(
-                    db,
-                    "/internal/v1/traffic",
-                    {
-                        "sampled_at": timestamp,
-                        "interval_seconds": 60,
-                        "traffic": traffic,
-                        "online": online,
-                    },
-                    timestamp,
-                )
-                set_meta(db, "last_traffic_sample_at", timestamp)
+                if meta_value(db, "mode") != "shadow":
+                    raise AgentError("Agent is not shadow")
+                self.require_activation_seed(db, timestamp, require_fresh)
+                self.queue_traffic_sample(db, traffic, {}, timestamp)
                 delete_meta(db, "last_domain_sample_at")
+                delete_meta(db, ACTIVATION_BASELINE_SOURCE_META)
                 set_meta(db, "mode", "active")
                 db.commit()
             except Exception:
@@ -1404,7 +1605,15 @@ class NodeAgent:
         if self.mode() == "active":
             return False
         with closing(db_connect(self.cfg["db"])) as db:
-            set_meta(db, "mode", "active")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                delete_meta(db, HANDOFF_TRAFFIC_META)
+                delete_meta(db, ACTIVATION_BASELINE_SOURCE_META)
+                set_meta(db, "mode", "active")
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         return True
 
     def status(self, timestamp=None):
@@ -1412,6 +1621,27 @@ class NodeAgent:
         fresh, age, version, last_sync = cache_state(self.cfg["db"], timestamp)
         with closing(db_connect(self.cfg["db"])) as db:
             pending = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            source_digest = meta_value(db, MIGRATION_SOURCE_SHA256_META)
+            if source_digest is not None and not re.fullmatch(
+                r"[0-9a-f]{64}", source_digest
+            ):
+                raise AgentError("invalid cached migration source digest")
+            activation_source = meta_value(db, ACTIVATION_BASELINE_SOURCE_META)
+            if activation_source is not None and not re.fullmatch(
+                r"[0-9a-f]{64}", activation_source
+            ):
+                raise AgentError("invalid activation baseline source digest")
+            handoff = self.persisted_handoff(db)
+            handoff_traffic = None
+            handoff_sequence = None
+            handoff_pending = None
+            if handoff is not None:
+                handoff_traffic = handoff["traffic"]
+                handoff_sequence = handoff["sequence"]
+                handoff_pending = db.execute(
+                    "SELECT 1 FROM events WHERE sequence = ?",
+                    (handoff_sequence,),
+                ).fetchone() is not None
         return {
             "mode": self.mode(),
             "instance_id": self.instance_id,
@@ -1420,6 +1650,11 @@ class NodeAgent:
             "config_version": version,
             "last_sync_at": last_sync,
             "pending_events": pending,
+            "migration_source_sha256": source_digest,
+            "activation_baseline_source_sha256": activation_source,
+            "handoff_traffic": handoff_traffic,
+            "handoff_sequence": handoff_sequence,
+            "handoff_pending": handoff_pending,
         }
 
     def log_failure(self, operation, error):
@@ -1623,10 +1858,12 @@ def self_test():
         auth_thread = threading.Thread(target=auth_server.serve_forever)
         auth_thread.start()
 
+        migration_digest = hashlib.sha256(b"sealed migration source").hexdigest()
         snapshot = {
             "full": True,
             "generated_at": now_ts(),
             "config_version": 7,
+            "migration_source_sha256": migration_digest,
             "devices": [
                 {
                     "device_id": device,
@@ -1747,19 +1984,38 @@ def self_test():
 
             agent.queue_snapshot()
             assert agent.send_once()
+            assert validate_snapshot(
+                {
+                    key: value
+                    for key, value in snapshot.items()
+                    if key != "migration_source_sha256"
+                },
+                now_ts(),
+            )
+            assert validate_snapshot(
+                {**snapshot, "migration_source_sha256": None}, now_ts()
+            )
             assert auth_request(credential) == (200, {"ok": True, "id": device})
             assert auth_request("wrong") == (200, {"ok": False, "id": ""})
             assert auth_request(None) == (200, {"ok": False, "id": ""})
             with closing(db_connect(config["db"])) as db:
                 received = int(meta_value(db, "last_sync_at"))
+                assert meta_value(db, MIGRATION_SOURCE_SHA256_META) == migration_digest
                 assert db.execute("SELECT COUNT(*) FROM kick_pending").fetchone()[0] == 1
+            assert agent.status()["migration_source_sha256"] == migration_digest
             assert authenticate(config["db"], credential, received + CACHE_MAX_AGE) == device
             assert authenticate(
                 config["db"], credential, received + CACHE_MAX_AGE + 1
             ) is None
             with closing(db_connect(config["db"])) as db:
                 set_meta(db, "last_sync_at", now_ts())
-            invalid = {**snapshot, "devices": snapshot["devices"] * 2}
+            invalid = {
+                **snapshot,
+                "migration_source_sha256": hashlib.sha256(
+                    b"invalid migration source"
+                ).hexdigest(),
+                "devices": snapshot["devices"] * 2,
+            }
             try:
                 with closing(db_connect(config["db"])) as db:
                     apply_snapshot(db, invalid, now_ts())
@@ -1767,6 +2023,21 @@ def self_test():
             except AgentError:
                 pass
             assert authenticate(config["db"], credential) == device
+            assert agent.status()["migration_source_sha256"] == migration_digest
+            legacy_snapshot = {
+                key: value
+                for key, value in snapshot.items()
+                if key != "migration_source_sha256"
+            }
+            with closing(db_connect(config["db"])) as db:
+                db.execute("BEGIN IMMEDIATE")
+                apply_snapshot(db, legacy_snapshot, now_ts())
+                db.commit()
+                assert meta_value(db, MIGRATION_SOURCE_SHA256_META) is None
+                db.execute("BEGIN IMMEDIATE")
+                apply_snapshot(db, snapshot, now_ts())
+                db.commit()
+                assert meta_value(db, MIGRATION_SOURCE_SHA256_META) == migration_digest
 
             shadow_hits = len(state["hits"])
             assert agent.collect_traffic_once() is False
@@ -1778,8 +2049,20 @@ def self_test():
             assert agent.send_once()
 
             state["fail_kick"] = True
+            try:
+                agent.activate()
+                raise AssertionError("activation without a baseline seed succeeded")
+            except AgentError:
+                pass
+            assert agent.seed_activation_baseline(
+                {"source_sha256": migration_digest, "traffic": {}}
+            ) == {}
+            assert agent.status()["activation_baseline_source_sha256"] == (
+                migration_digest
+            )
             agent.activate()
             assert agent.mode() == "active"
+            assert agent.status()["activation_baseline_source_sha256"] is None
             with closing(db_connect(config["db"])) as db:
                 assert [row["device_id"] for row in db.execute(
                     "SELECT device_id FROM traffic_baseline ORDER BY device_id"
@@ -1787,7 +2070,7 @@ def self_test():
             cutover_event = agent.current_event()
             cutover_payload = json.loads(cutover_event["body"])
             assert cutover_payload["traffic"] == {device: {"tx": 100, "rx": 200}}
-            assert cutover_payload["online"] == {device: 1}
+            assert cutover_payload["online"] == {}
             traffic_blocks.clear()
             assert agent.send_once()
             traffic_blocks.append(device)
@@ -2050,6 +2333,10 @@ def self_test():
             assert restarted.collect_domains_once() is False
             assert restarted.collect_traffic_once() is False
             assert len(state["hits"]) == no_stats
+            restarted.seed_activation_baseline({
+                "source_sha256": migration_digest,
+                "traffic": {device: {"tx": 7, "rx": 9}},
+            })
             with closing(db_connect(config["db"])) as db:
                 set_meta(db, "last_sync_at", now_ts() - CACHE_MAX_AGE - 1)
             try:
@@ -2083,6 +2370,12 @@ def self_test():
                 )) == before_baseline
             restarted.shadow()
             state["traffic"] = {device: {"tx": 11, "rx": 12}}
+            with closing(db_connect(config["db"])) as db:
+                set_meta(db, "last_sync_at", now_ts())
+            restarted.seed_activation_baseline({
+                "source_sha256": migration_digest,
+                "traffic": {},
+            })
             assert restarted.activate(require_fresh=False)
             with closing(db_connect(config["db"])) as db:
                 baseline = db.execute(
@@ -2093,6 +2386,175 @@ def self_test():
             assert json.loads(restarted.current_event()["body"])["traffic"] == {
                 device: {"tx": 11, "rx": 12}
             }
+            assert restarted.send_once()
+            state["traffic"] = {device: {"tx": 41, "rx": 52}}
+            checkpoint_time = now_ts()
+            handoff = restarted.checkpoint_handoff(checkpoint_time)
+            checkpoint_event = restarted.current_event()
+            assert handoff == {
+                "sequence": checkpoint_event["sequence"],
+                "traffic": {device: {"tx": 41, "rx": 52}},
+            }
+            checkpoint_hits = len(state["hits"])
+            with closing(db_connect(config["db"])) as db:
+                checkpoint_events = db.execute(
+                    "SELECT COUNT(*) FROM events"
+                ).fetchone()[0]
+            assert restarted.checkpoint_handoff(checkpoint_time + 1) == handoff
+            assert len(state["hits"]) == checkpoint_hits
+            with closing(db_connect(config["db"])) as db:
+                assert db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == (
+                    checkpoint_events
+                )
+            assert json.loads(checkpoint_event["body"])["traffic"] == {
+                device: {"tx": 30, "rx": 40}
+            }
+            assert state["traffic"] == {device: {"tx": 41, "rx": 52}}
+            assert restarted.mode() == "shadow"
+            with closing(db_connect(config["db"])) as db:
+                baseline = db.execute(
+                    "SELECT tx, rx FROM traffic_baseline WHERE device_id = ?",
+                    (device,),
+                ).fetchone()
+                assert tuple(baseline) == (41, 52)
+            handoff_status = restarted.status()
+            assert handoff_status["handoff_traffic"] == {
+                device: {"tx": 41, "rx": 52}
+            }
+            assert handoff_status["handoff_sequence"] == checkpoint_event["sequence"]
+            assert handoff_status["handoff_pending"] is True
+            try:
+                restarted.clear_handoff(checkpoint_event["sequence"])
+                raise AssertionError("pending handoff checkpoint was cleared")
+            except AgentError:
+                pass
+            assert restarted.send_once()
+            handoff_status = restarted.status()
+            assert handoff_status["handoff_sequence"] == checkpoint_event["sequence"]
+            assert handoff_status["handoff_pending"] is False
+            state["traffic"] = {device: {"tx": 43, "rx": 55}}
+            stats_hits = len(state["hits"])
+            assert restarted.collect_traffic_once(checkpoint_time + 1) is False
+            assert len(state["hits"]) == stats_hits
+            assert restarted.resume_active()
+            assert restarted.collect_traffic_once(checkpoint_time + 1)
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {
+                device: {"tx": 2, "rx": 3}
+            }
+            assert restarted.send_once()
+
+            state["traffic"] = {device: {"tx": 44, "rx": 57}}
+            second_handoff = restarted.checkpoint_handoff(checkpoint_time + 2)
+            second_sequence = second_handoff["sequence"]
+            assert second_handoff["traffic"] == {
+                device: {"tx": 44, "rx": 57}
+            }
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {
+                device: {"tx": 1, "rx": 2}
+            }
+            try:
+                restarted.seed_activation_baseline({
+                    "source_sha256": migration_digest,
+                    "traffic": second_handoff["traffic"],
+                })
+                raise AssertionError("handoff checkpoint allowed baseline seed")
+            except AgentError:
+                pass
+            try:
+                restarted.clear_handoff(second_sequence)
+                raise AssertionError("unacknowledged handoff was cleared")
+            except AgentError:
+                pass
+            assert restarted.queue_heartbeat() is not None
+            try:
+                restarted.flush_events(limit=1)
+                raise AssertionError("bounded event flush ignored pending work")
+            except AgentError:
+                pass
+            assert restarted.status()["handoff_pending"] is False
+            assert restarted.status()["pending_events"] == 1
+            try:
+                restarted.clear_handoff(second_sequence + 1)
+                raise AssertionError("wrong handoff sequence was cleared")
+            except AgentError:
+                pass
+            assert restarted.clear_handoff(second_sequence)
+            assert restarted.clear_handoff(second_sequence) is False
+            handoff_status = restarted.status()
+            assert handoff_status["handoff_traffic"] is None
+            assert handoff_status["handoff_sequence"] is None
+            assert handoff_status["handoff_pending"] is None
+
+            try:
+                restarted.seed_activation_baseline({
+                    "source_sha256": migration_digest,
+                    "traffic": {device: {"tx": 43, "rx": 55}},
+                })
+                raise AssertionError("pending event allowed baseline seed")
+            except AgentError:
+                pass
+            assert restarted.flush_events() == 1
+            assert restarted.flush_events() == 0
+            try:
+                restarted.seed_activation_baseline({
+                    "source_sha256": hashlib.sha256(b"wrong source").hexdigest(),
+                    "traffic": {device: {"tx": 43, "rx": 55}},
+                })
+                raise AssertionError("mismatched source allowed baseline seed")
+            except AgentError:
+                pass
+
+            seed_path = os.path.join(tmp, "activation-baseline.json")
+            seed_document = {
+                "source_sha256": migration_digest,
+                "traffic": {device: {"tx": 42, "rx": 54}},
+            }
+            with open(seed_path, "w", encoding="utf-8") as output:
+                json.dump(seed_document, output)
+            if os.name != "nt":
+                os.chmod(seed_path, 0o640)
+            assert read_activation_seed_file(seed_path) == seed_document
+            first_seed_time = now_ts()
+            restarted.seed_activation_baseline(
+                seed_document, timestamp=first_seed_time
+            )
+            replacement_seed = {
+                "source_sha256": migration_digest,
+                "traffic": {device: {"tx": 43, "rx": 55}},
+            }
+            restarted.seed_activation_baseline(
+                replacement_seed, timestamp=first_seed_time + 60
+            )
+            with closing(db_connect(config["db"])) as db:
+                assert int(meta_value(db, "last_traffic_sample_at")) == (
+                    first_seed_time
+                )
+            assert restarted.status()["activation_baseline_source_sha256"] == (
+                migration_digest
+            )
+            state["traffic"] = {device: {"tx": 45, "rx": 58}}
+            assert restarted.activate()
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {
+                device: {"tx": 2, "rx": 3}
+            }
+            assert restarted.status()["activation_baseline_source_sha256"] is None
+            assert restarted.send_once()
+            assert build_parser().parse_args(["checkpoint-handoff"]).command == (
+                "checkpoint-handoff"
+            )
+            assert build_parser().parse_args(["flush-events"]).command == (
+                "flush-events"
+            )
+            parsed_clear = build_parser().parse_args(
+                ["clear-handoff", str(second_sequence)]
+            )
+            assert parsed_clear.command == "clear-handoff"
+            assert parsed_clear.sequence == second_sequence
+            parsed_seed = build_parser().parse_args(
+                ["seed-activation-baseline", seed_path]
+            )
+            assert parsed_seed.command == "seed-activation-baseline"
+            assert parsed_seed.path == seed_path
             restarted.shadow()
         finally:
             auth_server.shutdown()
@@ -2111,7 +2573,13 @@ def build_parser():
     sub.add_parser("run")
     sub.add_parser("init")
     sub.add_parser("activate")
+    seed = sub.add_parser("seed-activation-baseline")
+    seed.add_argument("path")
     sub.add_parser("checkpoint")
+    sub.add_parser("checkpoint-handoff")
+    sub.add_parser("flush-events")
+    clear_handoff = sub.add_parser("clear-handoff")
+    clear_handoff.add_argument("sequence", type=int)
     sub.add_parser("recover-active")
     sub.add_parser("resume-active")
     sub.add_parser("shadow")
@@ -2135,10 +2603,24 @@ def main():
     elif args.command == "activate":
         agent.activate()
         print("active")
+    elif args.command == "seed-activation-baseline":
+        agent.seed_activation_baseline(read_activation_seed_file(args.path))
+        print("seeded")
     elif args.command == "checkpoint":
         if not agent.collect_traffic_once():
             raise SystemExit("Agent is not active")
         print("checkpointed")
+    elif args.command == "checkpoint-handoff":
+        handoff = agent.checkpoint_handoff()
+        if handoff is None:
+            raise SystemExit("Agent is not active")
+        print(json.dumps(handoff, separators=(",", ":"), sort_keys=True))
+    elif args.command == "flush-events":
+        print(f"flushed {agent.flush_events()}")
+    elif args.command == "clear-handoff":
+        if not agent.clear_handoff(args.sequence):
+            raise SystemExit("No handoff checkpoint")
+        print("cleared")
     elif args.command == "recover-active":
         agent.activate(require_fresh=False)
         print("active")

@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
@@ -76,6 +76,8 @@ BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
 LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"
 LEGACY_STATS_DISCARD_META = "legacy_stats_discard_token_v1"
+MAINTENANCE_META = "maintenance_mode_v1"
+MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
@@ -157,6 +159,11 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS legacy_stats_baseline (
+  device_id TEXT PRIMARY KEY,
+  tx INTEGER NOT NULL CHECK (tx >= 0),
+  rx INTEGER NOT NULL CHECK (rx >= 0)
+);
 CREATE TABLE IF NOT EXISTS domain_observations (
   account_id INTEGER NOT NULL REFERENCES accounts(id),
   bucket_start INTEGER NOT NULL,
@@ -237,6 +244,59 @@ def set_meta(db, key, value):
            ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
         (key, str(value)),
     )
+
+
+def maintenance_enabled(db):
+    value = meta_value(db, MAINTENANCE_META)
+    if value not in {None, "0", "1"}:
+        raise ValueError("invalid maintenance state")
+    return value == "1"
+
+
+def migration_source_sha256(db):
+    value = meta_value(db, MIGRATION_SOURCE_SHA256_META)
+    if value is not None and not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("invalid migration source digest")
+    return value
+
+
+@contextmanager
+def maintenance_lock(db_path, exclusive):
+    path = os.path.abspath(db_path) + ".maintenance.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(
+        os, "O_NOFOLLOW", 0
+    )
+    descriptor = os.open(path, flags, 0o600)
+    locked = False
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode) or os.name != "nt" and (
+            details.st_uid != os.geteuid() or stat.S_IMODE(details.st_mode) & 0o077
+        ):
+            raise ValueError("insecure maintenance lock")
+        if os.name == "nt":
+            import msvcrt
+            if details.st_size == 0:
+                os.write(descriptor, b"\0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(
+                descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            )
+        locked = True
+        yield
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 def file_sha256(path):
@@ -1943,6 +2003,100 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
             raise
 
 
+def record_legacy_stats_sample(
+    db_path, traffic, online, handoff_token=None, handoff_traffic=None,
+    timestamp=None, interval=60,
+):
+    if handoff_token is None:
+        if handoff_traffic is not None:
+            raise ValueError("handoff traffic requires a token")
+    elif not re.fullmatch(r"[0-9a-f]{32}", handoff_token):
+        raise ValueError("invalid legacy Stats handoff token")
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            known = {
+                row["id"] for row in db.execute("SELECT id FROM devices")
+            }
+            cleaned = {}
+            for device_id, counters in traffic.items():
+                if device_id not in known:
+                    continue
+                if not isinstance(counters, dict):
+                    raise ValueError("invalid Stats traffic sample")
+                tx, rx = counters.get("tx"), counters.get("rx")
+                if not all(
+                    bounded_int(value, 0, (1 << 63) - 1) for value in (tx, rx)
+                ):
+                    raise ValueError("invalid Stats traffic sample")
+                cleaned[device_id] = {"tx": tx, "rx": rx}
+            baseline = {
+                row["device_id"]: {"tx": row["tx"], "rx": row["rx"]}
+                for row in db.execute(
+                    "SELECT device_id, tx, rx FROM legacy_stats_baseline"
+                )
+            }
+            billed = {}
+            pending_handoff = (
+                handoff_token is not None
+                and meta_value(db, LEGACY_STATS_DISCARD_META) != handoff_token
+            )
+            previous_traffic = handoff_traffic if pending_handoff else baseline
+            if previous_traffic is not None:
+                for device_id, counters in cleaned.items():
+                    previous = previous_traffic.get(device_id)
+                    if previous is None or (
+                        counters["tx"] < previous["tx"]
+                        or counters["rx"] < previous["rx"]
+                    ):
+                        billed[device_id] = counters
+                    else:
+                        delta = {
+                            "tx": counters["tx"] - previous["tx"],
+                            "rx": counters["rx"] - previous["rx"],
+                        }
+                        if delta["tx"] or delta["rx"]:
+                            billed[device_id] = delta
+            blocked = _record_stats(
+                db, billed, {} if pending_handoff else online,
+                timestamp, interval,
+            )
+            next_baseline = dict(cleaned)
+            if pending_handoff and handoff_traffic is not None:
+                next_baseline.update(
+                    {
+                        device_id: counters
+                        for device_id, counters in handoff_traffic.items()
+                        if device_id in known and device_id not in cleaned
+                    }
+                )
+            db.executemany(
+                """INSERT INTO legacy_stats_baseline (device_id, tx, rx)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(device_id) DO UPDATE SET
+                       tx = excluded.tx, rx = excluded.rx""",
+                (
+                    (device_id, counters["tx"], counters["rx"])
+                    for device_id, counters in next_baseline.items()
+                ),
+            )
+            db.executemany(
+                "DELETE FROM legacy_stats_baseline WHERE device_id = ?",
+                (
+                    (device_id,) for device_id in baseline
+                    if device_id not in next_baseline
+                ),
+            )
+            if pending_handoff:
+                set_meta(db, LEGACY_STATS_DISCARD_META, handoff_token)
+            db.commit()
+            return blocked, cleaned
+        except Exception:
+            db.rollback()
+            raise
+
+
 def normalize_hostname(address):
     if not isinstance(address, str) or not address or len(address) > 512:
         return None
@@ -2250,6 +2404,7 @@ def node_auth_snapshot(db, node_id, timestamp):
         "full": True,
         "generated_at": timestamp,
         "config_version": node["config_version"],
+        "migration_source_sha256": migration_source_sha256(db),
         "devices": devices,
     }
 
@@ -2520,8 +2675,11 @@ def public_auth_status(db_path, timestamp=None):
     timestamp = now_ts() if timestamp is None else timestamp
     nodes = []
     with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN")
+        maintenance = maintenance_enabled(db)
+        source_digest = migration_source_sha256(db)
         rows = db.execute(
-            """SELECT display_name, config_version, last_seen_at, health_json
+            """SELECT id, display_name, active, config_version, last_seen_at, health_json
                  FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
         )
         for row in rows:
@@ -2564,14 +2722,20 @@ def public_auth_status(db_path, timestamp=None):
                 ).isoformat()
             nodes.append(
                 {
+                    "id": row["id"],
                     "name": row["display_name"],
+                    "active": bool(row["active"]),
                     "status": status,
                     "auth_latency_ms": latency,
                     "cache_sync": cache_sync,
                     "checked_at": checked_at,
                 }
             )
-    return {"nodes": nodes}
+    return {
+        "maintenance": maintenance,
+        "migration_source_sha256": source_digest,
+        "nodes": nodes,
+    }
 
 
 def record_probe_status(db_path, node_id, status, checked_at=None):
@@ -2790,36 +2954,92 @@ def kick_clients(base_url, secret, device_ids):
             raise OSError("stats API returned non-200")
 
 
+def read_legacy_handoff_marker(path):
+    with open(path, "rb") as marker:
+        raw = marker.read(NODE_MAX_BODY + 1)
+    if not raw or len(raw) > NODE_MAX_BODY:
+        raise ValueError("invalid legacy Stats handoff marker")
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeError:
+        raise ValueError("invalid legacy Stats handoff marker") from None
+    if re.fullmatch(r"[0-9a-f]{32}", text):
+        return text, None
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        raise ValueError("invalid legacy Stats handoff marker") from None
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"token", "traffic"}
+        or not isinstance(document["token"], str)
+        or not re.fullmatch(r"[0-9a-f]{32}", document["token"])
+        or not isinstance(document["traffic"], dict)
+        or len(document["traffic"]) > 4096
+    ):
+        raise ValueError("invalid legacy Stats handoff marker")
+    traffic = {}
+    for device_id, counters in document["traffic"].items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not isinstance(counters, dict)
+            or set(counters) != {"tx", "rx"}
+            or any(
+                not bounded_int(counters[name], 0, (1 << 63) - 1)
+                for name in ("tx", "rx")
+            )
+        ):
+            raise ValueError("invalid legacy Stats handoff marker")
+        traffic[device_id] = counters
+    return document["token"], traffic
+
+
 def stats_loop(cfg, stop_event):
     with open(cfg["stats_secret"], "r", encoding="utf-8") as f:
         secret = f.read().strip()
     discard_path = cfg.get("legacy_stats_discard_path", LEGACY_STATS_DISCARD_PATH)
     while not stop_event.is_set():
         try:
-            discard_token = None
+            handoff_token = None
+            handoff_traffic = None
             try:
-                with open(discard_path, "r", encoding="ascii") as marker:
-                    candidate = marker.read(65).strip()
-                if not re.fullmatch(r"[0-9a-f]{32}", candidate):
-                    raise ValueError("invalid legacy Stats discard token")
+                candidate, candidate_traffic = read_legacy_handoff_marker(discard_path)
                 with closing(db_connect(cfg["db"])) as db:
                     if meta_value(db, LEGACY_STATS_DISCARD_META) != candidate:
-                        discard_token = candidate
+                        handoff_token = candidate
+                        handoff_traffic = candidate_traffic
             except FileNotFoundError:
                 pass
             online = fetch_json(cfg["stats_url"], "/online", secret)
-            traffic = fetch_json(cfg["stats_url"], "/traffic?clear=1", secret)
-            if isinstance(traffic, dict) and discard_token is not None:
-                with closing(db_connect(cfg["db"])) as db:
-                    set_meta(db, LEGACY_STATS_DISCARD_META, discard_token)
-                    db.commit()
-            elif isinstance(traffic, dict) and isinstance(online, dict):
-                over_quota = record_stats(cfg["db"], traffic, online)
+            traffic = fetch_json(cfg["stats_url"], "/traffic", secret)
+            if isinstance(traffic, dict) and isinstance(online, dict):
+                over_quota, _ = record_legacy_stats_sample(
+                    cfg["db"], traffic, online, handoff_token, handoff_traffic,
+                )
                 if over_quota:
                     kick_clients(cfg["stats_url"], secret, over_quota)
         except Exception:
             pass
         stop_event.wait(60)
+
+
+def stats_checkpoint(cfg):
+    migrate_db(cfg["db"])
+    with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
+        secret = source.read().strip()
+    online = fetch_json(cfg["stats_url"], "/online", secret)
+    traffic = fetch_json(cfg["stats_url"], "/traffic", secret)
+    if not isinstance(traffic, dict) or not isinstance(online, dict):
+        raise OSError("invalid Stats checkpoint response")
+    blocked, baseline = record_legacy_stats_sample(cfg["db"], traffic, {})
+    if blocked:
+        kick_clients(cfg["stats_url"], secret, blocked)
+    with closing(db_connect(cfg["db"])) as db:
+        checkpoint = tuple(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+    if checkpoint != (0, 0, 0):
+        raise OSError("database WAL checkpoint did not truncate")
+    return {"traffic": baseline}
 
 
 class AdminState:
@@ -3675,6 +3895,20 @@ def make_handler(cfg, master_key, public, runtime=None):
 
         def source_address(self):
             return getattr(self, "_source_address", self.client_address[0])
+
+        def maintenance_blocks_public_write(self):
+            if not central:
+                return False
+            try:
+                with closing(db_connect(cfg["db"])) as db:
+                    blocked = maintenance_enabled(db)
+            except Exception:
+                blocked = True
+            if blocked:
+                self.send_json(
+                    503, {"error": "maintenance"}, retry_after=60
+                )
+            return blocked
 
         def send_json(self, status, data, head_only=False, retry_after=None):
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
@@ -4714,7 +4948,14 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 try:
                     self.send_json(200, public_auth_status(cfg["db"]))
                 except Exception:
-                    self.send_json(503, {"nodes": []})
+                    self.send_json(
+                        503,
+                        {
+                            "maintenance": True,
+                            "migration_source_sha256": None,
+                            "nodes": [],
+                        },
+                    )
                 return True
             if self.path != "/api/v2/profile":
                 return False
@@ -4732,23 +4973,26 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if public:
                 if self.route_internal_post():
                     return
-                if self.route_admin_post():
+                with maintenance_lock(cfg["db"], False):
+                    if self.maintenance_blocks_public_write():
+                        return
+                    if self.route_admin_post():
+                        return
+                    if self.route_v2_post():
+                        return
+                    if self.path != "/v1/activate":
+                        self.send_json(404, {"error": "not found"})
+                        return
+                    try:
+                        result = activate(cfg["db"], master_key, cfg, self.read_json())
+                        self.send_json(200, result)
+                    except RequestReadAborted:
+                        return
+                    except (ActivationError, ValueError, UnicodeError, json.JSONDecodeError):
+                        self.send_json(401, {"error": "activation failed"})
+                    except Exception:
+                        self.send_json(503, {"error": "service unavailable"})
                     return
-                if self.route_v2_post():
-                    return
-                if self.path != "/v1/activate":
-                    self.send_json(404, {"error": "not found"})
-                    return
-                try:
-                    result = activate(cfg["db"], master_key, cfg, self.read_json())
-                    self.send_json(200, result)
-                except RequestReadAborted:
-                    return
-                except (ActivationError, ValueError, UnicodeError, json.JSONDecodeError):
-                    self.send_json(401, {"error": "activation failed"})
-                except Exception:
-                    self.send_json(503, {"error": "service unavailable"})
-                return
             if self.path != "/auth":
                 self.send_json(200, {"ok": False})
                 return
@@ -4762,6 +5006,17 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
         def do_GET(self):
             if not self.central_guard():
                 return
+            path = urllib.parse.urlsplit(self.path).path
+            if public and (
+                path == "/api/v2/profile"
+                or path == "/nfc"
+                or path.startswith("/nfc/")
+            ):
+                with maintenance_lock(cfg["db"], False):
+                    if self.maintenance_blocks_public_write():
+                        return
+                    if self.route_nfc_get() or self.route_v2_get():
+                        return
             if public and self.route_nfc_get():
                 return
             if public and self.route_admin_get():
@@ -4932,6 +5187,61 @@ def next_node_config_version(db):
     version = maximum + 1
     set_meta(db, "node_config_version", version)
     return version
+
+
+def maintenance_set(db_path, enabled, source_path=None):
+    if source_path is not None and not enabled:
+        raise ValueError("migration source requires maintenance on")
+    source_digest = None
+    if source_path is not None:
+        path = os.path.abspath(source_path)
+        before = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("migration source must be a regular file")
+        source_digest = file_sha256(path)
+        after = os.stat(path, follow_symlinks=False)
+        if any(
+            getattr(before, name) != getattr(after, name)
+            for name in (
+                "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+            )
+        ):
+            raise OSError("migration source changed while hashing")
+    with maintenance_lock(db_path, True):
+        with closing(db_connect(db_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                was_enabled = maintenance_enabled(db)
+                entering = enabled and not was_enabled
+                source_changed = (
+                    source_digest is not None
+                    and migration_source_sha256(db) != source_digest
+                )
+                if entering or source_changed:
+                    version = next_node_config_version(db)
+                    if source_changed:
+                        db.execute(
+                            "UPDATE nodes SET config_version = ? WHERE enabled = 1",
+                            (version,),
+                        )
+                    if entering:
+                        db.execute(
+                            """UPDATE nodes SET active = 0, config_version = ?
+                                 WHERE active = 1""",
+                            (version,),
+                        )
+                set_meta(db, MAINTENANCE_META, int(enabled))
+                if source_digest is not None:
+                    set_meta(db, MIGRATION_SOURCE_SHA256_META, source_digest)
+                elif not enabled:
+                    db.execute(
+                        "DELETE FROM meta WHERE key = ?",
+                        (MIGRATION_SOURCE_SHA256_META,),
+                    )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
 
 def node_register(
@@ -5185,7 +5495,10 @@ def self_test():
             assert tuple(db.execute(
                 "SELECT tx, rx, online_seconds FROM usage_hourly"
             ).fetchone()) == (3, 4, 5)
-            assert {"account_sessions", "migration_codes", "nodes", "node_events"}.issubset({
+            assert {
+                "account_sessions", "migration_codes", "nodes", "node_events",
+                "legacy_stats_baseline",
+            }.issubset({
                 row["name"] for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
@@ -6373,6 +6686,10 @@ def self_test():
             secret_file.write("self-test-secret")
         kick_requests = []
         stats_traffic_requests = []
+        stats_traffic_payload = {
+            request["device_id"]: {"tx": 321, "rx": 654}
+        }
+        stats_online_payload = {request["device_id"]: 1}
         live_stream_payload = {
             "streams": [
                 {
@@ -6413,10 +6730,10 @@ def self_test():
                 if authorized and self.path == "/dump/streams":
                     payload = live_stream_payload
                 elif authorized and self.path == "/online":
-                    payload = {request["device_id"]: 1}
-                elif authorized and self.path == "/traffic?clear=1":
-                    stats_traffic_requests.append(time.monotonic())
-                    payload = {request["device_id"]: {"tx": 321, "rx": 654}}
+                    payload = stats_online_payload
+                elif authorized and self.path == "/traffic":
+                    stats_traffic_requests.append(self.path)
+                    payload = stats_traffic_payload
                 body = b"" if payload is None else json.dumps(payload).encode("utf-8")
                 self.send_response(200 if payload is not None else 403)
                 self.send_header("Content-Type", "application/json")
@@ -6432,44 +6749,182 @@ def self_test():
         discard_marker = os.path.join(tmp, "discard-next-stats")
         cfg["legacy_stats_discard_path"] = discard_marker
 
-        def alice_billed_bytes():
+        def device_usage(device_id):
             with closing(db_connect(db_path)) as db:
-                return db.execute(
-                    "SELECT COALESCE(SUM(tx + rx), 0) FROM usage_monthly WHERE account_id = ?",
-                    (alice_id,),
-                ).fetchone()[0]
+                row = db.execute(
+                    """SELECT COALESCE(SUM(tx + rx), 0) AS bytes,
+                              COALESCE(SUM(online_seconds), 0) AS online
+                         FROM usage_hourly WHERE device_id = ?""",
+                    (device_id,),
+                ).fetchone()
+                return row["bytes"], row["online"]
 
-        before_discard = alice_billed_bytes()
-        discard_token = "a" * 32
-        with open(discard_marker, "w", encoding="ascii") as marker:
-            marker.write(discard_token + "\n")
-        discard_stop = threading.Event()
-        discard_thread = threading.Thread(target=stats_loop, args=(cfg, discard_stop))
-        discard_thread.start()
-        for _ in range(100):
+        def stats_baseline(device_id):
             with closing(db_connect(db_path)) as db:
-                if meta_value(db, LEGACY_STATS_DISCARD_META) == discard_token:
+                row = db.execute(
+                    "SELECT tx, rx FROM legacy_stats_baseline WHERE device_id = ?",
+                    (device_id,),
+                ).fetchone()
+                return None if row is None else (row["tx"], row["rx"])
+
+        def write_handoff_marker(token, traffic=None):
+            with open(discard_marker, "w", encoding="ascii") as marker:
+                if traffic is None:
+                    marker.write(token + "\n")
+                else:
+                    json.dump(
+                        {"token": token, "traffic": traffic}, marker,
+                        separators=(",", ":"), sort_keys=True,
+                    )
+
+        def run_stats_once(expected_requests, consumed_token=None):
+            stop = threading.Event()
+            thread = threading.Thread(target=stats_loop, args=(cfg, stop))
+            thread.start()
+            for _ in range(100):
+                consumed = consumed_token is None
+                if not consumed:
+                    with closing(db_connect(db_path)) as db:
+                        consumed = (
+                            meta_value(db, LEGACY_STATS_DISCARD_META)
+                            == consumed_token
+                        )
+                if len(stats_traffic_requests) >= expected_requests and consumed:
                     break
-            time.sleep(0.01)
-        discard_stop.set()
-        discard_thread.join(2)
-        with closing(db_connect(db_path)) as db:
-            assert meta_value(db, LEGACY_STATS_DISCARD_META) == discard_token
-        assert os.path.isfile(discard_marker)
-        assert len(stats_traffic_requests) == 1
-        assert alice_billed_bytes() == before_discard
+                time.sleep(0.01)
+            stop.set()
+            thread.join(2)
+            assert not thread.is_alive()
+            assert len(stats_traffic_requests) == expected_requests
+            if consumed_token is not None:
+                with closing(db_connect(db_path)) as db:
+                    assert (
+                        meta_value(db, LEGACY_STATS_DISCARD_META)
+                        == consumed_token
+                    )
 
-        record_stop = threading.Event()
-        record_thread = threading.Thread(target=stats_loop, args=(cfg, record_stop))
-        record_thread.start()
-        for _ in range(100):
-            if len(stats_traffic_requests) >= 2:
-                break
-            time.sleep(0.01)
-        record_stop.set()
-        record_thread.join(2)
-        assert len(stats_traffic_requests) == 2
-        assert alice_billed_bytes() == before_discard + 975
+        alice_before = device_usage(request["device_id"])
+        bob_before = device_usage("domain_device_0002")
+        stats_traffic_payload.clear()
+        stats_traffic_payload.update({
+            request["device_id"]: {"tx": 321, "rx": 654},
+            "domain_device_0002": {"tx": 10, "rx": 20},
+        })
+        stats_online_payload.clear()
+        stats_online_payload.update({
+            request["device_id"]: 1,
+            "domain_device_0002": 1,
+        })
+        handoff_token = "a" * 32
+        write_handoff_marker(
+            handoff_token,
+            {request["device_id"]: {"tx": 300, "rx": 600}},
+        )
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                f"""CREATE TRIGGER fail_handoff_consume
+                       BEFORE INSERT ON meta
+                       WHEN NEW.key = '{LEGACY_STATS_DISCARD_META}'
+                       BEGIN SELECT RAISE(ABORT, 'self-test rollback'); END"""
+            )
+            db.commit()
+        run_stats_once(1)
+        with closing(db_connect(db_path)) as db:
+            assert meta_value(db, LEGACY_STATS_DISCARD_META) is None
+            db.execute("DROP TRIGGER fail_handoff_consume")
+            db.commit()
+        assert device_usage(request["device_id"]) == alice_before
+        assert device_usage("domain_device_0002") == bob_before
+        assert stats_baseline(request["device_id"]) is None
+        assert stats_baseline("domain_device_0002") is None
+
+        run_stats_once(2, handoff_token)
+        assert os.path.isfile(discard_marker)
+        alice_after_residual = device_usage(request["device_id"])
+        bob_after_residual = device_usage("domain_device_0002")
+        assert alice_after_residual == (alice_before[0] + 75, alice_before[1])
+        assert bob_after_residual == (bob_before[0] + 30, bob_before[1])
+        assert stats_baseline(request["device_id"]) == (321, 654)
+        assert stats_baseline("domain_device_0002") == (10, 20)
+
+        stale_blocked, stale_baseline = record_legacy_stats_sample(
+            db_path,
+            stats_traffic_payload,
+            stats_online_payload,
+            handoff_token,
+            {request["device_id"]: {"tx": 300, "rx": 600}},
+        )
+        assert stale_blocked == []
+        assert stale_baseline == stats_traffic_payload
+        alice_after_stale_decision = device_usage(request["device_id"])
+        bob_after_stale_decision = device_usage("domain_device_0002")
+        assert alice_after_stale_decision == (
+            alice_after_residual[0], alice_after_residual[1] + 60
+        )
+        assert bob_after_stale_decision == (
+            bob_after_residual[0], bob_after_residual[1] + 60
+        )
+
+        run_stats_once(3)
+        alice_after_consumed = device_usage(request["device_id"])
+        bob_after_consumed = device_usage("domain_device_0002")
+        assert alice_after_consumed == (
+            alice_after_stale_decision[0], alice_after_stale_decision[1] + 60
+        )
+        assert bob_after_consumed == (
+            bob_after_stale_decision[0], bob_after_stale_decision[1] + 60
+        )
+
+        reset_token = "b" * 32
+        stats_traffic_payload.clear()
+        stats_traffic_payload[request["device_id"]] = {"tx": 321, "rx": 654}
+        stats_online_payload.clear()
+        stats_online_payload[request["device_id"]] = 1
+        write_handoff_marker(
+            reset_token,
+            {
+                request["device_id"]: {"tx": 500, "rx": 700},
+                "domain_device_0002": {"tx": 10, "rx": 20},
+            },
+        )
+        run_stats_once(4, reset_token)
+        alice_after_reset = device_usage(request["device_id"])
+        assert alice_after_reset == (
+            alice_after_consumed[0] + 975, alice_after_consumed[1]
+        )
+        assert stats_baseline(request["device_id"]) == (321, 654)
+        assert stats_baseline("domain_device_0002") == (10, 20)
+
+        legacy_token = "c" * 32
+        stats_traffic_payload[request["device_id"]] = {"tx": 400, "rx": 700}
+        write_handoff_marker(legacy_token)
+        run_stats_once(5, legacy_token)
+        alice_after_legacy = device_usage(request["device_id"])
+        assert alice_after_legacy == alice_after_reset
+        assert stats_baseline(request["device_id"]) == (400, 700)
+
+        run_stats_once(6)
+        alice_after_legacy_restart = device_usage(request["device_id"])
+        assert alice_after_legacy_restart == (
+            alice_after_legacy[0], alice_after_legacy[1] + 60
+        )
+
+        stats_traffic_payload[request["device_id"]] = {"tx": 410, "rx": 720}
+        run_stats_once(7)
+        alice_after_delta = device_usage(request["device_id"])
+        assert alice_after_delta == (
+            alice_after_legacy_restart[0] + 30,
+            alice_after_legacy_restart[1] + 60,
+        )
+        assert stats_baseline(request["device_id"]) == (410, 720)
+
+        stats_traffic_payload[request["device_id"]] = {"tx": 5, "rx": 7}
+        run_stats_once(8)
+        alice_after_counter_reset = device_usage(request["device_id"])
+        assert alice_after_counter_reset == (
+            alice_after_delta[0] + 12, alice_after_delta[1] + 60
+        )
+        assert stats_baseline(request["device_id"]) == (5, 7)
 
         with open(discard_marker, "w", encoding="ascii") as marker:
             marker.write("invalid\n")
@@ -6479,8 +6934,59 @@ def self_test():
         time.sleep(0.05)
         invalid_stop.set()
         invalid_thread.join(2)
-        assert len(stats_traffic_requests) == 2
+        assert len(stats_traffic_requests) == 8
         os.unlink(discard_marker)
+
+        with closing(db_connect(db_path)) as db:
+            db.execute("DELETE FROM legacy_stats_baseline")
+        stats_traffic_payload[request["device_id"]] = {"tx": 8, "rx": 9}
+        before_no_baseline = device_usage(request["device_id"])
+        run_stats_once(9)
+        after_no_baseline = device_usage(request["device_id"])
+        assert after_no_baseline == (
+            before_no_baseline[0] + 17, before_no_baseline[1] + 60
+        )
+        assert stats_baseline(request["device_id"]) == (8, 9)
+        checkpoint_result = stats_checkpoint(cfg)
+        assert checkpoint_result == {
+            "traffic": {request["device_id"]: {"tx": 8, "rx": 9}}
+        }
+        assert device_usage(request["device_id"]) == after_no_baseline
+        assert not os.path.exists(db_path + "-wal") or os.path.getsize(
+            db_path + "-wal"
+        ) == 0
+        assert stats_traffic_requests == ["/traffic"] * 10
+        assert stats_checkpoint(cfg) == checkpoint_result
+        assert device_usage(request["device_id"]) == after_no_baseline
+        assert stats_traffic_requests == ["/traffic"] * 11
+
+        old_stats_path = os.path.join(tmp, "old-stats.sqlite3")
+        with closing(db_connect(db_path)) as source, closing(
+            db_connect(old_stats_path)
+        ) as destination:
+            source.backup(destination)
+        with closing(db_connect(old_stats_path)) as db:
+            db.execute("DROP TABLE legacy_stats_baseline")
+            db.execute(
+                "DELETE FROM meta WHERE key IN ('admin_salt','admin_hash','admin_version')"
+            )
+        old_checkpoint = stats_checkpoint({**cfg, "db": old_stats_path})
+        assert old_checkpoint == {
+            "traffic": {request["device_id"]: {"tx": 8, "rx": 9}}
+        }
+        with closing(db_connect(old_stats_path)) as db:
+            assert db.execute(
+                "SELECT tx, rx FROM legacy_stats_baseline WHERE device_id = ?",
+                (request["device_id"],),
+            ).fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM meta WHERE key IN "
+                "('admin_salt','admin_hash','admin_version')"
+            ).fetchone()
+        assert stats_traffic_requests == ["/traffic"] * 12
+        assert build_parser().parse_args(["stats-checkpoint"]).command == (
+            "stats-checkpoint"
+        )
 
         deadline_handler = make_handler(cfg, master, True)
         deadline_handler.header_deadline_seconds = 0.25
@@ -7648,6 +8154,100 @@ def self_test():
                 "POST", "/v1/activate", b"{}", host=download_host
             )[0] == 404
 
+            sealed_source = os.path.join(tmp, "sealed-source.db")
+            with closing(db_connect(central_path)) as source, closing(
+                sqlite3.connect(sealed_source)
+            ) as target:
+                source.backup(target)
+            sealed_digest = file_sha256(sealed_source)
+            shared_entered = threading.Event()
+            shared_release = threading.Event()
+
+            def hold_public_write():
+                with maintenance_lock(central_path, False):
+                    shared_entered.set()
+                    assert shared_release.wait(2)
+
+            holder = threading.Thread(target=hold_public_write)
+            holder.start()
+            assert shared_entered.wait(2)
+            maintenance_errors = []
+
+            def enable_maintenance():
+                try:
+                    maintenance_set(central_path, True, sealed_source)
+                except Exception as error:
+                    maintenance_errors.append(error)
+
+            enabler = threading.Thread(target=enable_maintenance)
+            enabler.start()
+            time.sleep(0.05)
+            assert enabler.is_alive()
+            shared_release.set()
+            holder.join(2)
+            enabler.join(2)
+            assert not holder.is_alive() and not enabler.is_alive()
+            assert not maintenance_errors
+            with closing(db_connect(central_path)) as db:
+                assert maintenance_enabled(db)
+                assert migration_source_sha256(db) == sealed_digest
+                assert db.execute(
+                    "SELECT COUNT(*) FROM nodes WHERE active = 1"
+                ).fetchone()[0] == 0
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            maintenance_status = json.loads(raw)
+            assert status == 200 and maintenance_status["maintenance"] is True
+            assert maintenance_status["migration_source_sha256"] == sealed_digest
+            assert [
+                (node["id"], node["active"])
+                for node in maintenance_status["nodes"]
+            ] == [("node-b", False)]
+            assert central_http("GET", "/", host=download_host)[0] == 200
+            maintenance_response, maintenance_canonical, _ = node_http(
+                "/internal/v1/auth/snapshot", {}, 0,
+                instance="maintenance_internal_01",
+            )
+            assert maintenance_response[0] == 200
+            assert_signed(
+                maintenance_response, maintenance_canonical, 0,
+                "maintenance_internal_01",
+            )
+            assert json.loads(maintenance_response[2])[
+                "migration_source_sha256"
+            ] == sealed_digest
+            active_node_version = node_config_set(
+                central_path, "node-b", "192.0.2.12", 17730, 17748,
+                "b.example.test", 5, True,
+            )
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            staged_status = json.loads(raw)
+            assert status == 200 and staged_status["maintenance"] is True
+            assert staged_status["nodes"][0]["active"] is True
+            assert central_http("POST", "/v1/activate", b"{}")[0] == 503
+            assert central_http(
+                "POST", "/api/v2/session/login", b"{}"
+            )[0] == 503
+            assert central_http(
+                "POST", "/admin/login", b"{}", host=admin_host
+            )[0] == 503
+            assert central_http(
+                "GET", f"/nfc/{central_nfc_probe}", host=admin_host
+            )[0] == 503
+            assert central_http("GET", "/api/v2/profile")[0] == 503
+            maintenance_set(central_path, False)
+            with closing(db_connect(central_path)) as db:
+                assert not maintenance_enabled(db)
+                assert migration_source_sha256(db) is None
+                assert db.execute(
+                    "SELECT active FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0] == 1
+            status, _, raw = central_http("GET", "/api/v2/status/auth")
+            assert status == 200
+            assert json.loads(raw)["migration_source_sha256"] is None
+            assert build_parser().parse_args(
+                ["maintenance", "on", "--migration-source", sealed_source]
+            ).migration_source == sealed_source
+
             first_time = now_ts() - 1
             snapshot_response, snapshot_canonical, _ = node_http(
                 "/internal/v1/auth/snapshot", {}, 1, request_time=first_time
@@ -7656,6 +8256,7 @@ def self_test():
             assert_signed(snapshot_response, snapshot_canonical, 1)
             snapshot = json.loads(snapshot_response[2])
             assert snapshot["full"] is True
+            assert snapshot["migration_source_sha256"] is None
             assert any(
                 item["device_id"] == central_device_1
                 and item["credential_sha256"] == secret_hash(
@@ -7885,10 +8486,14 @@ def self_test():
             ) == (["api.example.com"], False)
             status, _, raw = central_http("GET", "/api/v2/status/auth")
             public_status = json.loads(raw)
-            assert status == 200 and public_status["nodes"][0]["status"] == "degraded"
+            assert status == 200 and public_status["maintenance"] is False
+            assert public_status["nodes"][0]["status"] == "degraded"
             assert set(public_status["nodes"][0]) == {
-                "name", "status", "auth_latency_ms", "cache_sync", "checked_at"
+                "id", "name", "active", "status", "auth_latency_ms",
+                "cache_sync", "checked_at",
             }
+            assert public_status["nodes"][0]["id"] == "node-b"
+            assert public_status["nodes"][0]["active"] is True
             assert central_device_1.encode() not in raw and b"server_host" not in raw
             assert record_probe_status(
                 central_path, "node-b", "ok", heartbeat_time
@@ -8102,6 +8707,10 @@ def build_parser():
     probe_reset = sub.add_parser("node-probe-reset")
     probe_reset.add_argument("node_id")
     probe_reset.add_argument("output")
+    maintenance = sub.add_parser("maintenance")
+    maintenance.add_argument("action", choices=("on", "off", "status"))
+    maintenance.add_argument("--migration-source")
+    sub.add_parser("stats-checkpoint")
     sub.add_parser("status")
     sub.add_parser("retention")
     sub.add_parser("self-test")
@@ -8128,6 +8737,8 @@ def main():
         )
     elif args.command == "admin-nfc-reset":
         cfg = load_config(args.config, {"db", "admin_host"})
+    elif args.command == "stats-checkpoint":
+        cfg = load_config(args.config, {"db", "stats_url", "stats_secret"})
     else:
         cfg = load_config(args.config, {"db"})
     if args.command == "serve":
@@ -8196,6 +8807,23 @@ def main():
     elif args.command == "node-probe-reset":
         path, _, _ = reset_node_probe_to_file(cfg["db"], args.node_id, args.output)
         print(f"new node probe configuration written to: {path}")
+    elif args.command == "maintenance":
+        if args.migration_source and args.action != "on":
+            raise SystemExit("--migration-source requires maintenance on")
+        if args.action != "status":
+            maintenance_set(
+                cfg["db"], args.action == "on", args.migration_source
+            )
+        with closing(db_connect(cfg["db"])) as db:
+            print(json.dumps(
+                {
+                    "maintenance": maintenance_enabled(db),
+                    "migration_source_sha256": migration_source_sha256(db),
+                },
+                separators=(",", ":"),
+            ))
+    elif args.command == "stats-checkpoint":
+        print(json.dumps(stats_checkpoint(cfg), separators=(",", ":"), sort_keys=True))
 
 
 if __name__ == "__main__":
