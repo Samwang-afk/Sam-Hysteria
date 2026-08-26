@@ -1033,7 +1033,7 @@ class NodeAgent:
             set_meta(db, "central_rejected", int(rejected))
 
     def send_once(self):
-        with self._send_lock:
+        with self._send_lock, process_mode_lock(self.cfg["db"] + ".send.lock"):
             event = self.current_event()
             if event is None:
                 return False
@@ -2261,6 +2261,58 @@ def self_test():
             raise AssertionError("unexpected fake event")
 
         agent.post_event = fake_post
+
+        if os.name != "nt":
+            race_config = {**config, "db": os.path.join(tmp, "send-race.db")}
+            sender_a = NodeAgent(race_config)
+            sender_b = NodeAgent(race_config)
+            race_sequence = queue_event(
+                race_config["db"], "/internal/v1/auth/snapshot", {}, now_ts()
+            )
+            first_entered = threading.Event()
+            first_release = threading.Event()
+            second_selected = threading.Event()
+            race_posts = []
+            race_results = []
+
+            def first_post(event):
+                race_posts.append(("a", event["sequence"]))
+                first_entered.set()
+                if not first_release.wait(5):
+                    raise AssertionError("send lock self-test timed out")
+                return 200, json_body(snapshot)
+
+            def second_post(event):
+                race_posts.append(("b", event["sequence"]))
+                return 200, json_body(snapshot)
+
+            second_current = sender_b.current_event
+
+            def observed_second_current():
+                second_selected.set()
+                return second_current()
+
+            sender_a.post_event = first_post
+            sender_b.post_event = second_post
+            sender_b.current_event = observed_second_current
+
+            def race_send(label, sender):
+                race_results.append((label, sender.send_once()))
+
+            first_thread = threading.Thread(target=race_send, args=("a", sender_a))
+            second_thread = threading.Thread(target=race_send, args=("b", sender_b))
+            first_thread.start()
+            assert first_entered.wait(2)
+            second_thread.start()
+            try:
+                assert not second_selected.wait(0.2)
+            finally:
+                first_release.set()
+            first_thread.join(5)
+            second_thread.join(5)
+            assert not first_thread.is_alive() and not second_thread.is_alive()
+            assert race_posts == [("a", race_sequence)]
+            assert sorted(race_results) == [("a", True), ("b", False)]
 
         def auth_request(value):
             connection = http.client.HTTPConnection(

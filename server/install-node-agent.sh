@@ -835,14 +835,23 @@ PY
 }
 
 rollback_record_valid() {
+  phase=${1:-sealed}
   status=$(agent status) || return 1
   /usr/bin/python3 - "$ROLLBACK" "$FINAL_SNAPSHOT" "$OLD" \
-    "$ROLLBACK_WINDOW_SECONDS" "$status" <<'PY'
+    "$ROLLBACK_WINDOW_SECONDS" "$status" "$phase" \
+    "$REMIGRATION_REQUIRED" "$DISCARD_STATS" \
+    "$(id -g hysteria-control)" <<'PY'
 import json, os, re, stat, sys
-record_path, seal_path, service, ttl, status_raw = sys.argv[1:]
+(
+    record_path, seal_path, service, ttl, status_raw, phase,
+    remigration_path, discard_path, discard_gid,
+) = sys.argv[1:]
 ttl = int(ttl)
+discard_gid = int(discard_gid)
+if phase not in ("sealed", "invalidated"):
+    raise SystemExit("invalid rollback validation phase")
 
-def read_record(path, mode, expected):
+def read_record(path, mode, expected, gid=0, limit=65536):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
@@ -850,14 +859,14 @@ def read_record(path, mode, expected):
         if (
             not stat.S_ISREG(details.st_mode)
             or details.st_uid != 0
-            or details.st_gid != 0
+            or details.st_gid != gid
             or stat.S_IMODE(details.st_mode) != mode
         ):
             raise SystemExit("invalid rollback window evidence")
-        raw = os.read(fd, 65537)
+        raw = os.read(fd, limit + 1)
     finally:
         os.close(fd)
-    if not raw or len(raw) > 65536:
+    if not raw or len(raw) > limit:
         raise SystemExit("invalid rollback window evidence")
     try:
         value = json.loads(raw)
@@ -881,6 +890,25 @@ def valid_identity(value):
         and 0 < value["start_ticks"] < 1 << 63
     )
 
+def valid_counters(value):
+    return (
+        isinstance(value, dict)
+        and len(value) <= 4096
+        and all(
+            isinstance(device_id, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{16,128}", device_id)
+            and isinstance(counters, dict)
+            and set(counters) == {"tx", "rx"}
+            and all(
+                not isinstance(counters[name], bool)
+                and isinstance(counters[name], int)
+                and 0 <= counters[name] < 1 << 63
+                for name in ("tx", "rx")
+            )
+            for device_id, counters in value.items()
+        )
+    )
+
 try:
     status = json.loads(status_raw)
 except json.JSONDecodeError:
@@ -892,10 +920,58 @@ record = read_record(
         "hysteria_identity", "old_service", "source_sha256",
     },
 )
-seal = read_record(
-    seal_path, 0o600,
-    {"database_sha256", "hysteria_identity", "traffic"},
-)
+if phase == "sealed":
+    seal = read_record(
+        seal_path, 0o600,
+        {"database_sha256", "hysteria_identity", "traffic"},
+    )
+    handoff_matches = True
+else:
+    try:
+        os.lstat(seal_path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise SystemExit("final snapshot is still present")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    marker_fd = os.open(remigration_path, flags)
+    try:
+        details = os.fstat(marker_fd)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or details.st_gid != 0
+            or stat.S_IMODE(details.st_mode) != 0o600
+            or os.read(marker_fd, 1)
+        ):
+            raise SystemExit("invalid remigration evidence")
+    finally:
+        os.close(marker_fd)
+    discard = read_record(
+        discard_path, 0o640,
+        {"hysteria_identity", "sequence", "token", "traffic", "usage"},
+        discard_gid, 1024 * 1024,
+    )
+    handoff_matches = (
+        isinstance(discard["token"], str)
+        and re.fullmatch(r"[0-9a-f]{32}", discard["token"])
+        and not isinstance(discard["sequence"], bool)
+        and isinstance(discard["sequence"], int)
+        and 0 <= discard["sequence"] < 1 << 63
+        and valid_identity(discard["hysteria_identity"])
+        and valid_counters(discard["traffic"])
+        and valid_counters(discard["usage"])
+        and discard["hysteria_identity"] == status.get("handoff_hysteria_identity")
+        and discard["sequence"] == status.get("handoff_sequence")
+        and discard["traffic"] == status.get("handoff_traffic")
+        and discard["usage"] == status.get("handoff_usage")
+        and status.get("handoff_pending") is False
+    )
+    seal = None
+sealed_source_matches = (
+    record["source_sha256"] == seal.get("database_sha256")
+    and record["hysteria_identity"] == seal.get("hysteria_identity")
+) if seal is not None else True
 if (
     isinstance(record["created_at"], bool)
     or not isinstance(record["created_at"], int)
@@ -913,8 +989,8 @@ if (
     or not isinstance(record["source_sha256"], str)
     or not re.fullmatch(r"[0-9a-f]{64}", record["source_sha256"])
     or not valid_identity(record["hysteria_identity"])
-    or record["source_sha256"] != seal.get("database_sha256")
-    or record["hysteria_identity"] != seal.get("hysteria_identity")
+    or not sealed_source_matches
+    or not handoff_matches
     or status.get("instance_id") != record["agent_instance_id"]
     or status.get("migration_source_sha256") != record["source_sha256"]
 ):
@@ -924,10 +1000,11 @@ PY
 
 rollback_record_eligible() {
   minimum_remaining=${1:-0}
+  phase=${2:-sealed}
   case "$minimum_remaining" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  rollback_record_valid || return 1
+  rollback_record_valid "$phase" || return 1
   /usr/bin/python3 - "$ROLLBACK" "$minimum_remaining" <<'PY'
 import json, os, stat, sys, time
 path, minimum_remaining = sys.argv[1], int(sys.argv[2])
@@ -1875,21 +1952,31 @@ complete_rollback() {
   discard_state=$(legacy_discard_state) || return 1
   case "$discard_state" in
     pending)
-      central_transition_gate || return 1
       sequence=$(handoff_sequence) || return 1
       [ -n "$sequence" ] || return 1
       agent flush-events >/dev/null || return 1
       wait_handoff_ack "$sequence" || return 1
-      central_transition_gate || return 1
-      rollback_record_eligible "$ROLLBACK_COMPLETION_MARGIN_SECONDS" || return 1
-      write_marker "$REMIGRATION_REQUIRED" || return 1
-      set_port 18081 || return 1
-      if systemctl cat "$COMPAT" >/dev/null 2>&1; then
-        stop_service "$COMPAT" || return 1
+      if [ -e "$FINAL_SNAPSHOT" ]; then
+        central_transition_gate || return 1
+        rollback_record_eligible "$ROLLBACK_COMPLETION_MARGIN_SECONDS" || return 1
+        write_marker "$REMIGRATION_REQUIRED" || return 1
+        set_port 18081 || return 1
+        if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+          stop_service "$COMPAT" || return 1
+        fi
+        stop_service "$OLD" || return 1
+        rollback_record_eligible "$ROLLBACK_COMPLETION_MARGIN_SECONDS" || return 1
+        invalidate_final_snapshot || return 1
+      else
+        rollback_record_eligible "$ROLLBACK_COMPLETION_MARGIN_SECONDS" \
+          invalidated || return 1
+        clear_marker "$ACTIVATION_SEED" || return 1
+        set_port 18081 || return 1
+        if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+          stop_service "$COMPAT" || return 1
+        fi
+        stop_service "$OLD" || return 1
       fi
-      stop_service "$OLD" || return 1
-      rollback_record_eligible "$ROLLBACK_COMPLETION_MARGIN_SECONDS" || return 1
-      invalidate_final_snapshot || return 1
       clear_active || return 1
       ;;
     consumed)
@@ -2121,8 +2208,6 @@ rollback_exit() {
 }
 
 rollback_auth() {
-  central_transition_gate || return 1
-
   if [ -e "$RESTORE_ACTIVE" ] && [ -e "$DISCARD_STATS" ] && \
      [ ! -e "$FINAL_SNAPSHOT" ]; then
     legacy_discard_supported || {
@@ -2136,6 +2221,8 @@ rollback_auth() {
     echo "old Auth restored; node Agent is shadow on 18081"
     return
   fi
+
+  central_transition_gate || return 1
 
   if [ ! -e "$ACTIVE" ]; then
     if [ -e "$FINAL_SNAPSHOT" ] && [ ! -e "$RESTORE_ACTIVE" ]; then
@@ -2182,6 +2269,8 @@ rollback_auth() {
   }
 
   if check_mode shadow && [ ! -e "$RESTORE_ACTIVE" ]; then
+    stop_service "$AGENT" || return 1
+    agent flush-events >/dev/null || return 1
     shadow_recovery_transition_gate || return 1
     recover_uncommitted_switch restart || {
       rollback_failed
@@ -2219,16 +2308,16 @@ rollback_auth() {
   handoff_file=$(mktemp /var/lib/sam-node-transition/.agent-handoff.XXXXXX)
   trap 'rollback_exit $? "$handoff_file"' EXIT
   trap 'exit 130' HUP INT TERM
-  stop_service "$AGENT"
-  agent checkpoint-handoff > "$handoff_file"
-  chmod 0600 "$handoff_file"
-  sequence=$(handoff_file_sequence "$handoff_file")
-  agent flush-events >/dev/null
-  wait_handoff_ack "$sequence"
-  arm_legacy_discard "$handoff_file" >/dev/null
-  rm -f "$handoff_file"
-  central_transition_gate
-  complete_rollback restart
+  stop_service "$AGENT" || return 1
+  agent checkpoint-handoff > "$handoff_file" || return 1
+  chmod 0600 "$handoff_file" || return 1
+  sequence=$(handoff_file_sequence "$handoff_file") || return 1
+  agent flush-events >/dev/null || return 1
+  wait_handoff_ack "$sequence" || return 1
+  arm_legacy_discard "$handoff_file" >/dev/null || return 1
+  rm -f "$handoff_file" || return 1
+  central_transition_gate || return 1
+  complete_rollback restart || return 1
   trap - EXIT HUP INT TERM
   echo "old Auth restored; node Agent is shadow on 18081"
   echo "central account changes must remain read-only until legacy data is remigrated" >&2
@@ -2238,7 +2327,7 @@ switch_exit() {
   code=$1
   trap - EXIT HUP INT TERM
   echo "Auth switch failed; attempting explicit rollback" >&2
-  if rollback_auth; then
+  if "$0" rollback-auth; then
     echo "Auth switch failed; old Auth was restored" >&2
   else
     echo "CRITICAL: Auth switch failed and rollback did not recover a healthy endpoint" >&2
@@ -2246,8 +2335,23 @@ switch_exit() {
   exit "$code"
 }
 
+switch_prepare_exit() {
+  code=$1
+  trap - EXIT HUP INT TERM
+  failed=0
+  clear_active || failed=1
+  clear_marker "$ROLLBACK" || failed=1
+  if [ "$failed" -eq 0 ] && systemctl start "$AGENT" && wait_shadow_agent; then
+    echo "Auth switch preflight failed; node Agent was restored shadow" >&2
+  else
+    echo "CRITICAL: Auth switch preflight failed and shadow Agent did not recover" >&2
+  fi
+  exit "$code"
+}
+
 switch_auth() {
   remigration_ack=0
+  fresh_switch=0
   if [ -e "$REMIGRATION_REQUIRED" ]; then
     [ "${1:-}" = "remigration-complete" ] || {
       echo "switch blocked: reconcile legacy data into central, then run: sam-node-agentctl switch-auth remigration-complete" >&2
@@ -2319,6 +2423,7 @@ switch_auth() {
     clear_marker "$DISCARD_STATS" || return 1
   fi
   if [ ! -e "$ACTIVE" ]; then
+    fresh_switch=1
     systemctl is-active --quiet "$AGENT"
     sealed_legacy_ready || {
       echo "switch requires a matching stopped final snapshot seal" >&2
@@ -2327,27 +2432,32 @@ switch_auth() {
     persist_shadow >/dev/null
     agent check-auth >/dev/null
     seed_activation_baseline
-    strict_transition_gate
     [ ! -e "$ROLLBACK" ] || {
       echo "rollback record already exists; inspect it before switching" >&2
       return 1
     }
-    write_rollback_record
-    if ! write_active; then
-      clear_marker "$ROLLBACK" || return 1
-      return 1
-    fi
   else
     [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready && check_mode shadow || {
       echo "interrupted switch evidence is inconsistent" >&2
       return 1
     }
     seed_activation_baseline
-    strict_transition_gate
     echo "resuming interrupted Auth switch" >&2
   fi
-  trap 'switch_exit $?' EXIT
+  if [ "$fresh_switch" -eq 1 ]; then
+    trap 'switch_prepare_exit $?' EXIT
+  else
+    trap 'switch_exit $?' EXIT
+  fi
   trap 'exit 130' HUP INT TERM
+  stop_service "$AGENT"
+  agent flush-events >/dev/null
+  strict_transition_gate
+  if [ "$fresh_switch" -eq 1 ]; then
+    write_rollback_record
+    write_active
+    trap 'switch_exit $?' EXIT
+  fi
   systemctl daemon-reload
   systemctl restart "$AGENT"
   wait_active
