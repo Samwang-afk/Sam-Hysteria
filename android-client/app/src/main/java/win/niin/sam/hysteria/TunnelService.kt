@@ -20,6 +20,7 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import android.util.Base64
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.nekohasekai.libbox.CommandServer
@@ -64,18 +65,73 @@ class SamApplication : Application() {
 
 internal enum class TunnelStatus { STOPPED, STARTING, CONNECTED }
 
+internal enum class ActiveCore { TARGET, OLD, NONE }
+
+internal data class SwitchTransactionResult(
+    val activeCore: ActiveCore,
+    val error: Throwable? = null,
+    val rollbackError: Throwable? = null,
+    val rollbackAttempted: Boolean = false,
+)
+
+internal fun <T> runSwitchTransaction(
+    fetchTarget: () -> T,
+    checkTarget: (T) -> Unit,
+    stopOld: () -> Unit,
+    startTarget: (T) -> Unit,
+    commitTarget: (T) -> Unit,
+    closeTarget: () -> Unit,
+    restartOld: () -> Unit,
+): SwitchTransactionResult {
+    val target = try {
+        fetchTarget().also(checkTarget)
+    } catch (error: Throwable) {
+        return SwitchTransactionResult(ActiveCore.OLD, error)
+    }
+    try {
+        stopOld()
+        startTarget(target)
+        commitTarget(target)
+        return SwitchTransactionResult(ActiveCore.TARGET)
+    } catch (error: Throwable) {
+        runCatching(closeTarget)
+        return try {
+            restartOld()
+            SwitchTransactionResult(ActiveCore.OLD, error, rollbackAttempted = true)
+        } catch (rollbackError: Throwable) {
+            SwitchTransactionResult(
+                ActiveCore.NONE,
+                error,
+                rollbackError,
+                rollbackAttempted = true,
+            )
+        }
+    }
+}
+
 internal object TunnelRuntime {
     var status by mutableStateOf(TunnelStatus.STOPPED)
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var activeNodeId by mutableStateOf<String?>(null)
+        private set
+    var sessionRevision by mutableIntStateOf(0)
+        private set
 
     private val main = Handler(Looper.getMainLooper())
 
-    fun update(status: TunnelStatus, error: String? = null) {
+    fun update(
+        status: TunnelStatus,
+        error: String? = null,
+        activeNodeId: String? = null,
+        sessionChanged: Boolean = false,
+    ) {
         main.post {
             this.status = status
             this.error = error
+            this.activeNodeId = if (status == TunnelStatus.CONNECTED) activeNodeId else null
+            if (sessionChanged) sessionRevision += 1
         }
     }
 }
@@ -87,6 +143,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val profileRefreshRunning = AtomicBoolean(false)
+    private val lifecycleLock = Any()
     @Volatile private var connected = false
     @Volatile private var stopping = false
 
@@ -97,11 +154,27 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            Thread({ stopTunnel() }, "vpn-stop").start()
-        } else if (commandServer == null) {
-            TunnelRuntime.update(TunnelStatus.STARTING)
-            Thread({ startTunnel() }, "vpn-start").start()
+        when (intent?.action) {
+            ACTION_STOP -> Thread({
+                synchronized(lifecycleLock) { stopTunnelLocked() }
+            }, "vpn-stop").start()
+            ACTION_SWITCH -> {
+                val nodeId = intent.getStringExtra(EXTRA_NODE_ID)
+                if (nodeId != null && NODE_ID.matches(nodeId)) {
+                    Thread({
+                        synchronized(lifecycleLock) { switchNodeLocked(nodeId) }
+                    }, "vpn-switch").start()
+                }
+            }
+            ACTION_REFRESH -> refreshAfterNetworkChange()
+            else -> Thread({
+                synchronized(lifecycleLock) {
+                    if (commandServer == null && !stopping) {
+                        TunnelRuntime.update(TunnelStatus.STARTING)
+                        startTunnelLocked()
+                    }
+                }
+            }, "vpn-start").start()
         }
         return Service.START_NOT_STICKY
     }
@@ -109,64 +182,93 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
 
     override fun onRevoke() {
-        Thread({ stopTunnel() }, "vpn-revoke").start()
+        Thread({
+            synchronized(lifecycleLock) { stopTunnelLocked() }
+        }, "vpn-revoke").start()
     }
 
     override fun onDestroy() {
-        if (!stopping) closeCore()
+        synchronized(lifecycleLock) {
+            if (!stopping) closeCoreLocked()
+        }
         super.onDestroy()
     }
 
-    private fun startTunnel() {
+    private fun startTunnelLocked() {
         var failure = "VPN 启动失败，请重试"
         try {
             val store = SessionStore(this)
             var session = store.load() ?: error("需要重新激活")
-            session = refreshSession(store, session)
+            session = refreshSessionLocked(store, session)
             val denied = sessionAccessError(session)
             if (denied != null) {
                 failure = denied
                 error(denied)
             }
             try {
-                startCore(session)
+                startCoreLocked(session)
             } catch (firstError: Exception) {
-                closeCore()
-                val retry = refreshSession(store, session)
+                closeCoreLocked()
+                val retry = refreshSessionLocked(store, session)
                 if (!hasNewConnection(session, retry)) throw firstError
                 session = retry
                 sessionAccessError(session)?.let {
                     failure = it
                     error(it)
                 }
-                startCore(session)
+                startCoreLocked(session)
             }
-            connected = true
             getSystemService(NotificationManager::class.java)
                 .notify(
                     NOTIFICATION_ID,
                     notification("${session.connection.nodeId.ifEmpty { "当前节点" }} · 已连接"),
                 )
-            TunnelRuntime.update(TunnelStatus.CONNECTED)
-        } catch (_: Exception) {
-            closeCore()
+            TunnelRuntime.update(
+                TunnelStatus.CONNECTED,
+                activeNodeId = session.connection.nodeId,
+                sessionChanged = true,
+            )
+        } catch (error: Exception) {
+            failure = error.message ?: failure
+            closeCoreLocked()
             TunnelRuntime.update(TunnelStatus.STOPPED, failure)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun startCore(session: ClientSession) {
+    private fun startCoreLocked(session: ClientSession) {
+        val config = SingBoxConfig.build(session.connection)
+        Libbox.checkConfig(config)
         val server = CommandServer(this, this)
-        server.start()
-        commandServer = server
-        server.startOrReloadService(SingBoxConfig.build(session.connection), OverrideOptions())
+        try {
+            server.start()
+            server.startOrReloadService(config, OverrideOptions())
+            check(fileDescriptor != null) { "无法建立系统 VPN" }
+            commandServer = server
+            connected = true
+        } catch (error: Exception) {
+            runCatching { server.closeService() }
+            runCatching { fileDescriptor?.close() }
+            fileDescriptor = null
+            runCatching { server.close() }
+            throw error
+        }
     }
 
-    private fun refreshSession(store: SessionStore, current: ClientSession): ClientSession {
+    private fun refreshSessionLocked(store: SessionStore, current: ClientSession): ClientSession {
         val refreshed = runCatching {
             runBlocking {
-                store.update { latest -> ControlApi.refresh(latest, store.deviceId()) }
+                val latest = store.load() ?: throw IllegalStateException("需要重新登录")
+                val candidate = ControlApi.refresh(latest, store.deviceId())
+                if (candidate.connection != latest.connection) {
+                    Libbox.checkConfig(SingBoxConfig.build(candidate.connection))
+                }
+                try {
+                    store.commitRefreshedSession(latest, candidate)
+                } catch (error: Exception) {
+                    if (sessionAccessError(candidate) != null) candidate else throw error
+                }
             }
         }
         return selectRefreshedSession(current, refreshed, store.load())
@@ -176,40 +278,143 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         if (!connected || !profileRefreshRunning.compareAndSet(false, true)) return
         Thread({
             try {
-                val store = SessionStore(this)
-                val current = store.load() ?: return@Thread
-                val refreshed = refreshSession(store, current)
-                sessionAccessError(refreshed)?.let {
-                    stopTunnel(it)
-                    return@Thread
-                }
-                if (hasNewConnection(current, refreshed)) {
-                    commandServer?.startOrReloadService(
-                        SingBoxConfig.build(refreshed.connection),
-                        OverrideOptions(),
-                    )
-                }
-            } catch (_: Exception) {
-                // Keep the running core and last committed session.
+                synchronized(lifecycleLock) { refreshRunningSessionLocked() }
             } finally {
                 profileRefreshRunning.set(false)
             }
         }, "vpn-profile-refresh").start()
     }
 
-    private fun stopTunnel(error: String? = null) {
+    private fun switchNodeLocked(nodeId: String) {
+        if (stopping || !connected || commandServer == null) {
+            TunnelRuntime.update(TunnelStatus.STOPPED, "请先建立 VPN 连接")
+            return
+        }
+        val store = SessionStore(this)
+        val old = store.load() ?: run {
+            stopTunnelLocked("需要重新登录")
+            return
+        }
+        var committed: ClientSession? = null
+        val result = runSwitchTransaction(
+            fetchTarget = { runBlocking { ControlApi.nodeConfig(old, nodeId) } },
+            checkTarget = { target ->
+                Libbox.checkConfig(SingBoxConfig.build(target))
+                TunnelRuntime.update(TunnelStatus.STARTING)
+            },
+            stopOld = ::closeCoreLocked,
+            startTarget = { target -> startCoreLocked(old.copy(connection = target)) },
+            commitTarget = { target ->
+                committed = store.commitSelectedConnection(old, target)
+            },
+            closeTarget = ::closeCoreLocked,
+            restartOld = { startCoreLocked(old) },
+        )
+        finishSwitchLocked(result, old, committed, "切换失败")
+    }
+
+    private fun refreshRunningSessionLocked() {
+        if (stopping || !connected || commandServer == null) return
+        val store = SessionStore(this)
+        val current = store.load() ?: return
+        val candidate = try {
+            runBlocking { ControlApi.refresh(current, store.deviceId()) }
+        } catch (_: NodeUnavailableException) {
+            return
+        } catch (_: Exception) {
+            return
+        }
+        sessionAccessError(candidate)?.let { denied ->
+            runCatching { store.commitRefreshedSession(current, candidate) }
+            stopTunnelLocked(denied)
+            return
+        }
+        if (candidate == current) return
+        if (!hasNewConnection(current, candidate)) {
+            val committed = runCatching {
+                store.commitRefreshedSession(current, candidate)
+            }.getOrNull() ?: return
+            TunnelRuntime.update(
+                TunnelStatus.CONNECTED,
+                activeNodeId = committed.connection.nodeId,
+                sessionChanged = true,
+            )
+            return
+        }
+
+        var committed: ClientSession? = null
+        val result = runSwitchTransaction(
+            fetchTarget = { candidate.connection },
+            checkTarget = { target ->
+                Libbox.checkConfig(SingBoxConfig.build(target))
+                TunnelRuntime.update(TunnelStatus.STARTING)
+            },
+            stopOld = ::closeCoreLocked,
+            startTarget = { target -> startCoreLocked(candidate.copy(connection = target)) },
+            commitTarget = {
+                committed = store.commitRefreshedSession(current, candidate)
+            },
+            closeTarget = ::closeCoreLocked,
+            restartOld = { startCoreLocked(current) },
+        )
+        finishSwitchLocked(result, current, committed, "线路更新失败")
+    }
+
+    private fun finishSwitchLocked(
+        result: SwitchTransactionResult,
+        old: ClientSession,
+        committed: ClientSession?,
+        failurePrefix: String,
+    ) {
+        when (result.activeCore) {
+            ActiveCore.TARGET -> {
+                val active = checkNotNull(committed)
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    notification("${active.connection.nodeId} · 已连接"),
+                )
+                TunnelRuntime.update(
+                    TunnelStatus.CONNECTED,
+                    activeNodeId = active.connection.nodeId,
+                    sessionChanged = true,
+                )
+            }
+            ActiveCore.OLD -> {
+                val message = if (result.rollbackAttempted) {
+                    "$failurePrefix，已恢复原线路"
+                } else {
+                    result.error?.message ?: "$failurePrefix，原线路未变"
+                }
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    notification("${old.connection.nodeId.ifEmpty { "当前节点" }} · 已连接"),
+                )
+                TunnelRuntime.update(
+                    TunnelStatus.CONNECTED,
+                    message,
+                    activeNodeId = old.connection.nodeId,
+                )
+            }
+            ActiveCore.NONE -> {
+                val rollback = result.rollbackError?.message ?: "未知错误"
+                stopTunnelLocked("$failurePrefix，原线路恢复失败：$rollback")
+            }
+        }
+    }
+
+    private fun stopTunnelLocked(error: String? = null) {
         if (stopping) return
         stopping = true
-        closeCore()
+        closeCoreLocked()
         TunnelRuntime.update(TunnelStatus.STOPPED, error)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun closeCore() {
+    private fun closeCoreLocked() {
         connected = false
         runCatching { commandServer?.closeService() }
-        fileDescriptor?.close()
+        runCatching { fileDescriptor?.close() }
         fileDescriptor = null
         runCatching { commandServer?.close() }
         commandServer = null
@@ -404,27 +609,32 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun serviceStop() {
         if (stopping || !connected) return
         connected = false
-        Thread({ recoverAfterCoreStop() }, "vpn-core-recover").start()
+        Thread({
+            synchronized(lifecycleLock) { recoverAfterCoreStopLocked() }
+        }, "vpn-core-recover").start()
     }
 
-    private fun recoverAfterCoreStop() {
+    private fun recoverAfterCoreStopLocked() {
         try {
-            closeCore()
+            closeCoreLocked()
             val store = SessionStore(this)
             val current = store.load() ?: error("missing session")
-            val refreshed = refreshSession(store, current)
+            val refreshed = refreshSessionLocked(store, current)
             sessionAccessError(refreshed)?.let {
-                stopTunnel(it)
+                stopTunnelLocked(it)
                 return
             }
             if (stopping || !hasNewConnection(current, refreshed)) {
                 error("no newer node")
             }
-            startCore(refreshed)
-            connected = true
-            TunnelRuntime.update(TunnelStatus.CONNECTED)
+            startCoreLocked(refreshed)
+            TunnelRuntime.update(
+                TunnelStatus.CONNECTED,
+                activeNodeId = refreshed.connection.nodeId,
+                sessionChanged = true,
+            )
         } catch (_: Exception) {
-            if (!stopping) stopTunnel("VPN Core 已退出，请重连")
+            if (!stopping) stopTunnelLocked("VPN Core 已退出，请重连")
         }
     }
 
@@ -451,8 +661,12 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
 
     companion object {
         private const val ACTION_STOP = "win.niin.sam.hysteria.STOP"
+        private const val ACTION_SWITCH = "win.niin.sam.hysteria.SWITCH"
+        private const val ACTION_REFRESH = "win.niin.sam.hysteria.REFRESH"
+        private const val EXTRA_NODE_ID = "node_id"
         private const val CHANNEL_ID = "vpn"
         private const val NOTIFICATION_ID = 1001
+        private val NODE_ID = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
 
         fun start(context: Context) {
             val intent = Intent(context, TunnelService::class.java)
@@ -465,6 +679,19 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
 
         fun stop(context: Context) {
             context.startService(Intent(context, TunnelService::class.java).setAction(ACTION_STOP))
+        }
+
+        fun switchNode(context: Context, nodeId: String) {
+            require(NODE_ID.matches(nodeId)) { "invalid node" }
+            context.startService(
+                Intent(context, TunnelService::class.java)
+                    .setAction(ACTION_SWITCH)
+                    .putExtra(EXTRA_NODE_ID, nodeId),
+            )
+        }
+
+        fun refresh(context: Context) {
+            context.startService(Intent(context, TunnelService::class.java).setAction(ACTION_REFRESH))
         }
     }
 }

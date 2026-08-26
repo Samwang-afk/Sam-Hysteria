@@ -1,8 +1,12 @@
 package win.niin.sam.hysteria
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.SocketTimeoutException
 
 class ConnectionUiStateTest {
@@ -97,9 +101,13 @@ class ConnectionUiStateTest {
 
     @Test
     fun deniedProfileCannotStartTheTunnel() {
+        val denied = session("auth", 1, "my-prem").copy(
+            access = AccessInfo(false, "expired"),
+            selectedNodeId = "my-prem",
+        )
         assertEquals(
             "账号已到期",
-            sessionAccessError(session("auth", 1).copy(access = AccessInfo(false, "expired"))),
+            sessionAccessError(denied),
         )
         assertEquals(
             "本月流量已用完",
@@ -108,11 +116,154 @@ class ConnectionUiStateTest {
             ),
         )
         assertEquals(null, sessionAccessError(session("auth", 1)))
+        assertEquals(null, selectedNodeConfigId(denied))
+        assertEquals(
+            "my-prem",
+            selectedNodeConfigId(denied.copy(access = AccessInfo(true))),
+        )
     }
 
-    private fun session(auth: String, version: Int) = ClientSession(
+    @Test
+    fun explicitCrossNodeSelectionAllowsLowerVersion() {
+        val malaysia = session("auth", 10, "my-prem").copy(selectedNodeId = "my-prem")
+        val hongKong = ConnectionInfo(
+            "hongkong.example:17729-17749",
+            "server-must-not-win",
+            "hongkong.example",
+            2,
+            "hk-prem",
+        )
+        val selected = selectExplicitConnection(malaysia, hongKong)
+
+        assertEquals("hk-prem", selected.connection.nodeId)
+        assertEquals(2, selected.connection.configVersion)
+        assertEquals("auth", selected.connection.auth)
+        assertEquals("hk-prem", selected.selectedNodeId)
+    }
+
+    @Test
+    fun nodeVersionHistoryRejectsStaleConfigAfterLeavingNode() {
+        val malaysia = session("auth", 10, "my-prem").copy(selectedNodeId = "my-prem")
+        val hongKong = selectExplicitConnection(
+            malaysia,
+            ConnectionInfo("hk.example:17729-17749", "ignored", "hk.example", 2, "hk-prem"),
+        )
+        assertEquals("hk-prem", hongKong.connection.nodeId)
+        assertThrows(IOException::class.java) {
+            selectExplicitConnection(
+                hongKong,
+                ConnectionInfo("my.example:17729-17749", "ignored", "my.example", 9, "my-prem"),
+            )
+        }
+    }
+
+    @Test
+    fun explicitSameNodeRejectsStaleAndConflictingConfig() {
+        val current = session("auth", 10, "my-prem").copy(selectedNodeId = "my-prem")
+        assertThrows(IOException::class.java) {
+            selectExplicitConnection(current, current.connection.copy(configVersion = 9))
+        }
+        assertThrows(IOException::class.java) {
+            selectExplicitConnection(
+                current,
+                current.connection.copy(server = "conflict.example:17729-17749"),
+            )
+        }
+    }
+
+    @Test
+    fun onlySelectableAndAvailableNodesAreClickable() {
+        fun node(selectable: Boolean, available: Boolean) = NodeInfo(
+            "hk-prem",
+            "Kowloon,HongKong",
+            "HKB 香港宽频",
+            "blue",
+            10,
+            false,
+            selectable,
+            available,
+            "ok",
+            null,
+        )
+        assertTrue(node(true, true).canSelect)
+        assertFalse(node(false, true).canSelect)
+        assertFalse(node(true, false).canSelect)
+    }
+
+    @Test
+    fun switchTransactionRunsInCommitOrder() {
+        val events = mutableListOf<String>()
+        val result = runSwitchTransaction(
+            fetchTarget = { events += "fetch-target"; "target" },
+            checkTarget = { events += "check-target" },
+            stopOld = { events += "stop-old" },
+            startTarget = { events += "start-target" },
+            commitTarget = { events += "commit-target" },
+            closeTarget = { events += "close-target" },
+            restartOld = { events += "restart-old" },
+        )
+        assertEquals(
+            listOf("fetch-target", "check-target", "stop-old", "start-target", "commit-target"),
+            events,
+        )
+        assertEquals(ActiveCore.TARGET, result.activeCore)
+    }
+
+    @Test
+    fun failedTargetOrCommitRestartsOnlyOldCore() {
+        fun run(failCommit: Boolean): Pair<SwitchTransactionResult, List<String>> {
+            val events = mutableListOf<String>()
+            val result = runSwitchTransaction(
+                fetchTarget = { events += "fetch-target"; "target" },
+                checkTarget = { events += "check-target" },
+                stopOld = { events += "stop-old" },
+                startTarget = {
+                    events += "start-target"
+                    if (!failCommit) throw IOException("target failed")
+                },
+                commitTarget = {
+                    events += "commit-target"
+                    if (failCommit) throw IOException("commit failed")
+                },
+                closeTarget = { events += "close-target" },
+                restartOld = { events += "restart-old" },
+            )
+            return result to events
+        }
+
+        val startFailure = run(false)
+        assertEquals(ActiveCore.OLD, startFailure.first.activeCore)
+        assertEquals(1, startFailure.second.count { it == "restart-old" })
+        assertFalse(startFailure.second.contains("commit-target"))
+
+        val commitFailure = run(true)
+        assertEquals(ActiveCore.OLD, commitFailure.first.activeCore)
+        assertEquals(1, commitFailure.second.count { it == "restart-old" })
+        assertEquals(1, commitFailure.second.count { it == "start-target" })
+    }
+
+    @Test
+    fun doubleFailureStopsWithoutTryingAThirdNode() {
+        val events = mutableListOf<String>()
+        val result = runSwitchTransaction(
+            fetchTarget = { events += "fetch-target"; "target" },
+            checkTarget = { events += "check-target" },
+            stopOld = { events += "stop-old" },
+            startTarget = { events += "start-target"; throw IOException("target failed") },
+            commitTarget = { events += "commit-target" },
+            closeTarget = { events += "close-target" },
+            restartOld = { events += "restart-old"; throw IOException("old failed") },
+        )
+        assertEquals(ActiveCore.NONE, result.activeCore)
+        assertEquals(1, events.count { it == "start-target" })
+        assertEquals(1, events.count { it == "restart-old" })
+        assertFalse(events.contains("third-node"))
+    }
+
+    private fun session(auth: String, version: Int, nodeId: String = "my-prem") = ClientSession(
         AccountInfo("sam", "9178"),
         SubscriptionInfo(0, 200L * 1024 * 1024 * 1024, "", ""),
-        ConnectionInfo("node.example:17729-17749", auth, "node.example", version),
+        ConnectionInfo("node.example:17729-17749", auth, "node.example", version, nodeId),
     )
+
 }

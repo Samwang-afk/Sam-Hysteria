@@ -11,3 +11,15 @@ This application embeds `libbox.aar` built from sing-box v1.13.19.
 
 This build is intended for the owner's private sideload use. If it is distributed,
 the corresponding source and license obligations must be satisfied.
+
+## Manrope
+
+This application embeds the Manrope variable font.
+
+- Project: https://github.com/google/fonts/tree/main/ofl/manrope
+- Source commit: `8f9a401dbb3793e0d1264b15d96aa253f05280f5`
+- Source file: `ofl/manrope/Manrope[wght].ttf`
+- License: SIL Open Font License 1.1
+- Embedded font SHA-256: `d0639be45d0af36e798172419d7bd173c4bd4f29e2b76cbb69db1d11bf8b0a40`
+
+The full license is embedded in the APK as `res/raw/manrope_ofl.txt`.

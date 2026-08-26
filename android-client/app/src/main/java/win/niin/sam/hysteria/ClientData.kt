@@ -23,6 +23,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal class AuthorizationException : IOException("登录或激活信息无效")
+internal class NodeUnavailableException : IOException("该线路暂不可用，请稍后重试")
 
 internal data class AccountInfo(
     val name: String,
@@ -47,6 +48,35 @@ internal data class ConnectionInfo(
     val configVersion: Int,
     val nodeId: String = "",
 )
+
+internal data class KnownNodeConfig(
+    val configVersion: Int,
+    val server: String,
+    val sni: String,
+)
+
+internal data class NodeInfo(
+    val nodeId: String,
+    val displayName: String,
+    val lineDescription: String,
+    val accentToken: String,
+    val usageMultiplierTenths: Int,
+    val isDefault: Boolean,
+    val selectable: Boolean,
+    val available: Boolean,
+    val status: String,
+    val unavailableReason: String?,
+) {
+    init {
+        require(Regex("^[a-z0-9][a-z0-9_-]{0,63}$").matches(nodeId)) { "invalid node" }
+        require(displayName.isNotBlank() && displayName.length <= 64) { "invalid node name" }
+        require(lineDescription.length <= 128) { "invalid line description" }
+        require(accentToken in setOf("gold", "blue", "orange")) { "invalid node accent" }
+        require(usageMultiplierTenths in 1..1000) { "invalid usage multiplier" }
+    }
+
+    val canSelect: Boolean get() = selectable && available
+}
 
 internal data class AccountSessionInfo(
     val token: String,
@@ -86,25 +116,46 @@ internal data class ClientSession(
     val accountSession: AccountSessionInfo? = null,
     val migration: MigrationInfo? = null,
     val access: AccessInfo = AccessInfo(true),
+    val selectedNodeId: String? = null,
+    val knownNodeConfigs: Map<String, KnownNodeConfig> = emptyMap(),
 ) {
     fun withLegacyProfile(account: AccountInfo, subscription: SubscriptionInfo) =
         copy(account = account, subscription = subscription)
 
     fun withV2Profile(root: JSONObject): ClientSession {
         val remote = root.getJSONObject("connection").toConnection(connection.auth)
+        val firstV2Profile = accountSession == null
+        val selected = selectedNodeId ?: (
+            if (firstV2Profile) remote.nodeId else connection.nodeId.ifEmpty { remote.nodeId }
+        ).takeIf(String::isNotEmpty)
+        val known = knownNodeConfigs.withCurrent(connection)
+        val nextConnection = when {
+            firstV2Profile -> remote
+            selected != null && remote.nodeId != selected -> connection
+            connection.nodeId.isEmpty() -> remote
+            remote.nodeId != connection.nodeId -> connection
+            remote.configVersion > connection.configVersion && known.accepts(remote) -> remote
+            else -> connection
+        }
         return copy(
             account = root.getJSONObject("account").toAccount(),
             subscription = root.getJSONObject("subscription").toSubscription(),
-            connection = if (accountSession == null || remote.configVersion > connection.configVersion) {
-                remote
-            } else {
-                connection
-            },
+            connection = nextConnection,
             accountSession = root.optJSONObject("session")?.toAccountSession() ?: accountSession,
             migration = root.optJSONObject("migration")?.toMigration() ?: migration,
             access = root.getJSONObject("access").toAccess(),
+            selectedNodeId = selected,
+            knownNodeConfigs = if (nextConnection == remote) known.withConnection(remote) else known,
         )
     }
+
+    fun withV2Account(root: JSONObject): ClientSession = copy(
+        account = root.getJSONObject("account").toAccount(),
+        subscription = root.getJSONObject("subscription").toSubscription(),
+        accountSession = root.optJSONObject("session")?.toAccountSession() ?: accountSession,
+        migration = root.optJSONObject("migration")?.toMigration() ?: migration,
+        access = root.getJSONObject("access").toAccess(),
+    )
 
     fun toJson(): String = JSONObject()
         .put("account", account.toJson())
@@ -114,6 +165,8 @@ internal data class ClientSession(
             accountSession?.let { put("session", it.toJson()) }
             migration?.let { put("migration", it.toJson()) }
             put("access", access.toJson())
+            selectedNodeId?.let { put("selected_node_id", it) }
+            put("known_node_configs", knownNodeConfigs.toJson())
         }
         .toString()
 
@@ -127,6 +180,8 @@ internal data class ClientSession(
                 accountSession = root.optJSONObject("session")?.toAccountSession(),
                 migration = root.optJSONObject("migration")?.toMigration(),
                 access = root.optJSONObject("access")?.toAccess() ?: AccessInfo(true),
+                selectedNodeId = root.nullableString("selected_node_id"),
+                knownNodeConfigs = root.optJSONObject("known_node_configs")?.toKnownNodeConfigs().orEmpty(),
             )
         }
 
@@ -137,6 +192,10 @@ internal data class ClientSession(
             accountSession = root.getJSONObject("session").toAccountSession(),
             migration = root.getJSONObject("migration").toMigration(),
             access = root.getJSONObject("access").toAccess(),
+            selectedNodeId = root.getJSONObject("connection").optString("node_id").takeIf(String::isNotEmpty),
+            knownNodeConfigs = emptyMap<String, KnownNodeConfig>().withConnection(
+                root.getJSONObject("connection").toConnection(deviceAuth),
+            ),
         )
     }
 }
@@ -170,13 +229,73 @@ internal fun validAccountAccessCredentials(
 internal fun keepStoredSession(existing: ClientSession, candidate: ClientSession): Boolean =
     existing.accountSession != null &&
         (candidate.accountSession == null ||
-            existing.connection.configVersion > candidate.connection.configVersion ||
-            (existing.connection.configVersion == candidate.connection.configVersion &&
-                existing.connection != candidate.connection))
+            (!isExplicitNodeChange(existing, candidate) &&
+                (existing.connection.nodeId != candidate.connection.nodeId ||
+                    existing.connection.configVersion > candidate.connection.configVersion ||
+                    (existing.connection.configVersion == candidate.connection.configVersion &&
+                        existing.connection != candidate.connection))))
 
 internal fun hasNewConnection(current: ClientSession, candidate: ClientSession): Boolean =
     (current.accountSession == null && candidate.accountSession != null) ||
-        candidate.connection.configVersion > current.connection.configVersion
+        (current.connection.nodeId != candidate.connection.nodeId &&
+            candidate.selectedNodeId == candidate.connection.nodeId) ||
+        (current.connection.nodeId == candidate.connection.nodeId &&
+            candidate.connection.configVersion > current.connection.configVersion)
+
+private fun isExplicitNodeChange(existing: ClientSession, candidate: ClientSession): Boolean =
+    candidate.selectedNodeId != null &&
+        candidate.selectedNodeId == candidate.connection.nodeId &&
+        candidate.selectedNodeId != existing.selectedNodeId
+
+internal fun selectExplicitConnection(
+    current: ClientSession,
+    target: ConnectionInfo,
+): ClientSession {
+    require(target.nodeId.isNotEmpty()) { "线路配置无效" }
+    val localTarget = target.copy(auth = current.connection.auth)
+    val known = current.knownNodeConfigs.withCurrent(current.connection)
+    known.validate(localTarget)
+    return current.copy(
+        connection = localTarget,
+        selectedNodeId = localTarget.nodeId,
+        knownNodeConfigs = known.withConnection(localTarget),
+    )
+}
+
+private fun Map<String, KnownNodeConfig>.withCurrent(connection: ConnectionInfo) =
+    if (connection.nodeId.isEmpty() || containsKey(connection.nodeId)) this else withConnection(connection)
+
+private fun Map<String, KnownNodeConfig>.withConnection(connection: ConnectionInfo): Map<String, KnownNodeConfig> =
+    if (connection.nodeId.isEmpty()) this else this + (
+        connection.nodeId to KnownNodeConfig(
+            connection.configVersion,
+            connection.server,
+            connection.sni,
+        )
+    )
+
+private fun Map<String, KnownNodeConfig>.accepts(connection: ConnectionInfo): Boolean =
+    runCatching { validate(connection) }.isSuccess
+
+private fun Map<String, KnownNodeConfig>.validate(connection: ConnectionInfo) {
+    val known = this[connection.nodeId] ?: return
+    if (connection.configVersion < known.configVersion) throw IOException("线路配置已过期")
+    if (connection.configVersion == known.configVersion &&
+        (connection.server != known.server || connection.sni != known.sni)
+    ) {
+        throw IOException("线路配置冲突，请重试")
+    }
+}
+
+internal fun parseNodeConfig(
+    root: JSONObject,
+    requestedNodeId: String,
+    localAuth: String,
+): ConnectionInfo {
+    val target = root.getJSONObject("connection").toConnection(localAuth)
+    if (target.nodeId != requestedNodeId) throw IOException("服务器返回了错误的线路")
+    return target
+}
 
 internal fun shouldRetryUpgrade(session: ClientSession): Boolean =
     session.migration?.claimed != true
@@ -225,6 +344,21 @@ private fun AccessInfo.toJson() = JSONObject()
     .put("allowed", allowed)
     .apply { reason?.let { put("reason", it) } }
 
+private fun Map<String, KnownNodeConfig>.toJson() = JSONObject().also { root ->
+    forEach { (nodeId, config) ->
+        root.put(
+            nodeId,
+            JSONObject()
+                .put("config_version", config.configVersion)
+                .put("server", config.server)
+                .put("sni", config.sni),
+        )
+    }
+}
+
+internal fun selectedNodeConfigId(session: ClientSession): String? =
+    session.selectedNodeId?.takeIf { sessionAccessError(session) == null }
+
 private fun JSONObject.toAccount() = AccountInfo(
     getString("name"),
     getString("tag"),
@@ -261,6 +395,17 @@ private fun JSONObject.toAccess() = AccessInfo(
     reason = nullableString("reason"),
 )
 
+private fun JSONObject.toKnownNodeConfigs(): Map<String, KnownNodeConfig> =
+    keys().asSequence().associateWith { nodeId ->
+        require(Regex("^[a-z0-9][a-z0-9_-]{0,63}$").matches(nodeId)) { "invalid node" }
+        val config = getJSONObject(nodeId)
+        KnownNodeConfig(
+            configVersion = config.getInt("config_version").also { require(it > 0) },
+            server = config.getString("server"),
+            sni = config.getString("sni"),
+        )
+    }
+
 private fun JSONObject.nullableString(key: String) =
     if (has(key) && !isNull(key)) getString(key) else null
 
@@ -294,6 +439,16 @@ internal class SessionStore(context: Context) {
 
     fun save(session: ClientSession, deviceId: String? = null): ClientSession =
         saveExpected(null, session, deviceId)
+
+    fun commitSelectedConnection(
+        expected: ClientSession,
+        target: ConnectionInfo,
+    ): ClientSession = saveExpected(expected, selectExplicitConnection(expected, target), null)
+
+    fun commitRefreshedSession(
+        expected: ClientSession,
+        target: ClientSession,
+    ): ClientSession = saveExpected(expected, target, null)
 
     suspend fun update(transform: suspend (ClientSession) -> ClientSession): ClientSession =
         UPDATE_LOCK.withLock {
@@ -456,20 +611,43 @@ internal object ControlApi {
         )
     }
 
+    suspend fun nodes(session: ClientSession): List<NodeInfo> = withContext(Dispatchers.IO) {
+        val token = session.accountSession?.token ?: throw AuthorizationException()
+        val values = request(BASE_URL, "GET", "/api/v2/nodes", bearer = token)
+            .getJSONArray("nodes")
+        List(values.length()) { index -> values.getJSONObject(index).toNodeInfo() }
+    }
+
+    suspend fun nodeConfig(session: ClientSession, nodeId: String): ConnectionInfo =
+        withContext(Dispatchers.IO) {
+            val token = session.accountSession?.token ?: throw AuthorizationException()
+            val response = request(
+                BASE_URL,
+                "POST",
+                "/api/v2/nodes/config",
+                JSONObject().put("node_id", nodeId),
+                token,
+            )
+            parseNodeConfig(response, nodeId, session.connection.auth)
+        }
+
     suspend fun refresh(session: ClientSession, deviceId: String): ClientSession {
-        if (session.accountSession == null) return upgrade(session, deviceId)
-        return try {
+        val refreshed = if (session.accountSession == null) {
+            upgrade(session, deviceId)
+        } else try {
             profile(session)
         } catch (error: AuthorizationException) {
             if (!shouldRetryUpgrade(session)) throw error
             upgrade(session, deviceId)
         }
+        val selectedNodeId = selectedNodeConfigId(refreshed) ?: return refreshed
+        return selectExplicitConnection(refreshed, nodeConfig(refreshed, selectedNodeId))
     }
 
     suspend fun claim(session: ClientSession, password: String): ClientSession =
         withContext(Dispatchers.IO) {
             val token = session.accountSession?.token ?: throw AuthorizationException()
-            session.withV2Profile(
+            session.withV2Account(
                 request(
                     BASE_URL,
                     "POST",
@@ -500,7 +678,7 @@ internal object ControlApi {
         deviceId: String,
         password: String,
     ): ClientSession = withContext(Dispatchers.IO) {
-        ClientSession.fromV2(
+        session.withV2Account(
             request(
                 BASE_URL,
                 "POST",
@@ -509,7 +687,6 @@ internal object ControlApi {
                     .put("identity", session.account.identity)
                     .put("password", password),
             ),
-            session.connection.auth,
         )
     }
 
@@ -534,12 +711,22 @@ internal object ControlApi {
         deviceId: String,
         migrationCode: String,
         password: String?,
-    ): ClientSession = migrationClaim(
-        session.account.identity,
-        migrationCode,
-        password,
-        PendingDevice(deviceId, session.connection.auth),
-    )
+    ): ClientSession {
+        val claimed = migrationClaim(
+            session.account.identity,
+            migrationCode,
+            password,
+            PendingDevice(deviceId, session.connection.auth),
+        )
+        if (session.accountSession == null) return claimed
+        return session.copy(
+            account = claimed.account,
+            subscription = claimed.subscription,
+            accountSession = claimed.accountSession,
+            migration = claimed.migration,
+            access = claimed.access,
+        )
+    }
 
     private fun deviceBody(deviceId: String, deviceAuth: String? = null) = JSONObject()
         .put("device_id", deviceId)
@@ -570,6 +757,14 @@ internal object ControlApi {
             }
             if (connection.responseCode !in 200..299) {
                 if (connection.responseCode == 401) throw AuthorizationException()
+                val errorCode = runCatching {
+                    connection.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use {
+                        JSONObject(it.readText()).optString("error")
+                    }
+                }.getOrNull()
+                if (connection.responseCode == 409 && errorCode == "node_unavailable") {
+                    throw NodeUnavailableException()
+                }
                 throw IOException("服务器暂时不可用")
             }
             return connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use {
@@ -580,6 +775,19 @@ internal object ControlApi {
         }
     }
 }
+
+private fun JSONObject.toNodeInfo() = NodeInfo(
+    nodeId = getString("node_id"),
+    displayName = getString("display_name"),
+    lineDescription = getString("line_description"),
+    accentToken = getString("accent_token"),
+    usageMultiplierTenths = getInt("usage_multiplier_tenths"),
+    isDefault = getBoolean("default"),
+    selectable = getBoolean("selectable"),
+    available = getBoolean("available"),
+    status = getString("status"),
+    unavailableReason = nullableString("unavailable_reason"),
+)
 
 internal object SingBoxConfig {
     private const val LEGACY_NODE_DOMAIN = "hy2.localhost.gs.cn"
