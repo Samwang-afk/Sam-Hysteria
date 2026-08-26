@@ -4252,12 +4252,14 @@ def admin_account_detail(db_path, account_id, timestamp=None):
     hourly = []
     for hour in range(current_hour, first_hour - 1, -3600):
         item = hourly_rows.get(hour)
+        if not item or item["tx"] + item["rx"] == 0:
+            continue
         hourly.append(
             {
                 "hour": hour,
-                "tx": 0 if not item else item["tx"],
-                "rx": 0 if not item else item["rx"],
-                "online_seconds": 0 if not item else item["online_seconds"],
+                "tx": item["tx"],
+                "rx": item["rx"],
+                "online_seconds": item["online_seconds"],
             }
         )
     return {
@@ -4473,6 +4475,8 @@ def admin_account_page(data, csrf, flash=None):
             f"<tr><td>{hour}</td><td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
             f"<td>{format_audit_duration(item['online_seconds'])}</td></tr>"
         )
+    if not hourly_rows:
+        hourly_rows.append('<tr><td colspan="4" class="empty">最近 48 小时没有流量记录</td></tr>')
     domain_rows = [
         f"<tr><td>{item['date']}</td><td>{html.escape(item['hostname'])}</td><td>{format_duration(item['seconds'])}</td></tr>"
         for item in data["domains"]
@@ -4547,7 +4551,7 @@ def admin_account_page(data, csrf, flash=None):
 <p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
 <div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
-<section><h2>最近 48 小时流量审计</h2><p class="hint">固定显示含当前小时在内的 48 个北京时间（UTC+8）整点区间；空小时显示零值。</p>
+<section><h2>最近 48 小时流量审计</h2><p class="hint">仅显示产生流量的北京时间（UTC+8）整点区间；零流量小时不显示。</p>
 <div class="table-wrap"><table><thead><tr><th>固定时间段</th><th>上传</th><th>下载</th><th>在线总时长（设备累计）</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
@@ -6846,7 +6850,7 @@ def self_test():
         assert "2026-08-23 00:00:00–00:59:59 UTC+8" in audit_page
         assert all(text in audit_page for text in (
             "当前北京时间自然月",
-            "固定显示含当前小时在内的 48 个北京时间（UTC+8）整点区间",
+            "仅显示产生流量的北京时间（UTC+8）整点区间",
             "流量月份均按北京时间（UTC+8）",
         ))
 
@@ -11106,13 +11110,15 @@ def self_test():
                 (delete_account_id,),
             ).fetchone()) == (5, 7)
             keep_from = hourly_keep_from(delete_time)
+            audit_hour = delete_time - delete_time % 3600
             db.executemany(
                 """INSERT INTO usage_hourly
                        (device_id, hour, tx, rx, online_seconds)
-                     VALUES (?, ?, 1, 2, 3)""",
+                     VALUES (?, ?, ?, ?, ?)""",
                 (
-                    (delete_device, keep_from - 3600),
-                    (delete_device, keep_from),
+                    (delete_device, keep_from - 3600, 1, 2, 3),
+                    (delete_device, keep_from, 1, 2, 3),
+                    (delete_device, audit_hour, 0, 0, 60),
                 ),
             )
             snapshot_request = b"{}"
@@ -11132,27 +11138,34 @@ def self_test():
         with closing(db_connect(delete_path)) as db:
             assert [row[0] for row in db.execute(
                 "SELECT hour FROM usage_hourly ORDER BY hour"
-            )] == [hourly_keep_from(delete_time)]
+            )] == [hourly_keep_from(delete_time), audit_hour]
         detail = admin_account_detail(
             delete_path, delete_account_id, delete_time
         )
-        assert len(detail["hourly"]) == 48
-        assert detail["hourly"][0]["hour"] == delete_time - delete_time % 3600
-        assert detail["hourly"][-1]["hour"] == hourly_keep_from(delete_time)
-        audit_hour = delete_time - delete_time % 3600
+        assert detail["hourly"] == [{
+            "hour": hourly_keep_from(delete_time),
+            "tx": 1,
+            "rx": 2,
+            "online_seconds": 3,
+        }]
         for audit_time in (audit_hour, audit_hour + 1800):
             audit_rows = admin_account_detail(
                 delete_path, delete_account_id, audit_time
             )["hourly"]
-            assert len(audit_rows) == 48
-            assert audit_rows[0]["hour"] == audit_hour
-            assert audit_rows[-1]["hour"] == audit_hour - 47 * 3600
+            assert audit_rows == detail["hourly"]
         assert detail["deletion"]["ready"]
         ready_page = admin_account_page(detail, "delete-csrf").decode("utf-8")
+        empty_page = admin_account_page(
+            {**detail, "hourly": []}, "delete-csrf"
+        ).decode("utf-8")
         blocked_page = admin_account_page(
             {**detail, "deletion": blocked_readiness}, "delete-csrf"
         ).decode("utf-8")
         assert '<th>固定时间段</th>' in ready_page
+        assert format_hour_range(hourly_keep_from(delete_time)) in ready_page
+        assert format_hour_range(audit_hour) not in ready_page
+        assert empty_page.count("最近 48 小时没有流量记录") == 1
+        assert '<td colspan="4" class="empty">' in empty_page
         assert '<span class="account-tag">#' in ready_page
         assert (
             '<button class="danger" type="submit">永久删除账号</button>'
