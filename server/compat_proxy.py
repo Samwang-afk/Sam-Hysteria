@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import datetime
 import http.client
 import ipaddress
 import json
@@ -18,6 +19,11 @@ TLS_HANDSHAKE_TIMEOUT = 3
 HEALTH_TIMEOUT = 4
 HEALTH_RESPONSE_BODY = 64 * 1024
 TIMEOUT = 15
+AUTH_STATUS_KEYS = {"maintenance", "migration_source_sha256", "nodes"}
+AUTH_NODE_KEYS = {
+    "id", "name", "active", "status", "auth_latency_ms", "cache_sync",
+    "checked_at",
+}
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade",
@@ -308,6 +314,55 @@ def local_health_check(cfg):
     raise SystemExit("compatibility proxy health check failed") from last_error
 
 
+def valid_auth_status(payload):
+    if (
+        not isinstance(payload, dict) or set(payload) != AUTH_STATUS_KEYS
+        or type(payload["maintenance"]) is not bool
+        or not isinstance(payload["nodes"], list)
+    ):
+        return False
+    source = payload["migration_source_sha256"]
+    if source is not None and (
+        not isinstance(source, str) or len(source) != 64
+        or any(character not in "0123456789abcdef" for character in source)
+    ):
+        return False
+    for node in payload["nodes"]:
+        if not isinstance(node, dict) or set(node) != AUTH_NODE_KEYS:
+            return False
+        node_id = node["id"]
+        latency = node["auth_latency_ms"]
+        checked_at = node["checked_at"]
+        if (
+            not isinstance(node_id, str) or not 1 <= len(node_id) <= 64
+            or node_id[0] not in "abcdefghijklmnopqrstuvwxyz0123456789"
+            or any(
+                character not in "abcdefghijklmnopqrstuvwxyz0123456789_-"
+                for character in node_id
+            )
+            or not isinstance(node["name"], str)
+            or not 1 <= len(node["name"]) <= 64 or not node["name"].isprintable()
+            or type(node["active"]) is not bool
+            or not isinstance(node["status"], str)
+            or node["status"] not in {"ok", "degraded", "down"}
+            or latency is not None
+            and (type(latency) is not int or not 0 <= latency <= 60000)
+            or not isinstance(node["cache_sync"], str)
+            or node["cache_sync"] not in {"ok", "stale", "unknown"}
+        ):
+            return False
+        if checked_at is not None:
+            if not isinstance(checked_at, str) or len(checked_at) > 64:
+                return False
+            try:
+                parsed = datetime.datetime.fromisoformat(checked_at)
+            except ValueError:
+                return False
+            if parsed.tzinfo is None:
+                return False
+    return True
+
+
 def upstream_health_check(cfg):
     context = ssl.create_default_context()
     probes = (
@@ -330,10 +385,7 @@ def upstream_health_check(cfg):
                 raise OSError("upstream readiness failed")
             if method == "GET":
                 payload = json.loads(body.decode("utf-8"))
-                if (
-                    not isinstance(payload, dict) or set(payload) != {"nodes"}
-                    or not isinstance(payload["nodes"], list)
-                ):
+                if not valid_auth_status(payload):
                     raise OSError("upstream readiness failed")
         finally:
             connection.close()
@@ -424,6 +476,32 @@ def self_test(cfg=None):
             pass
         else:
             raise AssertionError(value)
+    node = {
+        "id": "node-a", "name": "Node A", "active": True,
+        "status": "ok", "auth_latency_ms": 12, "cache_sync": "ok",
+        "checked_at": "2026-08-26T08:00:00+08:00",
+    }
+    status = {
+        "maintenance": False, "migration_source_sha256": "a" * 64,
+        "nodes": [node],
+    }
+    assert valid_auth_status(status)
+    assert valid_auth_status({**status, "migration_source_sha256": None})
+    for key, value in (
+        ("maintenance", 0), ("migration_source_sha256", "A" * 64),
+        ("nodes", {}),
+    ):
+        assert not valid_auth_status({**status, key: value})
+    assert not valid_auth_status({**status, "extra": True})
+    for key, value in (
+        ("id", "Node A"), ("name", ""), ("active", 1),
+        ("status", "unknown"), ("auth_latency_ms", True),
+        ("cache_sync", "pending"), ("checked_at", "today"),
+    ):
+        assert not valid_auth_status({**status, "nodes": [{**node, key: value}]})
+    assert not valid_auth_status(
+        {**status, "nodes": [{**node, "extra": True}]}
+    )
     if cfg is not None:
         network_self_test(cfg)
 
