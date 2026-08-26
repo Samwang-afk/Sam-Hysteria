@@ -293,6 +293,8 @@ DISCARD_STATS=/var/lib/sam-node-transition/discard-old-stats
 RESTORE_ACTIVE=/var/lib/sam-node-transition/restore-agent-active
 REMIGRATION_REQUIRED=/var/lib/sam-node-transition/requires-remigration
 FINAL_SNAPSHOT=/var/lib/sam-node-transition/final-snapshot-seal
+ACTIVATION_SEED=/var/lib/sam-node-agent/activation-baseline-seed.json
+ROLLBACK=/etc/sam-node-agent/rollback
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "run as root" >&2
@@ -346,15 +348,33 @@ PY
 }
 
 recover_active() {
-  if [ -e "$RESTORE_ACTIVE" ]; then
-    active_restore_matches || return 1
-    legacy_discard_pending || return 1
-    if check_mode active; then return 0; fi
-    check_mode shadow || return 1
-    agent resume-active >/dev/null && check_mode active
+  [ -e "$RESTORE_ACTIVE" ] || return 1
+  active_restore_matches || return 1
+  ! systemctl is-active --quiet "$OLD" || return 1
+  if check_mode active; then
+    set_port 18080
     return
   fi
-  agent recover-active >/dev/null && check_mode active
+  check_mode shadow || return 1
+  ! check_listener 18080 >/dev/null 2>&1 || return 1
+  sequence=$(handoff_sequence) || return 1
+  if [ -n "$sequence" ]; then
+    discard_state=$(legacy_discard_state) || return 1
+    case "$discard_state" in
+      absent) ;;
+      pending) clear_marker "$DISCARD_STATS" || return 1 ;;
+      consumed)
+        echo "legacy Stats handoff was consumed; Agent cannot resume without remigration" >&2
+        return 1
+        ;;
+      *) return 1 ;;
+    esac
+    agent flush-events >/dev/null || return 1
+    wait_handoff_ack "$sequence" || return 1
+    agent clear-handoff "$sequence" >/dev/null || return 1
+  fi
+  set_port 18080 || return 1
+  agent resume-active >/dev/null && check_mode active
 }
 
 check_cache() {
@@ -424,22 +444,98 @@ auth_url_configured() {
 }
 
 legacy_discard_supported() {
-  grep -Eq '^LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"$' "$LEGACY_CONTROL"
+  grep -Fq 'def read_legacy_handoff_marker(' "$LEGACY_CONTROL" && \
+    grep -Eq '^LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"$' "$LEGACY_CONTROL"
 }
 
 arm_legacy_discard() {
   legacy_discard_supported || return 1
-  /usr/bin/python3 - "$DISCARD_STATS" <<'PY'
-import os, secrets, sys, tempfile
-path = sys.argv[1]
+  /usr/bin/python3 - "$DISCARD_STATS" "$(id -g hysteria-control)" "$1" <<'PY'
+import json, os, re, secrets, stat, sys, tempfile
+path, group, handoff_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    handoff_fd = os.open(handoff_path, flags)
+    try:
+        details = os.fstat(handoff_fd)
+        if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) != 0o600:
+            raise SystemExit("invalid Agent handoff file")
+        raw = os.read(handoff_fd, 1024 * 1024 + 1)
+    finally:
+        os.close(handoff_fd)
+    if not raw or len(raw) > 1024 * 1024:
+        raise SystemExit("invalid Agent handoff file")
+    handoff = json.loads(raw)
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit("invalid Agent handoff") from None
+if (
+    not isinstance(handoff, dict)
+    or set(handoff) != {"sequence", "traffic"}
+    or isinstance(handoff["sequence"], bool)
+    or not isinstance(handoff["sequence"], int)
+    or not 0 <= handoff["sequence"] < 1 << 63
+    or not isinstance(handoff["traffic"], dict)
+    or len(handoff["traffic"]) > 4096
+):
+    raise SystemExit("invalid Agent handoff")
+for device_id, counters in handoff["traffic"].items():
+    if (
+        not isinstance(device_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", device_id)
+        or not isinstance(counters, dict)
+        or set(counters) != {"tx", "rx"}
+        or any(
+            isinstance(counters[name], bool)
+            or not isinstance(counters[name], int)
+            or not 0 <= counters[name] < 1 << 63
+            for name in ("tx", "rx")
+        )
+    ):
+        raise SystemExit("invalid Agent handoff")
+
+def read_existing():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        details = os.fstat(fd)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or details.st_gid != group
+            or stat.S_IMODE(details.st_mode) != 0o640
+        ):
+            raise SystemExit("invalid legacy Stats handoff marker")
+        document = json.loads(os.read(fd, 1024 * 1024 + 1))
+    finally:
+        os.close(fd)
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"token", "traffic"}
+        or not isinstance(document["token"], str)
+        or not re.fullmatch(r"[0-9a-f]{32}", document["token"])
+        or document["traffic"] != handoff["traffic"]
+    ):
+        raise SystemExit("legacy Stats handoff marker conflicts with Agent checkpoint")
+    return document
+
+try:
+    existing = read_existing()
+except FileNotFoundError:
+    existing = None
+if existing is not None:
+    print(existing["token"])
+    raise SystemExit
+
+document = {"token": secrets.token_hex(16), "traffic": handoff["traffic"]}
 fd, temporary = tempfile.mkstemp(prefix=".discard.", dir=os.path.dirname(path))
 try:
-    os.write(fd, (secrets.token_hex(16) + "\n").encode("ascii"))
-    os.fchmod(fd, 0o644)
-    os.fsync(fd)
-finally:
-    os.close(fd)
-try:
+    payload = (json.dumps(document, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")
+    with os.fdopen(fd, "wb") as output:
+        output.write(payload)
+        output.flush()
+        os.fchmod(output.fileno(), 0o640)
+        os.fchown(output.fileno(), 0, group)
+        os.fsync(output.fileno())
     os.replace(temporary, path)
     directory = os.open(os.path.dirname(path), os.O_RDONLY)
     try:
@@ -451,20 +547,44 @@ finally:
         os.unlink(temporary)
     except FileNotFoundError:
         pass
+print(document["token"])
 PY
 }
 
 legacy_discard_state() {
-  /usr/bin/python3 - "$DISCARD_STATS" "$LEGACY_DB" <<'PY'
-import re, sqlite3, sys
+  /usr/bin/python3 - "$DISCARD_STATS" "$LEGACY_DB" "$(id -g hysteria-control)" <<'PY'
+import json, os, re, sqlite3, stat, sys
 try:
-    with open(sys.argv[1], encoding="ascii") as marker:
-        token = marker.read(65).strip()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(sys.argv[1], flags)
 except FileNotFoundError:
     print("absent")
     raise SystemExit
-if not re.fullmatch(r"[0-9a-f]{32}", token):
+try:
+    details = os.fstat(fd)
+    if (
+        not stat.S_ISREG(details.st_mode)
+        or details.st_uid != 0
+        or details.st_gid != int(sys.argv[3])
+        or stat.S_IMODE(details.st_mode) != 0o640
+    ):
+        raise SystemExit("invalid legacy Stats handoff marker")
+    raw = os.read(fd, 1024 * 1024 + 1)
+finally:
+    os.close(fd)
+try:
+    document = json.loads(raw)
+except (UnicodeError, json.JSONDecodeError):
+    raise SystemExit("invalid legacy Stats handoff marker") from None
+if (
+    not isinstance(document, dict)
+    or set(document) != {"token", "traffic"}
+    or not isinstance(document["token"], str)
+    or not re.fullmatch(r"[0-9a-f]{32}", document["token"])
+    or not isinstance(document["traffic"], dict)
+):
     raise SystemExit("invalid legacy Stats discard token")
+token = document["token"]
 try:
     db = sqlite3.connect(f"file:{sys.argv[2]}?mode=ro", uri=True, timeout=1)
     row = db.execute(
@@ -493,12 +613,82 @@ legacy_discard_consumed() {
 }
 
 wait_legacy_discard() {
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+           21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
+           41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60; do
     if legacy_discard_consumed; then return 0; fi
     legacy_discard_pending || return 1
     sleep 1
   done
   return 1
+}
+
+handoff_sequence() {
+  agent status | /usr/bin/python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+sequence = status.get("handoff_sequence")
+if sequence is None:
+    print("")
+elif isinstance(sequence, bool) or not isinstance(sequence, int) or not 0 <= sequence < 1 << 63:
+    raise SystemExit("invalid Agent handoff sequence")
+else:
+    print(sequence)
+'
+}
+
+handoff_is_clear() {
+  agent status | /usr/bin/python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+raise SystemExit(0 if (
+    status.get("handoff_sequence") is None
+    and status.get("handoff_traffic") is None
+    and status.get("handoff_pending") is None
+) else 1)
+'
+}
+
+wait_handoff_ack() {
+  expected=$1
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+           21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
+           41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60; do
+    if agent status | /usr/bin/python3 -c '
+import json, sys
+expected = int(sys.argv[1])
+status = json.load(sys.stdin)
+raise SystemExit(0 if (
+    status.get("handoff_sequence") == expected
+    and status.get("handoff_pending") is False
+    and status.get("pending_events") == 0
+) else 1)
+' "$expected"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+handoff_file_sequence() {
+  /usr/bin/python3 - "$1" <<'PY'
+import json, os, stat, sys
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(sys.argv[1], flags)
+try:
+    details = os.fstat(fd)
+    if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) != 0o600:
+        raise SystemExit("invalid Agent handoff file")
+    raw = os.read(fd, 1024 * 1024 + 1)
+finally:
+    os.close(fd)
+document = json.loads(raw)
+sequence = document.get("sequence") if isinstance(document, dict) else None
+if isinstance(sequence, bool) or not isinstance(sequence, int) or not 0 <= sequence < 1 << 63:
+    raise SystemExit("invalid Agent handoff sequence")
+print(sequence)
+PY
 }
 
 write_marker() {
@@ -536,12 +726,81 @@ PY
 }
 
 final_snapshot() {
-  /usr/bin/python3 - "$LEGACY_DB" "$FINAL_SNAPSHOT" "$1" <<'PY'
-import hashlib, os, sqlite3, stat, sys, tempfile, urllib.parse
+  /usr/bin/python3 - "$LEGACY_DB" "$FINAL_SNAPSHOT" "$ACTIVATION_SEED" \
+    "$(id -u "$SERVICE_USER")" "$(id -g "$SERVICE_USER")" "$1" <<'PY'
+import hashlib, json, os, re, sqlite3, stat, sys, tempfile, urllib.parse
 
-database, marker, operation = sys.argv[1:]
+database, marker, seed, service_uid, service_gid, operation = sys.argv[1:]
+service_uid, service_gid = int(service_uid), int(service_gid)
 if operation not in ("write", "check"):
     raise SystemExit("invalid final snapshot operation")
+
+def validate_traffic(traffic):
+    if not isinstance(traffic, dict) or len(traffic) > 4096:
+        raise SystemExit("invalid legacy Stats checkpoint")
+    clean = {}
+    for device_id, counters in traffic.items():
+        if (
+            not isinstance(device_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", device_id)
+            or not isinstance(counters, dict)
+            or set(counters) != {"tx", "rx"}
+            or any(
+                isinstance(counters[name], bool)
+                or not isinstance(counters[name], int)
+                or not 0 <= counters[name] < 1 << 63
+                for name in ("tx", "rx")
+            )
+        ):
+            raise SystemExit("invalid legacy Stats checkpoint")
+        clean[device_id] = {"tx": counters["tx"], "rx": counters["rx"]}
+    return clean
+
+def read_record(path, uid, gid, mode, expected):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        details = os.fstat(fd)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != uid
+            or details.st_gid != gid
+            or stat.S_IMODE(details.st_mode) != mode
+        ):
+            raise SystemExit("invalid final snapshot evidence")
+        raw = os.read(fd, 1024 * 1024 + 1)
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > 1024 * 1024:
+        raise SystemExit("invalid final snapshot evidence")
+    try:
+        document = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError):
+        raise SystemExit("invalid final snapshot evidence") from None
+    if not isinstance(document, dict) or set(document) != expected:
+        raise SystemExit("invalid final snapshot evidence")
+    return document
+
+def atomic_record(path, document, uid, gid, mode):
+    fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write((json.dumps(document, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, mode)
+        os.chown(temporary, uid, gid)
+        os.replace(temporary, path)
+        directory = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 def check_journals():
     for suffix in ("-wal", "-journal"):
@@ -552,24 +811,24 @@ def check_journals():
             pass
 
 check_journals()
-if operation == "write":
-    uri = "file:" + urllib.parse.quote(database, safe="/") + "?mode=ro&immutable=1"
-    with sqlite3.connect(uri, uri=True, timeout=1) as db:
-        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise SystemExit("legacy DB quick_check failed")
-else:
-    details = os.lstat(marker)
-    if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o600:
-        raise SystemExit("invalid final snapshot seal")
-    with open(marker, "rb") as source:
-        sealed = source.read(80)
-
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 fd = os.open(database, flags)
 try:
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
         raise SystemExit("legacy DB is not a regular file")
+    uri = "file:" + urllib.parse.quote(f"/proc/self/fd/{fd}", safe="/") + "?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True, timeout=1) as db:
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise SystemExit("legacy DB quick_check failed")
+        baseline = {
+            row[0]: {"tx": row[1], "rx": row[2]}
+            for row in db.execute(
+                "SELECT device_id, tx, rx FROM legacy_stats_baseline"
+            )
+        }
+    baseline = validate_traffic(baseline)
+    os.lseek(fd, 0, os.SEEK_SET)
     digest = hashlib.sha256()
     while chunk := os.read(fd, 1024 * 1024):
         digest.update(chunk)
@@ -580,32 +839,36 @@ identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mt
 if identity(before) != identity(after):
     raise SystemExit("legacy DB changed while sealing")
 check_journals()
-record = ("sha256:" + digest.hexdigest() + "\n").encode("ascii")
+database_sha256 = digest.hexdigest()
 
 if operation == "check":
-    if sealed != record:
+    sealed = read_record(marker, 0, 0, 0o600, {"database_sha256", "traffic"})
+    seeded = read_record(
+        seed, service_uid, service_gid, 0o600, {"source_sha256", "traffic"}
+    )
+    if (
+        sealed.get("database_sha256") != database_sha256
+        or validate_traffic(sealed.get("traffic")) != baseline
+        or seeded.get("source_sha256") != database_sha256
+        or validate_traffic(seeded.get("traffic")) != baseline
+    ):
         raise SystemExit("final snapshot seal no longer matches the legacy DB")
     raise SystemExit(0)
 
-fd, temporary = tempfile.mkstemp(prefix=".final-snapshot.", dir=os.path.dirname(marker))
-try:
-    with os.fdopen(fd, "wb") as output:
-        output.write(record)
-        output.flush()
-        os.fsync(output.fileno())
-    os.chmod(temporary, 0o600)
-    os.chown(temporary, 0, 0)
-    os.replace(temporary, marker)
-    directory = os.open(os.path.dirname(marker), os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-finally:
-    try:
-        os.unlink(temporary)
-    except FileNotFoundError:
-        pass
+atomic_record(
+    seed,
+    {"source_sha256": database_sha256, "traffic": baseline},
+    service_uid,
+    service_gid,
+    0o600,
+)
+atomic_record(
+    marker,
+    {"database_sha256": database_sha256, "traffic": baseline},
+    0,
+    0,
+    0o600,
+)
 PY
 }
 
@@ -617,19 +880,12 @@ sealed_legacy_ready() {
     ! check_listener 18080 >/dev/null 2>&1 && final_snapshot_matches
 }
 
-legacy_source_ready() {
-  old_state_healthy || sealed_legacy_ready
-}
-
-legacy_switch_ready() {
-  systemctl is-active --quiet "$OLD" || sealed_legacy_ready
-}
-
 invalidate_final_snapshot() {
   if [ -e "$FINAL_SNAPSHOT" ]; then
     write_marker "$REMIGRATION_REQUIRED" || return 1
     clear_marker "$FINAL_SNAPSHOT"
   fi
+  clear_marker "$ACTIVATION_SEED"
 }
 
 seal_final_snapshot() {
@@ -638,8 +894,8 @@ seal_final_snapshot() {
       echo "cannot seal during an Auth transition" >&2
       return 1
     }
-  ! systemctl is-active --quiet "$OLD" || {
-    echo "stop $OLD before sealing the final snapshot" >&2
+  stop_service "$OLD" || {
+    echo "could not stop $OLD before sealing the final snapshot" >&2
     return 1
   }
   ! check_listener 18080 >/dev/null 2>&1 || {
@@ -647,17 +903,182 @@ seal_final_snapshot() {
     return 1
   }
   systemctl is-active --quiet "$AGENT" && check_mode shadow && check_cache && \
-    agent check-auth >/dev/null && legacy_discard_ready || {
+    agent check-auth >/dev/null && legacy_discard_ready && \
+    agent status | /usr/bin/python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+raise SystemExit(0 if (
+    status.get("pending_events") == 0
+    and status.get("handoff_traffic") is None
+    and status.get("handoff_sequence") is None
+    and status.get("handoff_pending") is None
+) else 1)
+' || {
       echo "node Agent must be healthy, fresh, and shadow before sealing" >&2
+      return 1
+    }
+  clear_marker "$FINAL_SNAPSHOT" || return 1
+  clear_marker "$ACTIVATION_SEED" || return 1
+  runuser -u hysteria-control -- \
+    /usr/bin/python3 "$LEGACY_CONTROL" stats-checkpoint >/dev/null || {
+      echo "legacy Stats checkpoint failed" >&2
       return 1
     }
   write_final_snapshot
   if ! sealed_legacy_ready || ! check_mode shadow || ! check_cache; then
-    clear_marker "$FINAL_SNAPSHOT" || true
+    if ! clear_marker "$FINAL_SNAPSHOT"; then
+      echo "CRITICAL: failed to remove invalid final snapshot seal" >&2
+    fi
+    if ! clear_marker "$ACTIVATION_SEED"; then
+      echo "CRITICAL: failed to remove invalid activation seed" >&2
+    fi
     echo "final snapshot state changed while sealing" >&2
     return 1
   fi
   echo "final legacy snapshot sealed; migrate this exact DB before switch-auth"
+}
+
+transition_gate() {
+  if [ "$1" = strict ] || [ "$1" = committed ]; then
+    status=$(agent status) || return 1
+  else
+    status='{}'
+  fi
+  /usr/bin/python3 - "$1" "$CONFIG" "$FINAL_SNAPSHOT" "$ACTIVATION_SEED" \
+    "$(id -u "$SERVICE_USER")" "$(id -g "$SERVICE_USER")" "$status" <<'PY'
+import json, os, re, ssl, stat, sys, urllib.error, urllib.parse, urllib.request
+
+operation, config_path, seal_path, seed_path, service_uid, service_gid, agent_raw = sys.argv[1:]
+service_uid, service_gid = int(service_uid), int(service_gid)
+if operation not in {"strict", "committed", "rollback"}:
+    raise SystemExit("invalid transition gate")
+try:
+    agent = json.loads(agent_raw)
+    with open(config_path, encoding="utf-8") as source:
+        config = json.load(source)
+except (OSError, UnicodeError, json.JSONDecodeError):
+    raise SystemExit("invalid local transition state") from None
+node_id = config.get("node_id")
+origin = config.get("central_url")
+if (
+    not isinstance(node_id, str)
+    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", node_id)
+    or not isinstance(origin, str)
+):
+    raise SystemExit("invalid node configuration")
+parsed = urllib.parse.urlsplit(origin)
+if (
+    parsed.scheme != "https"
+    or not parsed.hostname
+    or parsed.username is not None
+    or parsed.password is not None
+    or parsed.path not in ("", "/")
+    or parsed.query
+    or parsed.fragment
+):
+    raise SystemExit("central URL must be HTTPS")
+url = origin.rstrip("/") + "/api/v2/status/auth"
+request = urllib.request.Request(url, headers={"Accept": "application/json"})
+try:
+    with urllib.request.urlopen(
+        request, timeout=5, context=ssl.create_default_context()
+    ) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise SystemExit("central transition status is unavailable")
+        raw = response.read(65537)
+except (OSError, urllib.error.URLError):
+    raise SystemExit("central transition status is unavailable") from None
+if not raw or len(raw) > 65536:
+    raise SystemExit("invalid central transition status")
+try:
+    central = json.loads(raw)
+except (UnicodeError, json.JSONDecodeError):
+    raise SystemExit("invalid central transition status") from None
+if (
+    not isinstance(central, dict)
+    or set(central) != {"maintenance", "migration_source_sha256", "nodes"}
+    or central["maintenance"] is not True
+    or not isinstance(central["nodes"], list)
+):
+    raise SystemExit("central maintenance gate is closed")
+nodes = [item for item in central["nodes"] if isinstance(item, dict) and item.get("id") == node_id]
+if len(nodes) != 1 or nodes[0].get("active") is not False:
+    raise SystemExit("central node must be inactive during Auth transition")
+if operation == "rollback":
+    raise SystemExit(0)
+if nodes[0].get("cache_sync") != "ok":
+    raise SystemExit("central node cache is not synchronized")
+
+def read_record(path, uid, gid, mode, expected):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        details = os.fstat(fd)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != uid
+            or details.st_gid != gid
+            or stat.S_IMODE(details.st_mode) != mode
+        ):
+            raise SystemExit("invalid local transition evidence")
+        raw = os.read(fd, 1024 * 1024 + 1)
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > 1024 * 1024:
+        raise SystemExit("invalid local transition evidence")
+    try:
+        document = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError):
+        raise SystemExit("invalid local transition evidence") from None
+    if not isinstance(document, dict) or set(document) != expected:
+        raise SystemExit("invalid local transition evidence")
+    return document
+
+seal = read_record(seal_path, 0, 0, 0o600, {"database_sha256", "traffic"})
+seed = read_record(
+    seed_path, service_uid, service_gid, 0o600, {"source_sha256", "traffic"}
+)
+digest = seal.get("database_sha256")
+age = agent.get("cache_age_seconds")
+common_invalid = (
+    not isinstance(digest, str)
+    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    or seal.get("traffic") != seed.get("traffic")
+    or seed.get("source_sha256") != digest
+    or central.get("migration_source_sha256") != digest
+    or agent.get("migration_source_sha256") != digest
+    or agent.get("cache_fresh") is not True
+    or isinstance(age, bool)
+    or not isinstance(age, (int, float))
+    or not 0 <= age <= 90
+    or agent.get("handoff_traffic") is not None
+    or agent.get("handoff_sequence") is not None
+    or agent.get("handoff_pending") is not None
+)
+if common_invalid:
+    raise SystemExit("strict Auth transition gate is closed")
+if operation == "strict" and (
+    agent.get("mode") != "shadow"
+    or agent.get("activation_baseline_source_sha256") != digest
+    or agent.get("pending_events") != 0
+):
+    raise SystemExit("strict Auth transition gate is closed")
+if operation == "committed" and (
+    agent.get("mode") != "active"
+    or agent.get("activation_baseline_source_sha256") is not None
+    or agent.get("pending_events") != 0
+):
+    raise SystemExit("committed Auth transition gate is closed")
+PY
+}
+
+central_transition_gate() { transition_gate rollback; }
+strict_transition_gate() { final_snapshot_matches && transition_gate strict; }
+committed_transition_gate() { final_snapshot_matches && transition_gate committed; }
+
+seed_activation_baseline() {
+  sealed_legacy_ready || return 1
+  agent seed-activation-baseline "$ACTIVATION_SEED" >/dev/null
 }
 
 write_active() {
@@ -703,16 +1124,21 @@ PY
 }
 
 active_restore_matches() {
-  status=$(agent status) || return 1
-  /usr/bin/python3 - "$RESTORE_ACTIVE" "$status" <<'PY'
+  status_file=$(mktemp /var/lib/sam-node-transition/.agent-status.XXXXXX)
+  if ! agent status > "$status_file"; then
+    rm -f "$status_file"
+    return 1
+  fi
+  if /usr/bin/python3 - "$RESTORE_ACTIVE" "$status_file" <<'PY'
 import json, os, re, stat, sys
-path, raw = sys.argv[1:]
+path, status_path = sys.argv[1:]
 details = os.lstat(path)
 if not stat.S_ISREG(details.st_mode) or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o644:
     raise SystemExit("invalid active restore evidence")
 with open(path, "rb") as source:
     record = source.read(256)
-payload = json.loads(raw)
+with open(status_path, encoding="utf-8") as source:
+    payload = json.load(source)
 instance = payload.get("instance_id")
 if (
     payload.get("mode") not in ("active", "shadow")
@@ -722,33 +1148,17 @@ if (
 ):
     raise SystemExit("active restore evidence does not match this Agent")
 PY
+  then
+    result=0
+  else
+    result=$?
+  fi
+  rm -f "$status_file"
+  return "$result"
 }
 
 clear_active_restore() {
   clear_marker "$RESTORE_ACTIVE"
-}
-
-mark_roll_forward() {
-  if [ -e "$RESTORE_ACTIVE" ]; then
-    recover_active || return 1
-    write_active || return 1
-    systemctl daemon-reload
-  else
-    write_active || return 1
-    systemctl daemon-reload || return 1
-    recover_active
-  fi
-}
-
-try_roll_forward() {
-  if [ -e "$RESTORE_ACTIVE" ]; then
-    legacy_discard_pending || {
-      echo "automatic roll-forward blocked after legacy Stats reset" >&2
-      return 1
-    }
-  fi
-  stop_service "$OLD" || return 1
-  mark_roll_forward
 }
 
 persist_shadow() {
@@ -759,65 +1169,204 @@ persist_shadow() {
   fi
 }
 
-recover_old() {
-  agent_safe=1
-  preserve_active=0
-  if [ -e "$RESTORE_ACTIVE" ]; then
-    active_restore_matches || return 1
-    if check_mode active; then
-      preserve_active=1
-    else
-      check_mode shadow || return 1
-    fi
+clear_handoff_after_legacy() {
+  sequence=$(handoff_sequence) || return 1
+  legacy_discard_consumed || return 1
+  if [ -n "$sequence" ]; then
+    wait_handoff_ack "$sequence" || return 1
+    agent clear-handoff "$sequence" >/dev/null || return 1
   fi
-  invalidate_final_snapshot || return 1
-  old_was_healthy=0
-  old_auth_healthy && old_was_healthy=1
-  if [ "$old_was_healthy" -eq 0 ]; then
-    stop_service "$OLD" || return 1
-  fi
-  if [ "$preserve_active" -eq 0 ]; then
-    persist_shadow || agent_safe=0
-  fi
-  set_port 18081 || agent_safe=0
+  handoff_is_clear
+}
+
+try_roll_forward() {
+  [ -e "$RESTORE_ACTIVE" ] && active_restore_matches || return 1
+  discard_state=$(legacy_discard_state) || return 1
+  case "$discard_state" in
+    absent) ;;
+    pending) ;;
+    consumed)
+      echo "automatic roll-forward blocked after legacy Stats handoff was consumed" >&2
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+  stop_service "$OLD" || return 1
   if systemctl cat "$COMPAT" >/dev/null 2>&1; then
     stop_service "$COMPAT" || return 1
   fi
+  if [ "$discard_state" = pending ]; then
+    clear_marker "$DISCARD_STATS" || return 1
+  fi
+  set_port 18080 || return 1
+  write_active || return 1
+  systemctl daemon-reload || return 1
+  recover_active || return 1
+  systemctl restart "$AGENT" || return 1
+  wait_agent_active || return 1
+  systemctl start "$COMPAT" || return 1
+  wait_active || return 1
+  clear_active_restore || return 1
+  clear_marker "$ROLLBACK" || return 1
+  clear_marker "$REMIGRATION_REQUIRED" || return 1
+}
+
+recover_uncommitted_switch() {
+  central_transition_gate || return 1
+  [ -e "$ACTIVE" ] && [ ! -e "$RESTORE_ACTIVE" ] && check_mode shadow || return 1
+  write_marker "$REMIGRATION_REQUIRED" || return 1
+  invalidate_final_snapshot || return 1
+  set_port 18081 || return 1
+  if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+    stop_service "$COMPAT" || return 1
+  fi
+  stop_service "$OLD" || return 1
   clear_active || return 1
   systemctl daemon-reload || return 1
-  if [ "$old_was_healthy" -eq 0 ]; then
-    systemctl start "$OLD" || {
-      try_roll_forward || true
-      return 1
-    }
-    wait_old_auth || {
-      try_roll_forward || true
-      return 1
-    }
+  if [ "$1" = restart ]; then
+    systemctl restart "$AGENT" || return 1
+    wait_shadow_agent || return 1
   fi
-  if [ "$preserve_active" -eq 1 ]; then
-    wait_legacy_discard || {
-      try_roll_forward || true
-      return 1
-    }
-    persist_shadow || agent_safe=0
+  systemctl start "$OLD" || return 1
+  wait_old_auth || return 1
+  old_state_healthy || return 1
+  clear_marker "$ROLLBACK"
+}
+
+recover_sealed_hold() {
+  central_transition_gate || return 1
+  [ ! -e "$ACTIVE" ] && [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready || return 1
+  write_marker "$REMIGRATION_REQUIRED" || return 1
+  invalidate_final_snapshot || return 1
+  set_port 18081 || return 1
+  persist_shadow || return 1
+  if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+    stop_service "$COMPAT" || return 1
   fi
-  old_state_healthy || {
-    try_roll_forward || true
-    return 1
-  }
+  systemctl daemon-reload || return 1
+  if [ "$1" = restart ]; then
+    systemctl restart "$AGENT" || return 1
+    wait_shadow_agent || return 1
+  fi
+  systemctl start "$OLD" || return 1
+  wait_old_auth || return 1
+  old_state_healthy || return 1
+  clear_marker "$ROLLBACK"
+}
+
+recover_legacy_hold() {
+  central_transition_gate || return 1
+  [ ! -e "$ACTIVE" ] && [ ! -e "$RESTORE_ACTIVE" ] && \
+    [ ! -e "$FINAL_SNAPSHOT" ] && [ -e "$REMIGRATION_REQUIRED" ] && \
+    check_mode shadow && handoff_is_clear || return 1
+  discard_state=$(legacy_discard_state) || return 1
+  case "$discard_state" in
+    absent) ;;
+    consumed) clear_marker "$DISCARD_STATS" || return 1 ;;
+    *) return 1 ;;
+  esac
+  set_port 18081 || return 1
+  if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+    stop_service "$COMPAT" || return 1
+  fi
+  systemctl daemon-reload || return 1
+  if [ "$1" = restart ]; then
+    systemctl restart "$AGENT" || return 1
+    wait_shadow_agent || return 1
+  fi
+  systemctl start "$OLD" || return 1
+  wait_old_auth || return 1
+  old_state_healthy || return 1
+  clear_marker "$ROLLBACK"
+}
+
+complete_rollback() {
+  restart_agent=$1
+  central_transition_gate || return 1
+  [ -e "$RESTORE_ACTIVE" ] && [ -e "$DISCARD_STATS" ] || return 1
+  active_restore_matches || return 1
+  check_mode shadow || return 1
+  discard_state=$(legacy_discard_state) || return 1
+  case "$discard_state" in
+    pending)
+      sequence=$(handoff_sequence) || return 1
+      [ -n "$sequence" ] || return 1
+      agent flush-events >/dev/null || return 1
+      wait_handoff_ack "$sequence" || return 1
+      ;;
+    consumed) ;;
+    *) return 1 ;;
+  esac
+  central_transition_gate || return 1
+  write_marker "$REMIGRATION_REQUIRED" || return 1
+  invalidate_final_snapshot || return 1
+  set_port 18081 || return 1
+  if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+    stop_service "$COMPAT" || return 1
+  fi
+  stop_service "$OLD" || return 1
+  clear_active || return 1
+  systemctl daemon-reload || return 1
+  systemctl start "$OLD" || return 1
+  wait_old_auth || return 1
+  if [ "$discard_state" = pending ]; then
+    wait_legacy_discard || return 1
+  fi
+  clear_handoff_after_legacy || return 1
+  old_state_healthy || return 1
   clear_active_restore || return 1
-  if [ "$agent_safe" -ne 1 ]; then
-    echo "warning: old Auth recovered; node Agent remains stopped" >&2
-    return 1
+  clear_marker "$DISCARD_STATS" || return 1
+  clear_marker "$ROLLBACK" || return 1
+  if [ "$restart_agent" = restart ]; then
+    if ! systemctl restart "$AGENT" || ! wait_shadow_agent; then
+      echo "warning: old Auth restored; node Agent remains unavailable" >&2
+    fi
   fi
-  return 0
+  old_state_healthy
+}
+
+resume_active_in_reconcile() {
+  discard_state=$(legacy_discard_state) || return 1
+  [ "$discard_state" != consumed ] || return 1
+  stop_service "$OLD" || return 1
+  if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+    stop_service "$COMPAT" || return 1
+  fi
+  if [ "$discard_state" = pending ]; then
+    clear_marker "$DISCARD_STATS" || return 1
+  fi
+  write_active || return 1
+  systemctl daemon-reload || return 1
+  recover_active || return 1
+  clear_active_restore || return 1
+  clear_marker "$ROLLBACK" || return 1
+  clear_marker "$REMIGRATION_REQUIRED"
 }
 
 reconcile() {
+  if [ -e "$RESTORE_ACTIVE" ]; then
+    active_restore_matches || {
+      echo "warning: active restore evidence does not match this Agent" >&2
+      return 1
+    }
+    if [ -e "$DISCARD_STATS" ]; then
+      if legacy_discard_pending && handoff_is_clear; then
+        resume_active_in_reconcile
+        return
+      fi
+      complete_rollback no-restart || {
+        echo "warning: interrupted rollback remains fail-closed" >&2
+        return 1
+      }
+      return
+    fi
+    resume_active_in_reconcile
+    return
+  fi
+
   if [ ! -e "$ACTIVE" ]; then
     if [ -e "$FINAL_SNAPSHOT" ]; then
-      [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready || {
+      sealed_legacy_ready || {
         echo "warning: final snapshot seal is invalid; old Auth remains stopped" >&2
         return 1
       }
@@ -827,87 +1376,59 @@ reconcile() {
       fi
       return
     fi
-    agent_safe=1
-    preserve_active=0
-    if [ -e "$RESTORE_ACTIVE" ]; then
-      active_restore_matches || {
-        echo "warning: active restore evidence does not match this Agent" >&2
+    discard_state=$(legacy_discard_state) || return 1
+    case "$discard_state" in
+      absent) ;;
+      consumed) clear_marker "$DISCARD_STATS" || return 1 ;;
+      pending)
+        echo "warning: orphaned legacy Stats handoff marker" >&2
         return 1
-      }
-      if check_mode active; then
-        preserve_active=1
-      else
-        check_mode shadow || return 1
-      fi
-    fi
-    set_port 18081 || agent_safe=0
-    if [ "$preserve_active" -eq 0 ]; then
-      persist_shadow || agent_safe=0
+        ;;
+      *) return 1 ;;
+    esac
+    set_port 18081 || return 1
+    persist_shadow || return 1
+    if systemctl cat "$COMPAT" >/dev/null 2>&1; then
+      stop_service "$COMPAT" || return 1
     fi
     if ! old_auth_healthy; then
-      if systemctl cat "$COMPAT" >/dev/null 2>&1; then
-        stop_service "$COMPAT" || return 1
-      fi
-      if ! systemctl start "$OLD" || ! wait_old_auth; then
-        if [ "$preserve_active" -eq 1 ] || \
-           [ -e /etc/sam-node-agent/rollback ] || ! legacy_discard_ready; then
-          try_roll_forward || true
-        fi
-        return 1
-      fi
-    fi
-    if [ "$preserve_active" -eq 1 ]; then
-      wait_legacy_discard || {
-        try_roll_forward || true
-        return 1
-      }
-      persist_shadow || agent_safe=0
+      systemctl start "$OLD" || return 1
+      wait_old_auth || return 1
     fi
     old_state_healthy || return 1
-    clear_active_restore || return 1
-    [ "$agent_safe" -eq 1 ] || return 1
+    clear_marker "$ROLLBACK"
     return
   fi
+
   if check_mode active; then
-    committed=1
-  elif check_mode shadow; then
-    committed=0
-  else
+    if [ -e "$FINAL_SNAPSHOT" ]; then
+      agent flush-events >/dev/null || return 1
+      committed_transition_gate || return 1
+      clear_marker "$FINAL_SNAPSHOT" || return 1
+      clear_marker "$ACTIVATION_SEED" || return 1
+    fi
+    stop_service "$OLD" || return 1
+    set_port 18080 || return 1
+    systemctl start "$COMPAT" || return 1
+    wait_compat
+    return
+  fi
+  check_mode shadow || {
     echo "warning: active convergence cannot determine Agent mode" >&2
     return 1
-  fi
-  if [ "$committed" -eq 0 ] && ! check_cache; then
-    echo "warning: active cache is stale; restoring old Auth" >&2
-    recover_old
-    return
-  fi
-  if ! stop_service "$OLD"; then
-    echo "warning: active convergence failed while stopping old Auth" >&2
-    if [ "$committed" -eq 0 ]; then recover_old; else return 1; fi
-    return
-  fi
-  if ! systemctl start "$COMPAT" || ! wait_compat; then
-    echo "warning: active convergence failed at compatibility proxy" >&2
-    if [ "$committed" -eq 0 ]; then
-      recover_old
-      return
-    fi
-  fi
-  if ! set_port 18080; then
-    echo "warning: active convergence could not configure Auth port" >&2
-    if [ "$committed" -eq 0 ]; then recover_old; else return 1; fi
-    return
-  fi
-  agent activate >/dev/null 2>&1 || true
-  if check_mode active; then
-    return
-  fi
-  if ! check_mode shadow; then
-    echo "warning: active convergence cannot determine post-activation mode" >&2
-    return 1
-  fi
-  echo "warning: active convergence failed at Agent activation" >&2
-  if [ "$committed" -eq 0 ]; then recover_old; else return 1; fi
+  }
+  sealed_legacy_ready || return 1
+  strict_transition_gate || return 1
+  stop_service "$OLD" || return 1
+  systemctl start "$COMPAT" || return 1
+  wait_compat || return 1
+  set_port 18080 || return 1
+  agent activate >/dev/null || return 1
+  check_mode active || return 1
+  agent flush-events >/dev/null || return 1
+  committed_transition_gate || return 1
+  clear_marker "$FINAL_SNAPSHOT" || return 1
+  clear_marker "$ACTIVATION_SEED"
 }
 
 verify_agent_active() {
@@ -948,131 +1469,135 @@ wait_shadow_agent() {
 }
 
 restore_active() {
-  stop_service "$AGENT" || return 1
-  stop_service "$OLD" || return 1
-  mark_roll_forward || return 1
-  systemctl start "$AGENT" || return 1
-  wait_agent_active || return 1
-  clear_active_restore
+  try_roll_forward
 }
 
 rollback_failed() {
-  trap - HUP INT TERM
-  if stop_service "$AGENT"; then
-    recover_old >/dev/null 2>&1 || true
-    if old_state_healthy; then
-      echo "rollback failed; healthy old Auth was retained" >&2
-      return 1
-    fi
+  trap - EXIT HUP INT TERM
+  if old_state_healthy; then
+    echo "rollback failed; healthy old Auth was retained" >&2
+    return 1
   fi
-  if restore_active; then
+  if [ -e "$RESTORE_ACTIVE" ] && restore_active; then
     echo "rollback failed; node Agent was restored active" >&2
-  elif old_state_healthy; then
-    echo "rollback failed; old Auth was recovered" >&2
-  else
-    echo "CRITICAL: neither old Auth nor node Agent recovered" >&2
+    return 1
   fi
+  echo "CRITICAL: neither old Auth nor node Agent recovered" >&2
   return 1
 }
 
+rollback_exit() {
+  code=$1
+  temporary=$2
+  trap - EXIT HUP INT TERM
+  rm -f "$temporary"
+  echo "rollback interrupted; attempting fail-safe recovery" >&2
+  rollback_failed || recovery_status=$?
+  : "${recovery_status:=0}"
+  exit "$code"
+}
+
 rollback_auth() {
-  trap 'exit 1' HUP INT TERM
-  committed=0
-  if [ -e "$ACTIVE" ]; then
-    legacy_discard_supported || {
-      echo "rollback is unsupported by the installed legacy controller" >&2
-      return 1
-    }
-    if check_mode active; then
-      committed=1
-      agent checkpoint >/dev/null || {
-        echo "rollback preflight could not checkpoint active traffic" >&2
-        return 1
-      }
-      arm_active_restore || {
-        echo "rollback preflight could not preserve active state" >&2
-        return 1
-      }
-      write_marker "$REMIGRATION_REQUIRED" || {
-        clear_active_restore || true
-        echo "rollback preflight could not create the remigration gate" >&2
-        return 1
-      }
-      arm_legacy_discard || {
-        clear_active_restore || true
-        echo "rollback preflight could not arm the legacy Stats handoff" >&2
-        return 1
-      }
-    elif check_mode shadow; then
-      if [ -e "$RESTORE_ACTIVE" ]; then
-        echo "rollback transition evidence is inconsistent" >&2
-        return 1
-      fi
-    else
-      echo "rollback preflight cannot determine Agent mode" >&2
-      return 1
-    fi
-    trap 'rollback_failed || true; exit 1' HUP INT TERM
-    set_port 18081 || {
-      rollback_failed
-      return 1
-    }
-    if systemctl cat "$COMPAT" >/dev/null 2>&1; then
-      stop_service "$COMPAT" || {
+  central_transition_gate || return 1
+  legacy_discard_supported || {
+    echo "rollback is unsupported by the installed legacy controller" >&2
+    return 1
+  }
+
+  if [ ! -e "$ACTIVE" ]; then
+    if [ -e "$FINAL_SNAPSHOT" ] && [ ! -e "$RESTORE_ACTIVE" ]; then
+      recover_sealed_hold restart || {
         rollback_failed
         return 1
       }
+      echo "old Auth restored from the sealed migration hold"
+      return
     fi
-    stop_service "$OLD" || {
+    if [ -e "$RESTORE_ACTIVE" ] && [ -e "$DISCARD_STATS" ]; then
+      complete_rollback restart || {
+        rollback_failed
+        return 1
+      }
+      echo "old Auth restored; node Agent is shadow on 18081"
+      return
+    fi
+    if [ -e "$REMIGRATION_REQUIRED" ] && [ ! -e "$RESTORE_ACTIVE" ] && \
+       [ ! -e "$FINAL_SNAPSHOT" ] && check_mode shadow && handoff_is_clear; then
+      recover_legacy_hold restart || {
+        rollback_failed
+        return 1
+      }
+      echo "old Auth restored from an interrupted migration hold"
+      return
+    fi
+    if old_state_healthy; then
+      echo "old Auth is already active"
+      return
+    fi
+    echo "rollback state is incomplete" >&2
+    return 1
+  fi
+
+  if check_mode shadow && [ ! -e "$RESTORE_ACTIVE" ]; then
+    recover_uncommitted_switch restart || {
       rollback_failed
       return 1
     }
-    clear_active || {
-      rollback_failed
+    echo "old Auth restored from an uncommitted switch"
+    return
+  fi
+  if [ -e "$RESTORE_ACTIVE" ] && [ -e "$DISCARD_STATS" ] && \
+     legacy_discard_pending && handoff_is_clear; then
+    if try_roll_forward; then
+      echo "rollback was cancelled because its handoff had already been cleared" >&2
+    else
+      echo "CRITICAL: cleared rollback handoff could not restore the node Agent" >&2
+    fi
+    return 1
+  fi
+  check_mode active || {
+    [ -e "$RESTORE_ACTIVE" ] && check_mode shadow || {
+      echo "rollback preflight cannot determine Agent mode" >&2
       return 1
     }
-    systemctl daemon-reload || {
-      rollback_failed
+  }
+  if [ ! -e "$RESTORE_ACTIVE" ]; then
+    arm_active_restore || {
+      echo "rollback preflight could not preserve active state" >&2
       return 1
     }
-  fi
-  trap 'rollback_failed || true; exit 1' HUP INT TERM
-  invalidate_final_snapshot || {
-    rollback_failed
-    return 1
-  }
-  agent_ready=1
-  systemctl restart "$AGENT" || agent_ready=0
-  if [ "$agent_ready" -eq 1 ]; then
-    wait_shadow_agent || agent_ready=0
-  fi
-  wait_old_auth || {
-    rollback_failed
-    return 1
-  }
-  if [ "$committed" -eq 1 ] && ! wait_legacy_discard; then
-    rollback_failed
-    return 1
-  fi
-  old_state_healthy || {
-    rollback_failed
-    return 1
-  }
-  clear_active_restore || {
-    echo "warning: remove $RESTORE_ACTIVE manually" >&2
-    return 1
-  }
-  if [ "$agent_ready" -ne 1 ]; then
-    echo "warning: old Auth restored; node Agent remains unavailable" >&2
   else
-    echo "old Auth restored; node agent is shadow on 18081"
+    active_restore_matches || return 1
   fi
-  if [ "$committed" -eq 1 ]; then
-    echo "central account changes must remain read-only until legacy data is remigrated" >&2
+
+  handoff_file=$(mktemp /var/lib/sam-node-transition/.agent-handoff.XXXXXX)
+  trap 'rollback_exit $? "$handoff_file"' EXIT
+  trap 'exit 130' HUP INT TERM
+  stop_service "$AGENT"
+  agent checkpoint-handoff > "$handoff_file"
+  chmod 0600 "$handoff_file"
+  sequence=$(handoff_file_sequence "$handoff_file")
+  agent flush-events >/dev/null
+  wait_handoff_ack "$sequence"
+  arm_legacy_discard "$handoff_file" >/dev/null
+  rm -f "$handoff_file"
+  central_transition_gate
+  complete_rollback restart
+  trap - EXIT HUP INT TERM
+  echo "old Auth restored; node Agent is shadow on 18081"
+  echo "central account changes must remain read-only until legacy data is remigrated" >&2
+}
+
+switch_exit() {
+  code=$1
+  trap - EXIT HUP INT TERM
+  echo "Auth switch failed; attempting explicit rollback" >&2
+  if rollback_auth; then
+    echo "Auth switch failed; old Auth was restored" >&2
+  else
+    echo "CRITICAL: Auth switch failed and rollback did not recover a healthy endpoint" >&2
   fi
-  trap - HUP INT TERM
-  rm -f /etc/sam-node-agent/rollback || \
-    echo "warning: remove /etc/sam-node-agent/rollback manually" >&2
+  exit "$code"
 }
 
 switch_auth() {
@@ -1088,30 +1613,40 @@ switch_auth() {
     return 2
   fi
   if verify_active; then
-    clear_marker "$FINAL_SNAPSHOT" || return 1
+    if [ -e "$FINAL_SNAPSHOT" ]; then
+      agent flush-events >/dev/null || return 1
+      committed_transition_gate || return 1
+      clear_marker "$FINAL_SNAPSHOT" || return 1
+      clear_marker "$ACTIVATION_SEED" || return 1
+    fi
     if [ "$remigration_ack" -eq 1 ]; then
-      clear_active_restore || return 1
       clear_marker "$REMIGRATION_REQUIRED" || return 1
     fi
+    clear_marker "$ROLLBACK" || return 1
     echo "node agent is already active on 18080"
     return
   fi
   if verify_agent_active; then
-    systemctl start "$COMPAT" >/dev/null 2>&1 || true
-    if wait_active; then
+    if [ -e "$FINAL_SNAPSHOT" ]; then
+      agent flush-events >/dev/null || return 1
+      committed_transition_gate || return 1
       clear_marker "$FINAL_SNAPSHOT" || return 1
-      if [ "$remigration_ack" -eq 1 ]; then
-        clear_active_restore || return 1
-        clear_marker "$REMIGRATION_REQUIRED" || return 1
-      fi
-      echo "node agent is already active on 18080"
-      return
+      clear_marker "$ACTIVATION_SEED" || return 1
     fi
-    echo "node agent Auth is active; compatibility proxy remains degraded" >&2
-    return 1
+    systemctl start "$COMPAT"
+    wait_active || {
+      echo "node agent Auth is active; compatibility proxy remains degraded" >&2
+      return 1
+    }
+    if [ "$remigration_ack" -eq 1 ]; then
+      clear_marker "$REMIGRATION_REQUIRED" || return 1
+    fi
+    clear_marker "$ROLLBACK" || return 1
+    echo "node agent is already active on 18080"
+    return
   fi
   if [ "$remigration_ack" -eq 1 ]; then
-    [ ! -e "$RESTORE_ACTIVE" ] && legacy_source_ready || {
+    [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready || {
       echo "remigration cannot be confirmed during an Auth transition" >&2
       return 1
     }
@@ -1135,45 +1670,57 @@ switch_auth() {
     echo "Hysteria HTTP Auth URL is not the expected production value" >&2
     return 1
   }
+  discard_state=$(legacy_discard_state) || return 1
+  if [ "$discard_state" = consumed ]; then
+    clear_marker "$DISCARD_STATS" || return 1
+  fi
   if [ ! -e "$ACTIVE" ]; then
     systemctl is-active --quiet "$AGENT"
-    legacy_switch_ready || {
-      echo "old Auth must be running or the final snapshot seal must match" >&2
+    sealed_legacy_ready || {
+      echo "switch requires a matching stopped final snapshot seal" >&2
       return 1
     }
     persist_shadow >/dev/null
-    check_cache
     agent check-auth >/dev/null
-    [ ! -e /etc/sam-node-agent/rollback ] || {
+    seed_activation_baseline
+    strict_transition_gate
+    [ ! -e "$ROLLBACK" ] || {
       echo "rollback record already exists; inspect it before switching" >&2
       return 1
     }
-    trap 'rollback_auth >/dev/null 2>&1 || true' EXIT
-    trap 'exit 1' HUP INT TERM
-    (set -C; printf 'created_at=%s\nold_service=%s\n' "$(date -u +%s)" "$OLD" > /etc/sam-node-agent/rollback)
-    chmod 0600 /etc/sam-node-agent/rollback
-    write_active
-    systemctl daemon-reload
+    (set -C; printf 'created_at=%s\nold_service=%s\n' "$(date -u +%s)" "$OLD" > "$ROLLBACK")
+    chmod 0600 "$ROLLBACK"
+    if ! write_active; then
+      clear_marker "$ROLLBACK" || return 1
+      return 1
+    fi
   else
-    trap 'rollback_auth >/dev/null 2>&1 || true' EXIT
-    trap 'exit 1' HUP INT TERM
+    [ ! -e "$RESTORE_ACTIVE" ] && sealed_legacy_ready && check_mode shadow || {
+      echo "interrupted switch evidence is inconsistent" >&2
+      return 1
+    }
+    seed_activation_baseline
+    strict_transition_gate
     echo "resuming interrupted Auth switch" >&2
   fi
+  trap 'switch_exit $?' EXIT
+  trap 'exit 130' HUP INT TERM
+  systemctl daemon-reload
   systemctl restart "$AGENT"
   wait_active
-  trap - EXIT HUP INT TERM
   clear_marker "$FINAL_SNAPSHOT" || {
-    echo "warning: active, but the final snapshot seal could not be cleared" >&2
+    echo "active, but the final snapshot seal could not be cleared" >&2
     return 1
   }
-  clear_active_restore || \
-    echo "warning: remove $RESTORE_ACTIVE manually" >&2
+  clear_marker "$ACTIVATION_SEED" || return 1
   if [ "$remigration_ack" -eq 1 ]; then
     clear_marker "$REMIGRATION_REQUIRED" || {
-      echo "warning: active, but the remigration gate could not be cleared" >&2
+      echo "active, but the remigration gate could not be cleared" >&2
       return 1
     }
   fi
+  clear_marker "$ROLLBACK" || return 1
+  trap - EXIT HUP INT TERM
   echo "node agent is active on 18080"
 }
 
