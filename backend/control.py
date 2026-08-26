@@ -2939,23 +2939,10 @@ def current_account_connections(
                 agent = json.loads(row["health_json"] or "{}").get("agent")
             except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
                 continue
-            if (
-                isinstance(agent, dict)
-                and agent.get("mode") == "active"
-                and bounded_int(
-                    row["last_seen_at"],
-                    timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
-                    timestamp + 60,
-                )
-                and bounded_int(
-                    agent.get("checked_at"),
-                    timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
-                    timestamp + 60,
-                )
-            ):
+            if isinstance(agent, dict) and agent.get("mode") == "active":
                 expected_nodes[row["id"]] = {
                     "node_name": row["display_name"],
-                    "heartbeat_times": (row["last_seen_at"], agent["checked_at"]),
+                    "heartbeat_times": (row["last_seen_at"], agent.get("checked_at")),
                 }
         if include_nodes:
             return runtime.account_connections(expected_nodes, device_ids, timestamp)
@@ -11222,6 +11209,49 @@ def self_test():
                 ("node-b", "Kumpur,Malaysia", "b.example"),
                 ("node-b", "Kumpur,Malaysia", "shared.example"),
             ]
+            with closing(db_connect(central_path)) as db:
+                original_node_b_health = json.loads(db.execute(
+                    "SELECT health_json FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0])
+                for checked_at in (directory_time - 60, "invalid"):
+                    changed_health = json.loads(json.dumps(original_node_b_health))
+                    changed_health["agent"]["checked_at"] = checked_at
+                    db.execute(
+                        "UPDATE nodes SET last_seen_at = ?, health_json = ? "
+                        "WHERE id = 'node-b'",
+                        (
+                            directory_time,
+                            json.dumps(changed_health, separators=(",", ":")),
+                        ),
+                    )
+                    try:
+                        current_account_connections(
+                            central_path, central_cfg, 1, central.runtime
+                        )
+                        raise AssertionError(
+                            "stale active node was excluded from completeness"
+                        )
+                    except ConnectionsIncomplete:
+                        pass
+                for inactive_health in (
+                    {"agent": {**original_node_b_health["agent"], "mode": "shadow"}},
+                    {},
+                ):
+                    db.execute(
+                        "UPDATE nodes SET health_json = ? WHERE id = 'node-b'",
+                        (json.dumps(inactive_health, separators=(",", ":")),),
+                    )
+                    assert current_account_connections(
+                        central_path, central_cfg, 1, central.runtime
+                    ) == (["a.example", "shared.example"], False)
+                db.execute(
+                    "UPDATE nodes SET last_seen_at = ?, health_json = ? "
+                    "WHERE id = 'node-b'",
+                    (
+                        directory_time,
+                        json.dumps(original_node_b_health, separators=(",", ":")),
+                    ),
+                )
             central_login = urllib.parse.urlencode({
                 "username": ADMIN_USERNAME,
                 "password": central_admin_password,
