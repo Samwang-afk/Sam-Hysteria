@@ -7,8 +7,8 @@ STATE_DIR=/var/lib/hysteria-control
 BACKUP_DIR=/var/backups/hysteria-control
 APP_DIR=/usr/local/lib/hysteria-control
 DOWNLOAD_DIR=/usr/local/share/sam-hysteria
-APK_NAME=Sam-Hysteria-0.2.1-arm64.apk
-SOURCE_NAME=Sam-Hysteria-0.2.1-source.zip
+APK_NAME=Sam-Hysteria-0.2.3-arm64.apk
+SOURCE_NAME=Sam-Hysteria-0.2.3-source.zip
 DOMAIN=hy2.localhost.gs.cn
 SERVER=168.93.198.4
 SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -111,7 +111,7 @@ cat > "$CONFIG_DIR/config.json" <<EOF
   "download_apk_sha256": "$apk_sha256",
   "download_source": "$DOWNLOAD_DIR/$SOURCE_NAME",
   "download_source_sha256": "$source_sha256",
-  "download_version": "0.2.1"
+  "download_version": "0.2.3"
 }
 EOF
 chmod 0640 "$CONFIG_DIR/config.json"

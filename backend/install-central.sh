@@ -22,15 +22,25 @@ STATUS_SOURCE_DIR=${STATUS_SOURCE_DIR:-$SOURCE_DIR/../sites/sams-system-status}
 ARTIFACT_DIR=${ARTIFACT_DIR:-$SOURCE_DIR/artifacts}
 PROBE_CONFIG_SOURCE=${PROBE_CONFIG_SOURCE:-}
 
-ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.1-arm64.apk}
-ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.1-source.zip}
-ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.0-arm64.apk}
-ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.0-source.zip}
-WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.1-x64-setup.exe}
-WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.0-x64-setup.exe}
+ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.3-arm64.apk}
+ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.3-source.zip}
+ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.2-arm64.apk}
+ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.2-source.zip}
+WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.3-x64-setup.exe}
+WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.2-x64-setup.exe}
 MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
 MACOS_PREVIOUS=${MACOS_PREVIOUS:-}
-DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.1}
+DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.3}
+[ "$DOWNLOAD_VERSION" = 0.2.3 ] || { echo "DOWNLOAD_VERSION must be 0.2.3" >&2; exit 1; }
+[ "$ANDROID_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-arm64.apk" ] || {
+  echo "ANDROID_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+}
+[ "$ANDROID_SOURCE_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-source.zip" ] || {
+  echo "ANDROID_SOURCE_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+}
+[ "$WINDOWS_CURRENT" = "Sam-Hysteria2-Windows-$DOWNLOAD_VERSION-x64-setup.exe" ] || {
+  echo "WINDOWS_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+}
 HYSTERIA_VERSION=2.12.1
 HYSTERIA_SHA256=ffc032c7ca6b78676d337097ca7f61bebc3a90a4f3a656693adf368f304cdbc7
 HYSTERIA_BINARY=$APP_DIR/hysteria-$HYSTERIA_VERSION
@@ -108,9 +118,13 @@ check_installation() {
   [ -z "$MACOS_PREVIOUS" ] || verify_sidecar "$MACOS_PREVIOUS" "$DOWNLOAD_DIR"
   printf '%s  %s\n' "$HYSTERIA_SHA256" "$HYSTERIA_BINARY" | sha256sum -c --status
   /usr/bin/python3 - "$CONFIG_DIR/config.json" /var/lib/samutcheck-monitor/public/status.json \
-    "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" <<'PY'
+    "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
+    "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" "$WINDOWS_CURRENT" <<'PY'
 import hashlib, json, os, sqlite3, sys
-config_path, status_path, api, admin, download = sys.argv[1:]
+(
+    config_path, status_path, api, admin, download, version,
+    android, android_source, windows,
+) = sys.argv[1:]
 with open(config_path, encoding="utf-8") as source:
     config = json.load(source)
 expected = {
@@ -121,10 +135,18 @@ expected = {
     "download_host": download,
     "admin_origin": f"https://{admin}",
     "node_key_dir": "/etc/sam-control/node-keys",
+    "download_version": version,
+    "download_apk": f"/srv/sam-download/{android}",
+    "download_source": f"/srv/sam-download/{android_source}",
+    "download_windows": f"/srv/sam-download/{windows}",
 }
 if any(config.get(key) != value for key, value in expected.items()):
     raise SystemExit("installed control configuration does not match")
-for path_key, hash_key in (("download_apk", "download_apk_sha256"), ("download_source", "download_source_sha256")):
+for path_key, hash_key in (
+    ("download_apk", "download_apk_sha256"),
+    ("download_source", "download_source_sha256"),
+    ("download_windows", "download_windows_sha256"),
+):
     digest = hashlib.sha256()
     with open(config[path_key], "rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -300,7 +322,7 @@ install_atomic "$STATUS_SOURCE_DIR/monitor/collector.py" "$STATUS_APP/collector.
 
 if [ -s "$CONFIG_DIR/config.json" ]; then
   /usr/bin/python3 - "$CONFIG_DIR/config.json" "$ARTIFACT_DIR" \
-    "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" <<'PY'
+    "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" "$WINDOWS_CURRENT" <<'PY'
 import hashlib, json, os, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as source:
@@ -308,15 +330,22 @@ try:
     pairs = (
         ("download_apk", "download_apk_sha256", sys.argv[3]),
         ("download_source", "download_source_sha256", sys.argv[4]),
+        ("download_windows", "download_windows_sha256", sys.argv[5]),
     )
     for path_key, hash_key, name in pairs:
-        if os.path.basename(config[path_key]) != name:
+        configured_path = config.get(path_key)
+        configured_hash = config.get(hash_key)
+        if configured_path is None and configured_hash is None:
+            continue
+        if not isinstance(configured_path, str) or not isinstance(configured_hash, str):
+            raise SystemExit("existing central config is invalid")
+        if os.path.basename(configured_path) != name:
             continue
         digest = hashlib.sha256()
         with open(os.path.join(sys.argv[2], name), "rb") as artifact:
             for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
                 digest.update(chunk)
-        if digest.hexdigest() != config[hash_key]:
+        if digest.hexdigest() != configured_hash:
             raise SystemExit(f"refusing to replace changed artifact without a new filename: {name}")
 except (KeyError, OSError, TypeError, ValueError):
     raise SystemExit("existing central config is invalid") from None
@@ -412,12 +441,13 @@ fi
 
 apk_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_CURRENT" | awk '{print $1}')
 source_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_SOURCE_CURRENT" | awk '{print $1}')
+windows_sha=$(sha256sum "$DOWNLOAD_DIR/$WINDOWS_CURRENT" | awk '{print $1}')
 config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")
 trap 'rm -f -- "$config_tmp"' EXIT HUP INT TERM
 /usr/bin/python3 - "$CONFIG_DIR/config.json" "$config_tmp" \
   "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$LEGACY_SERVER" "$LEGACY_SNI" \
   "$ANDROID_CURRENT" "$apk_sha" "$ANDROID_SOURCE_CURRENT" "$source_sha" \
-  "$DOWNLOAD_VERSION" <<'PY'
+  "$WINDOWS_CURRENT" "$windows_sha" "$DOWNLOAD_VERSION" <<'PY'
 import json, os, sys
 config = {
     "db": "/var/lib/sam-control/control.db",
@@ -435,17 +465,26 @@ config = {
     "download_apk_sha256": sys.argv[9],
     "download_source": f"/srv/sam-download/{sys.argv[10]}",
     "download_source_sha256": sys.argv[11],
-    "download_version": sys.argv[12],
+    "download_windows": f"/srv/sam-download/{sys.argv[12]}",
+    "download_windows_sha256": sys.argv[13],
+    "download_version": sys.argv[14],
 }
 if os.path.exists(sys.argv[1]):
     with open(sys.argv[1], encoding="utf-8") as source:
         current = json.load(source)
     mutable = {
         "download_apk", "download_apk_sha256", "download_source",
-        "download_source_sha256", "download_version",
+        "download_source_sha256", "download_windows",
+        "download_windows_sha256", "download_version",
     }
-    if set(current) != set(config) or any(
-        current[key] != value for key, value in config.items() if key not in mutable
+    compatible_keys = {
+        frozenset(config),
+        frozenset(config) - {"download_windows", "download_windows_sha256"},
+    }
+    if frozenset(current) not in compatible_keys or any(
+        current[key] != value
+        for key, value in config.items()
+        if key not in mutable and key in current
     ):
         raise SystemExit("existing central config has incompatible settings")
 with open(sys.argv[2], "w", encoding="utf-8") as output:

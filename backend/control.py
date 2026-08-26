@@ -34,6 +34,7 @@ ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 DEVICE_AUTH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CLIENT_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+NUMERIC_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 BOOT_ID_RE = re.compile(
@@ -84,6 +85,12 @@ LEGACY_STATS_HYSTERIA_IDENTITY_META = "legacy_stats_hysteria_identity_v1"
 HYSTERIA_SERVICE = "hysteria-server.service"
 MAINTENANCE_META = "maintenance_mode_v1"
 MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
+MINIMUM_CLIENT_VERSION_META = {
+    "android": "minimum_client_version_android",
+    "windows": "minimum_client_version_windows",
+}
+MINIMUM_NODE_AGENT_VERSION = (0, 1, 1)
+CLIENT_RELEASE_VERSION = "0.2.3"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
@@ -165,6 +172,17 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
   online_seconds INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (device_id, hour)
 );
+CREATE TABLE IF NOT EXISTS usage_hourly_nodes (
+  device_id TEXT NOT NULL REFERENCES devices(id),
+  node_id TEXT NOT NULL CHECK (length(node_id) BETWEEN 1 AND 64),
+  hour INTEGER NOT NULL,
+  tx INTEGER NOT NULL DEFAULT 0,
+  rx INTEGER NOT NULL DEFAULT 0,
+  online_seconds INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (device_id, node_id, hour)
+);
+CREATE INDEX IF NOT EXISTS usage_hourly_nodes_hour
+  ON usage_hourly_nodes(hour);
 CREATE TABLE IF NOT EXISTS usage_monthly (
   account_id INTEGER NOT NULL REFERENCES accounts(id),
   period_start INTEGER NOT NULL,
@@ -185,9 +203,10 @@ CREATE TABLE IF NOT EXISTS legacy_stats_baseline (
 CREATE TABLE IF NOT EXISTS domain_observations (
   account_id INTEGER NOT NULL REFERENCES accounts(id),
   bucket_start INTEGER NOT NULL,
+  node_id TEXT NOT NULL DEFAULT '',
   hostname TEXT NOT NULL,
   observed_seconds INTEGER NOT NULL CHECK (observed_seconds >= 0),
-  PRIMARY KEY (account_id, bucket_start, hostname)
+  PRIMARY KEY (account_id, bucket_start, node_id, hostname)
 );
 CREATE INDEX IF NOT EXISTS domain_observations_bucket_start
   ON domain_observations(bucket_start);
@@ -231,6 +250,13 @@ class ActivationError(Exception):
     pass
 
 
+class ClientUpdateRequired(Exception):
+    def __init__(self, platform, minimum_version):
+        super().__init__(f"{platform} client {minimum_version} or newer is required")
+        self.platform = platform
+        self.minimum_version = minimum_version
+
+
 class NodeAuthError(Exception):
     pass
 
@@ -270,6 +296,52 @@ def set_meta(db, key, value):
            ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
         (key, str(value)),
     )
+
+
+def numeric_version(value):
+    if not isinstance(value, str) or not 5 <= len(value) <= 64:
+        return None
+    match = NUMERIC_VERSION_RE.fullmatch(value)
+    return None if match is None else tuple(int(part) for part in match.groups())
+
+
+def supported_node_agent_version(value):
+    parsed = numeric_version(value)
+    return parsed is not None and parsed >= MINIMUM_NODE_AGENT_VERSION
+
+
+def minimum_client_version(db, platform):
+    key = MINIMUM_CLIENT_VERSION_META.get(platform)
+    if key is None:
+        return None
+    value = meta_value(db, key)
+    if value in {None, "off"}:
+        return None
+    if numeric_version(value) is None:
+        raise ValueError("invalid minimum client version")
+    return value
+
+
+def require_minimum_client_version(db, platform, client_version):
+    minimum = minimum_client_version(db, platform)
+    if minimum is not None and (
+        numeric_version(client_version) is None
+        or numeric_version(client_version) < numeric_version(minimum)
+    ):
+        raise ClientUpdateRequired(platform, minimum)
+    return minimum
+
+
+def minimum_client_version_set(db_path, platform, version):
+    if platform not in MINIMUM_CLIENT_VERSION_META:
+        raise ValueError("unsupported client platform")
+    if version != "off" and numeric_version(version) is None:
+        raise ValueError("version must be x.y.z or off")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        set_meta(db, MINIMUM_CLIENT_VERSION_META[platform], version)
+        db.commit()
+    return version
 
 
 def maintenance_enabled(db):
@@ -331,6 +403,36 @@ def file_sha256(path):
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def validate_download_artifacts(cfg, require_windows=False):
+    version = cfg.get("download_version")
+    if version != CLIENT_RELEASE_VERSION:
+        raise ValueError("download version is not the coordinated client release")
+    expected = (
+        ("download_apk", "download_apk_sha256", f"Sam-Hysteria-{version}-arm64.apk"),
+        (
+            "download_source", "download_source_sha256",
+            f"Sam-Hysteria-{version}-source.zip",
+        ),
+    )
+    if require_windows:
+        expected += ((
+            "download_windows", "download_windows_sha256",
+            f"Sam-Hysteria2-Windows-{version}-x64-setup.exe",
+        ),)
+    for path_key, hash_key, filename in expected:
+        path = cfg.get(path_key)
+        digest = cfg.get(hash_key)
+        if (
+            not isinstance(path, str)
+            or os.path.basename(path) != filename
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not os.path.isfile(path)
+            or file_sha256(path) != digest
+        ):
+            raise ValueError(f"{path_key} release artifact mismatch")
 
 
 def db_connect(path):
@@ -471,6 +573,30 @@ def apply_current_schema(db):
             """UPDATE usage_monthly SET charged_decibytes = ?
                  WHERE account_id = ? AND period_start = ?""",
             charges,
+        )
+    domain_columns = table_columns(db, "domain_observations")
+    if "node_id" not in domain_columns:
+        db.execute(
+            """CREATE TABLE domain_observations_new (
+                 account_id INTEGER NOT NULL REFERENCES accounts(id),
+                 bucket_start INTEGER NOT NULL,
+                 node_id TEXT NOT NULL DEFAULT '',
+                 hostname TEXT NOT NULL,
+                 observed_seconds INTEGER NOT NULL CHECK (observed_seconds >= 0),
+                 PRIMARY KEY (account_id, bucket_start, node_id, hostname)
+               )"""
+        )
+        db.execute(
+            """INSERT INTO domain_observations_new
+                      (account_id, bucket_start, node_id, hostname, observed_seconds)
+                 SELECT account_id, bucket_start, '', hostname, observed_seconds
+                   FROM domain_observations"""
+        )
+        db.execute("DROP TABLE domain_observations")
+        db.execute("ALTER TABLE domain_observations_new RENAME TO domain_observations")
+        db.execute(
+            """CREATE INDEX domain_observations_bucket_start
+                   ON domain_observations(bucket_start)"""
         )
 
 
@@ -991,6 +1117,7 @@ def validate_activation(data):
     code = data.get("code")
     device_id = data.get("device_id")
     platform = data.get("platform")
+    client_version = data.get("client_version")
     if not isinstance(account_name, str) or not ACCOUNT_RE.fullmatch(account_name):
         raise ActivationError
     if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
@@ -999,7 +1126,9 @@ def validate_activation(data):
         raise ActivationError
     if platform not in PLATFORMS:
         raise ActivationError
-    return account_name, code, device_id, platform
+    if client_version is not None and numeric_version(client_version) is None:
+        raise ActivationError
+    return account_name, code, device_id, platform, client_version
 
 
 def parse_identity(value):
@@ -1040,8 +1169,7 @@ def validate_v2_device(data, require_auth):
         not isinstance(device_id, str)
         or not TOKEN_RE.fullmatch(device_id)
         or platform not in PLATFORMS
-        or not isinstance(client_version, str)
-        or not CLIENT_VERSION_RE.fullmatch(client_version)
+        or numeric_version(client_version) is None
     ):
         raise ActivationError
     device_auth = validate_device_auth(data.get("device_auth")) if require_auth else None
@@ -1229,7 +1357,7 @@ def hysteria_uri(cfg, credential):
 
 
 def activate(db_path, master_key, cfg, data, timestamp=None):
-    account_name, code, device_id, platform = validate_activation(data)
+    account_name, code, device_id, platform, client_version = validate_activation(data)
     timestamp = now_ts() if timestamp is None else timestamp
     code_hash = secret_hash(code)
     credential = derive_credential(master_key, account_name, code, device_id, platform)
@@ -1237,6 +1365,7 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
+        require_minimum_client_version(db, platform, client_version)
         row = db.execute(
             """SELECT c.expires_at, c.used_at, c.device_id, c.account_id,
                       c.quota_bytes, a.name, a.enabled AS account_enabled
@@ -1259,6 +1388,11 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
             if not hmac.compare_digest(device["credential_hash"], credential_hash):
                 raise ActivationError
             account_id = row["account_id"]
+            if client_version is not None:
+                db.execute(
+                    "UPDATE devices SET client_version = ? WHERE id = ?",
+                    (client_version, device_id),
+                )
         else:
             if row["expires_at"] <= timestamp:
                 raise ActivationError
@@ -1274,9 +1408,13 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
             ).lastrowid
             db.execute(
                 """INSERT INTO devices
-                       (id, account_id, platform, credential_hash, activated_at)
-                     VALUES (?, ?, ?, ?, ?)""",
-                (device_id, account_id, platform, credential_hash, timestamp),
+                       (id, account_id, platform, credential_hash, activated_at,
+                        client_version)
+                     VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    device_id, account_id, platform, credential_hash, timestamp,
+                    client_version,
+                ),
             )
             changed = db.execute(
                 """UPDATE activation_codes
@@ -1371,6 +1509,7 @@ def account_session(db, token, timestamp):
         raise ActivationError
     row = db.execute(
         """SELECT s.account_id, s.device_id, s.expires_at, d.platform,
+                  d.client_version,
                   d.enabled AS device_enabled,
                   a.enabled AS account_enabled
              FROM account_sessions s
@@ -1386,6 +1525,22 @@ def account_session(db, token, timestamp):
         or not row["account_enabled"]
     ):
         raise ActivationError
+    return row
+
+
+def client_session(db, token, timestamp, client_version=None):
+    row = account_session(db, token, timestamp)
+    if client_version is not None and numeric_version(client_version) is None:
+        raise ValueError("invalid client version")
+    effective_version = (
+        client_version if client_version is not None else row["client_version"]
+    )
+    require_minimum_client_version(db, row["platform"], effective_version)
+    if client_version is not None:
+        db.execute(
+            "UPDATE devices SET client_version = ? WHERE id = ?",
+            (client_version, row["device_id"]),
+        )
     return row
 
 
@@ -1510,6 +1665,7 @@ def session_upgrade(db_path, credential, data, timestamp=None):
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
+            require_minimum_client_version(db, platform, client_version)
             row = db.execute(
                 """SELECT d.id, d.account_id, d.platform, d.enabled,
                           a.enabled AS account_enabled, a.password_salt,
@@ -1560,7 +1716,7 @@ def account_claim(db_path, token, password, timestamp=None):
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            row = account_session(db, token, timestamp)
+            row = client_session(db, token, timestamp)
             enabled_devices = db.execute(
                 "SELECT COUNT(*) FROM devices WHERE account_id = ? AND enabled = 1",
                 (row["account_id"],),
@@ -1616,6 +1772,7 @@ def migration_claim(db_path, data, timestamp=None):
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
+            require_minimum_client_version(db, platform, client_version)
             row = db.execute(
                 """SELECT c.account_id, c.expires_at, c.used_at,
                           a.enabled, a.password_salt, a.password_hash,
@@ -1688,6 +1845,7 @@ def session_login(db_path, data, timestamp=None):
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
+            require_minimum_client_version(db, platform, client_version)
             current = db.execute(
                 "SELECT enabled, password_hash FROM accounts WHERE id = ?",
                 (account_id,),
@@ -1718,11 +1876,18 @@ def session_login(db_path, data, timestamp=None):
             raise
 
 
-def v2_profile(db_path, token, timestamp=None):
+def v2_profile(db_path, token, timestamp=None, client_version=None):
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
-        row = account_session(db, token, timestamp)
-        return v2_payload(db, row["account_id"], row["device_id"], timestamp)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = client_session(db, token, timestamp, client_version)
+            result = v2_payload(db, row["account_id"], row["device_id"], timestamp)
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
 
 
 def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
@@ -1874,11 +2039,15 @@ def device_revoke(db_path, device_id):
 
 def _record_stats(
     db, traffic, online, timestamp, interval, policy_timestamp=None,
-    usage_multiplier_tenths=10,
+    usage_multiplier_tenths=10, node_id=None,
 ):
     policy_timestamp = timestamp if policy_timestamp is None else policy_timestamp
     if not bounded_int(usage_multiplier_tenths, 1, 1000):
         raise ValueError("invalid usage multiplier")
+    if node_id is not None and (
+        not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id)
+    ):
+        raise ValueError("invalid node id")
     hour = timestamp - timestamp % 3600
     cutoff = hour - 90 * 86400
     period_start, _ = month_bounds(timestamp)
@@ -1938,6 +2107,16 @@ def _record_stats(
                    rx = rx + excluded.rx""",
             (device_id, hour, tx, rx),
         )
+        if node_id is not None:
+            db.execute(
+                """INSERT INTO usage_hourly_nodes
+                           (device_id, node_id, hour, tx, rx)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(device_id, node_id, hour) DO UPDATE SET
+                       tx = tx + excluded.tx,
+                       rx = rx + excluded.rx""",
+                (device_id, node_id, hour, tx, rx),
+            )
         db.execute(
             """INSERT INTO usage_monthly
                        (account_id, period_start, tx, rx, charged_decibytes)
@@ -1959,6 +2138,15 @@ def _record_stats(
                    online_seconds = online_seconds + excluded.online_seconds""",
             (device_id, hour, interval),
         )
+        if node_id is not None:
+            db.execute(
+                """INSERT INTO usage_hourly_nodes
+                           (device_id, node_id, hour, online_seconds)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(device_id, node_id, hour) DO UPDATE SET
+                       online_seconds = online_seconds + excluded.online_seconds""",
+                (device_id, node_id, hour, interval),
+            )
         db.execute(
             """UPDATE devices SET last_seen_at = CASE
                    WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END
@@ -1966,6 +2154,7 @@ def _record_stats(
             (timestamp, timestamp, device_id),
         )
     db.execute("DELETE FROM usage_hourly WHERE hour < ?", (cutoff,))
+    db.execute("DELETE FROM usage_hourly_nodes WHERE hour < ?", (cutoff,))
     db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_from,))
     previous = meta_value(db, "last_stats_at")
     try:
@@ -2266,6 +2455,7 @@ def cleanup_retained_data(db_path, timestamp=None):
             (timestamp - DOMAIN_RETENTION_SECONDS,),
         )
         db.execute("DELETE FROM usage_hourly WHERE hour < ?", (hour - 90 * 86400,))
+        db.execute("DELETE FROM usage_hourly_nodes WHERE hour < ?", (hour - 90 * 86400,))
         db.execute("DELETE FROM usage_monthly WHERE period_start < ?", (keep_month,))
         db.execute(
             """DELETE FROM node_events AS old
@@ -2306,25 +2496,26 @@ def record_domain_snapshot(db_path, payload, elapsed_seconds, timestamp=None):
         if elapsed:
             for account_id, hostnames in observations.items():
                 existing = {
-                    row["hostname"]
+                    (row["node_id"], row["hostname"])
                     for row in db.execute(
-                        """SELECT hostname FROM domain_observations
+                        """SELECT node_id, hostname FROM domain_observations
                             WHERE account_id = ? AND bucket_start = ?""",
                         (account_id, bucket_start),
                     )
                 }
                 capacity = max(0, DOMAIN_BUCKET_HOST_LIMIT - len(existing))
-                selected = (hostnames & existing) | set(
-                    sorted(hostnames - existing)[:capacity]
+                candidates = {("", hostname) for hostname in hostnames}
+                selected = (candidates & existing) | set(
+                    sorted(candidates - existing)[:capacity]
                 )
-                for hostname in selected:
+                for node_id, hostname in selected:
                     db.execute(
                         """INSERT INTO domain_observations
-                               (account_id, bucket_start, hostname, observed_seconds)
-                             VALUES (?, ?, ?, ?)
-                             ON CONFLICT(account_id, bucket_start, hostname) DO UPDATE SET
+                               (account_id, bucket_start, node_id, hostname, observed_seconds)
+                             VALUES (?, ?, ?, ?, ?)
+                             ON CONFLICT(account_id, bucket_start, node_id, hostname) DO UPDATE SET
                                observed_seconds = observed_seconds + excluded.observed_seconds""",
-                        (account_id, bucket_start, hostname, elapsed),
+                        (account_id, bucket_start, node_id, hostname, elapsed),
                     )
         set_meta(db, "last_domain_stats_at", timestamp)
         db.commit()
@@ -2394,10 +2585,11 @@ class NodeRuntimeState:
         with self.lock:
             self.connections.pop(node_id, None)
 
-    def account_hostnames(self, expected_nodes, device_ids, timestamp):
+    def account_connections(self, expected_nodes, device_ids, timestamp):
         with self.lock:
-            hostnames = set()
-            for node_id, heartbeat_times in expected_nodes.items():
+            connections = set()
+            for node_id, details in expected_nodes.items():
+                heartbeat_times = details["heartbeat_times"]
                 current = self.connections.get(node_id)
                 if current is None or not all(
                     bounded_int(
@@ -2412,16 +2604,30 @@ class NodeRuntimeState:
                     )
                 ):
                     raise ConnectionsIncomplete
-                hostnames.update(
-                    hostname
+                connections.update(
+                    (node_id, details["node_name"], hostname)
                     for device_id in device_ids
                     for hostname in current["devices"].get(device_id, ())
                 )
-        ordered = sorted(hostnames)
+        ordered = sorted(connections)
+        return [
+            {"node_id": node_id, "node_name": node_name, "hostname": hostname}
+            for node_id, node_name, hostname in ordered[:DOMAIN_BUCKET_HOST_LIMIT]
+        ], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
+
+    def account_hostnames(self, expected_nodes, device_ids, timestamp):
+        detailed = {
+            node_id: {"node_name": node_id, "heartbeat_times": heartbeat_times}
+            for node_id, heartbeat_times in expected_nodes.items()
+        }
+        connections, _ = self.account_connections(detailed, device_ids, timestamp)
+        ordered = sorted({item["hostname"] for item in connections})
         return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
 
 
-def current_account_connections(db_path, cfg, account_id, runtime=None):
+def current_account_connections(
+    db_path, cfg, account_id, runtime=None, include_nodes=False
+):
     with closing(db_connect(db_path)) as db:
         if not db.execute(
             "SELECT 1 FROM accounts WHERE id = ?", (account_id,)
@@ -2438,7 +2644,8 @@ def current_account_connections(db_path, cfg, account_id, runtime=None):
     if runtime is not None:
         with closing(db_connect(db_path)) as db:
             rows = list(db.execute(
-                "SELECT id, last_seen_at, health_json FROM nodes WHERE enabled = 1"
+                """SELECT id, display_name, last_seen_at, health_json
+                     FROM nodes WHERE enabled = 1"""
             ))
         timestamp = now_ts()
         expected_nodes = {}
@@ -2461,10 +2668,20 @@ def current_account_connections(db_path, cfg, account_id, runtime=None):
                     timestamp + 60,
                 )
             ):
-                expected_nodes[row["id"]] = (
-                    row["last_seen_at"], agent["checked_at"]
-                )
-        return runtime.account_hostnames(expected_nodes, device_ids, timestamp)
+                expected_nodes[row["id"]] = {
+                    "node_name": row["display_name"],
+                    "heartbeat_times": (row["last_seen_at"], agent["checked_at"]),
+                }
+        if include_nodes:
+            return runtime.account_connections(expected_nodes, device_ids, timestamp)
+        return runtime.account_hostnames(
+            {
+                node_id: details["heartbeat_times"]
+                for node_id, details in expected_nodes.items()
+            },
+            device_ids,
+            timestamp,
+        )
     with open(cfg["stats_secret"], "r", encoding="utf-8") as source:
         secret = source.read().strip()
     payload = fetch_json(cfg["stats_url"], "/dump/streams", secret)
@@ -2477,6 +2694,11 @@ def current_account_connections(db_path, cfg, account_id, runtime=None):
         if (hostname := stream_hostname(stream))
     }
     ordered = sorted(hostnames)
+    if include_nodes:
+        return [
+            {"node_id": "", "node_name": "未知 / 历史数据", "hostname": hostname}
+            for hostname in ordered[:DOMAIN_BUCKET_HOST_LIMIT]
+        ], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
     return ordered[:DOMAIN_BUCKET_HOST_LIMIT], len(ordered) > DOMAIN_BUCKET_HOST_LIMIT
 
 
@@ -2615,7 +2837,8 @@ def node_auth_snapshot(db, node_id, timestamp):
         raise NodeAuthError
     devices = []
     for row in db.execute(
-        """SELECT d.id, d.credential_hash, d.enabled AS device_enabled,
+        """SELECT d.id, d.platform, d.client_version, d.credential_hash,
+                   d.enabled AS device_enabled,
                   a.enabled AS account_enabled, a.expires_at, a.quota_bytes,
                   a.bonus_period_start, a.bonus_bytes,
                   COALESCE(u.charged_decibytes, 0) AS charged_decibytes
@@ -2628,7 +2851,13 @@ def node_auth_snapshot(db, node_id, timestamp):
         quota = row["quota_bytes"] + (
             row["bonus_bytes"] if row["bonus_period_start"] == period_start else 0
         )
+        minimum = minimum_client_version(db, row["platform"])
         if not row["device_enabled"] or not row["account_enabled"]:
+            status = "disabled"
+        elif minimum is not None and (
+            numeric_version(row["client_version"]) is None
+            or numeric_version(row["client_version"]) < numeric_version(minimum)
+        ):
             status = "disabled"
         elif row["expires_at"] is not None and row["expires_at"] <= timestamp:
             status = "expired"
@@ -2746,7 +2975,9 @@ def validate_domain_event(data, timestamp, probe_device_id):
     return bucket_start, cleaned
 
 
-def _record_domain_event(db, bucket_start, observations, timestamp):
+def _record_domain_event(db, node_id, bucket_start, observations, timestamp):
+    if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        raise ValueError("invalid node id")
     db.execute(
         "DELETE FROM domain_observations WHERE bucket_start < ?",
         (timestamp - DOMAIN_RETENTION_SECONDS,),
@@ -2768,27 +2999,31 @@ def _record_domain_event(db, bucket_start, observations, timestamp):
     stored = 0
     for account_id, hostnames in grouped.items():
         existing = {
-            row["hostname"]
+            (row["node_id"], row["hostname"])
             for row in db.execute(
-                """SELECT hostname FROM domain_observations
+                """SELECT node_id, hostname FROM domain_observations
                     WHERE account_id = ? AND bucket_start = ?""",
                 (account_id, bucket_start),
             )
         }
         capacity = max(0, DOMAIN_BUCKET_HOST_LIMIT - len(existing))
-        selected = (set(hostnames) & existing) | set(
-            sorted(set(hostnames) - existing)[:capacity]
+        candidates = {(node_id, hostname) for hostname in hostnames}
+        selected = (candidates & existing) | set(
+            sorted(candidates - existing)[:capacity]
         )
-        for hostname in selected:
+        for selected_node_id, hostname in selected:
             db.execute(
                 """INSERT INTO domain_observations
-                       (account_id, bucket_start, hostname, observed_seconds)
-                     VALUES (?, ?, ?, ?)
-                     ON CONFLICT(account_id, bucket_start, hostname) DO UPDATE SET
+                       (account_id, bucket_start, node_id, hostname, observed_seconds)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(account_id, bucket_start, node_id, hostname) DO UPDATE SET
                        observed_seconds = MIN(
                          300, observed_seconds + excluded.observed_seconds
                        )""",
-                (account_id, bucket_start, hostname, hostnames[hostname]),
+                (
+                    account_id, bucket_start, selected_node_id, hostname,
+                    hostnames[hostname],
+                ),
             )
         stored += len(selected)
     observed_at = min(timestamp, bucket_start + 300)
@@ -3010,6 +3245,7 @@ def node_drain_ready(node, timestamp=None):
             timestamp + 60,
         )
         or agent.get("mode") != "active"
+        or not supported_node_agent_version(agent.get("agent_version"))
         or not bounded_int(
             agent.get("checked_at"),
             timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
@@ -3049,6 +3285,8 @@ def node_availability(node, timestamp, maintenance):
         reason = "down"
     elif agent.get("mode") != "active":
         reason = "shadow" if agent.get("mode") == "shadow" else "down"
+    elif not supported_node_agent_version(agent.get("agent_version")):
+        reason = "agent_unsupported"
     elif not bounded_int(
         node["last_seen_at"], timestamp - NODE_HEARTBEAT_FRESH_SECONDS,
         timestamp + 60,
@@ -3084,19 +3322,24 @@ def node_availability(node, timestamp, maintenance):
     }
 
 
-def v2_node_directory(db_path, token, timestamp=None):
+def v2_node_directory(db_path, token, timestamp=None, client_version=None):
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
-        db.execute("BEGIN")
-        account_session(db, token, timestamp)
-        maintenance = maintenance_enabled(db)
-        rows = list(db.execute(
-            """SELECT id, display_name, line_description, accent_token,
-                      usage_multiplier_tenths, active, enabled, selectable,
-                      config_version, last_seen_at, health_json
-                 FROM nodes WHERE enabled = 1
-             ORDER BY priority, display_name"""
-        ))
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            client_session(db, token, timestamp, client_version)
+            maintenance = maintenance_enabled(db)
+            rows = list(db.execute(
+                """SELECT id, display_name, line_description, accent_token,
+                          usage_multiplier_tenths, active, enabled, selectable,
+                          config_version, last_seen_at, health_json
+                     FROM nodes WHERE enabled = 1
+                 ORDER BY priority, display_name"""
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     nodes = []
     for row in rows:
         availability = node_availability(row, timestamp, maintenance)
@@ -3113,14 +3356,16 @@ def v2_node_directory(db_path, token, timestamp=None):
     return {"nodes": nodes}
 
 
-def v2_node_config(db_path, token, node_id, timestamp=None):
+def v2_node_config(
+    db_path, token, node_id, timestamp=None, client_version=None
+):
     if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
         raise ValueError("invalid node id")
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            session = account_session(db, token, timestamp)
+            session = client_session(db, token, timestamp, client_version)
             if account_billing_state(db, session["account_id"], timestamp)[-1]:
                 raise ActivationError
             node = db.execute(
@@ -3287,7 +3532,7 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         )
         multiplier = node["usage_multiplier_tenths"] if effective else 10
         blocked = _record_stats(
-            db, traffic, online, sampled_at, interval, timestamp, multiplier
+            db, traffic, online, sampled_at, interval, timestamp, multiplier, node_id
         )
         if effective:
             db.execute(
@@ -3302,7 +3547,7 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         bucket_start, observations = validate_domain_event(
             data, timestamp, node["probe_device_id"]
         )
-        stored = _record_domain_event(db, bucket_start, observations, timestamp)
+        stored = _record_domain_event(db, node_id, bucket_start, observations, timestamp)
         return 200, {"ok": True, "stored": stored}, None
     if path == "/internal/v1/heartbeat":
         heartbeat = validate_heartbeat(data, timestamp)
@@ -3825,12 +4070,30 @@ def admin_account_detail(db_path, account_id, timestamp=None):
                 (account_id, first_hour),
             )
         }
+        node_hourly_rows = {}
+        for item in db.execute(
+            """SELECT h.hour, h.node_id,
+                      COALESCE(n.display_name, h.node_id) AS node_name,
+                      SUM(h.tx) AS tx, SUM(h.rx) AS rx,
+                      SUM(h.online_seconds) AS online_seconds
+                 FROM usage_hourly_nodes h
+                 JOIN devices d ON d.id = h.device_id
+            LEFT JOIN nodes n ON n.id = h.node_id
+                WHERE d.account_id = ? AND h.hour >= ?
+             GROUP BY h.hour, h.node_id, node_name
+             ORDER BY h.node_id""",
+            (account_id, first_hour),
+        ):
+            node_hourly_rows.setdefault(item["hour"], []).append(item)
         domain_rows = list(
             db.execute(
-                """SELECT bucket_start, hostname, observed_seconds
-                    FROM domain_observations
-                    WHERE account_id = ? AND bucket_start >= ?
-                 ORDER BY bucket_start DESC, hostname
+                """SELECT d.bucket_start, d.node_id,
+                          COALESCE(n.display_name, '') AS node_name,
+                          d.hostname, d.observed_seconds
+                     FROM domain_observations d
+                LEFT JOIN nodes n ON n.id = d.node_id
+                    WHERE d.account_id = ? AND d.bucket_start >= ?
+                 ORDER BY d.bucket_start DESC, d.node_id, d.hostname
                     LIMIT ?""",
                 (account_id, timestamp - DOMAIN_RETENTION_SECONDS, DOMAIN_ADMIN_ROW_LIMIT),
             )
@@ -3854,26 +4117,48 @@ def admin_account_detail(db_path, account_id, timestamp=None):
         date = datetime.datetime.fromtimestamp(
             item["bucket_start"], BEIJING_TZ
         ).strftime("%Y-%m-%d")
-        key = (date, item["hostname"])
+        key = (date, item["node_id"], item["node_name"], item["hostname"])
         domains[key] = domains.get(key, 0) + item["observed_seconds"]
     hourly = []
     for hour in range(current_hour, first_hour - 1, -3600):
         item = hourly_rows.get(hour)
-        hourly.append(
-            {
+        canonical = {
+            "tx": 0 if not item else item["tx"],
+            "rx": 0 if not item else item["rx"],
+            "online_seconds": 0 if not item else item["online_seconds"],
+        }
+        tagged = node_hourly_rows.get(hour, [])
+        for node in tagged:
+            hourly.append({
                 "hour": hour,
-                "tx": 0 if not item else item["tx"],
-                "rx": 0 if not item else item["rx"],
-                "online_seconds": 0 if not item else item["online_seconds"],
-            }
-        )
+                "node_id": node["node_id"],
+                "node_name": node["node_name"],
+                "tx": node["tx"],
+                "rx": node["rx"],
+                "online_seconds": node["online_seconds"],
+            })
+        unknown = {
+            key: max(0, canonical[key] - sum(node[key] for node in tagged))
+            for key in canonical
+        }
+        if not tagged or any(unknown.values()):
+            hourly.append({
+                "hour": hour,
+                "node_id": "",
+                "node_name": "未知 / 历史数据",
+                **unknown,
+            })
     return {
         "timestamp": timestamp,
         "account": account_admin_view(row, period_start, timestamp),
         "devices": [dict(item) for item in devices],
         "hourly": hourly,
         "domains": [
-            {"date": key[0], "hostname": key[1], "seconds": seconds}
+            {
+                "date": key[0], "node_id": key[1],
+                "node_name": key[2] or "未知 / 历史数据",
+                "hostname": key[3], "seconds": seconds,
+            }
             for key, seconds in sorted(domains.items(), reverse=True)
         ],
         "last_stats": last_stats,
@@ -3962,6 +4247,7 @@ def admin_overview_page(data, csrf, flash=None):
         "closed": "未开放", "maintenance": "维护中", "shadow": "影子模式",
         "stale": "心跳过期", "stats_unavailable": "统计不可用",
         "cache_stale": "缓存未同步", "down": "离线",
+        "agent_unsupported": "Agent 版本过低",
     }
     for node in data["nodes"]:
         status = status_labels.get(node["status"], "未知")
@@ -4058,15 +4344,17 @@ def admin_account_page(data, csrf, flash=None):
             "%m-%d %H:00 UTC+8"
         )
         hourly_rows.append(
-            f"<tr><td>{hour}</td><td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
+            f"<tr><td>{hour}</td><td>{html.escape(item['node_name'])}</td>"
+            f"<td>{format_bytes(item['tx'])}</td><td>{format_bytes(item['rx'])}</td>"
             f"<td>{format_duration(item['online_seconds'])}</td></tr>"
         )
     domain_rows = [
-        f"<tr><td>{item['date']}</td><td>{html.escape(item['hostname'])}</td><td>{format_duration(item['seconds'])}</td></tr>"
+        f"<tr><td>{item['date']}</td><td>{html.escape(item['node_name'])}</td>"
+        f"<td>{html.escape(item['hostname'])}</td><td>{format_duration(item['seconds'])}</td></tr>"
         for item in data["domains"]
     ]
     if not domain_rows:
-        domain_rows.append('<tr><td colspan="3" class="empty">最近 24 小时没有可识别的域名记录</td></tr>')
+        domain_rows.append('<tr><td colspan="4" class="empty">最近 24 小时没有可识别的域名记录</td></tr>')
     domain_updated = "尚无成功记录" if not data["last_domain"] else format_cn_time(data["last_domain"])
     migration = data["migration"]
     migration_state = "已设置账号密码" if migration["claimed"] else "待迁移认领"
@@ -4097,17 +4385,17 @@ def admin_account_page(data, csrf, flash=None):
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
 <div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
 <section><h2>最近 90 天小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
-<div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>设备-线路在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>小时</th><th>线路</th><th>上传</th><th>下载</th><th>设备-线路在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
-<div class="table-wrap"><table><thead><tr><th>当前可识别的完整主机名</th></tr></thead>
-<tbody id="current-connections" data-url="/admin/account/{account['id']}/connections"><tr><td class="empty">正在读取当前连接…</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>线路</th><th>当前可识别的完整主机名</th></tr></thead>
+<tbody id="current-connections" data-url="/admin/account/{account['id']}/connections"><tr><td colspan="2" class="empty">正在读取当前连接…</td></tr></tbody></table></div>
 <h3>最近 24 小时记录</h3>
 <p class="hint">最后成功观测：{domain_updated}。{'域名观测暂不可用。' if not data['domain_fresh'] else '观测运行正常。'}</p>
-<div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>北京时间日期</th><th>线路</th><th>完整主机名</th><th>估算观测时长</th></tr></thead><tbody>{''.join(domain_rows)}</tbody></table></div></section>
 <script>(()=>{{const rows=document.getElementById("current-connections"),status=document.getElementById("current-connections-status");
-const draw=items=>{{rows.replaceChildren();if(!items.length){{const row=rows.insertRow(),cell=row.insertCell();cell.className="empty";cell.textContent="当前没有可识别的代理 TCP 域名连接";return}}items.forEach(hostname=>{{const row=rows.insertRow();row.insertCell().textContent=hostname}})}};
-async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});const data=await response.json();if(!response.ok)throw new Error(data.error);draw(data.hostnames);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent=error.message==="connections_incomplete"?"数据不完整，将在 5 秒后重试。":"当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
+const draw=items=>{{rows.replaceChildren();if(!items.length){{const row=rows.insertRow(),cell=row.insertCell();cell.colSpan=2;cell.className="empty";cell.textContent="当前没有可识别的代理 TCP 域名连接";return}}items.forEach(item=>{{const row=rows.insertRow();row.insertCell().textContent=item.node_name;row.insertCell().textContent=item.hostname}})}};
+async function refreshConnections(){{try{{const response=await fetch(rows.dataset.url,{{headers:{{Accept:"application/json"}},cache:"no-store",referrerPolicy:"no-referrer"}});const data=await response.json();if(!response.ok)throw new Error(data.error);draw(data.connections);status.textContent=`最后刷新：${{data.updated_at}} · 每 5 秒更新${{data.truncated?" · 仅显示部分域名":""}}`}}catch(error){{status.textContent=error.message==="connections_incomplete"?"数据不完整，将在 5 秒后重试。":"当前连接暂不可读取，将在 5 秒后重试。"}}window.setTimeout(refreshConnections,5000)}}refreshConnections()}})();</script>"""
     return admin_page(identity, "账号详情与近 24 小时审计。", content, csrf, flash)
 
 
@@ -4516,6 +4804,26 @@ def make_handler(cfg, master_key, public, runtime=None):
                 raise ActivationError
             return token
 
+        def client_version_header(self):
+            values = self.headers.get_all("X-Sam-Client-Version", ())
+            if len(values) > 1:
+                raise ValueError("duplicate client version")
+            return values[0] if values else None
+
+        def send_client_update_required(self, error):
+            download_url = (
+                f"https://{cfg['download_host']}/"
+                if central else "/download/"
+            )
+            self.send_json(
+                426,
+                {
+                    "error": "client_update_required",
+                    "minimum_version": error.minimum_version,
+                    "download_url": download_url,
+                },
+            )
+
         def account_rate_limited(self, key, timestamp):
             return account_ip_failures.rate_limited(
                 self.source_address(), timestamp
@@ -4570,16 +4878,20 @@ def make_handler(cfg, master_key, public, runtime=None):
             if connections_match:
                 try:
                     connections = current_account_connections(
-                        cfg["db"], cfg, int(connections_match.group(1)), runtime
+                        cfg["db"], cfg, int(connections_match.group(1)), runtime,
+                        include_nodes=True,
                     )
                     if connections is None:
                         self.send_admin_not_found(head_only)
                         return True
-                    hostnames, truncated = connections
+                    connection_rows, truncated = connections
                     self.send_json(
                         200,
                         {
-                            "hostnames": hostnames,
+                            "connections": connection_rows,
+                            "hostnames": sorted({
+                                item["hostname"] for item in connection_rows
+                            }),
                             "truncated": truncated,
                             "updated_at": format_cn_time(now_ts()),
                         },
@@ -4882,17 +5194,20 @@ def make_handler(cfg, master_key, public, runtime=None):
         def send_download_page(self, head_only=False):
             apk_name = os.path.basename(cfg["download_apk"])
             source_name = os.path.basename(cfg["download_source"])
+            windows_name = os.path.basename(cfg.get("download_windows", ""))
             try:
                 apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
                 if not os.path.isfile(cfg["download_source"]):
+                    raise OSError
+                if central and not os.path.isfile(cfg["download_windows"]):
                     raise OSError
             except OSError:
                 self.send_json(503, {"error": "downloads unavailable"}, head_only)
                 return
             file_prefix = "/files" if central else "/download"
             windows_url = (
-                "/files/Sam-Hysteria2-Windows-0.2.1-x64-setup.exe" if central else
-                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/clients-v0.2.1/Sam-Hysteria2-Windows-0.2.1-x64-setup.exe"
+                f"/files/{windows_name}" if central else
+                f"https://github.com/Samwang-afk/Sam-Hysteria/releases/download/clients-v{CLIENT_RELEASE_VERSION}/Sam-Hysteria2-Windows-{CLIENT_RELEASE_VERSION}-x64-setup.exe"
             )
             macos_url = (
                 "/files/Sam-Hysteria2-macOS-0.1.2-universal.dmg" if central else
@@ -4911,7 +5226,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <a class="download" href="{file_prefix}/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 0.2.1，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
@@ -5252,9 +5567,12 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                     self.send_json(
                         200,
                         v2_node_config(
-                            cfg["db"], self.bearer(), data["node_id"]
+                            cfg["db"], self.bearer(), data["node_id"],
+                            client_version=self.client_version_header(),
                         ),
                     )
+                except ClientUpdateRequired as error:
+                    self.send_client_update_required(error)
                 except NodeUnavailable:
                     self.send_json(409, {"error": "node_unavailable"})
                 except ActivationError:
@@ -5268,6 +5586,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 try:
                     result = session_upgrade(cfg["db"], self.bearer(), data)
                     self.send_json(200, result)
+                except ClientUpdateRequired as error:
+                    self.send_client_update_required(error)
                 except ActivationError:
                     self.send_json(401, {"error": "unauthorized"})
                 except Exception:
@@ -5311,6 +5631,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 else:
                     result = session_login(cfg["db"], data)
                 self.send_json(200, result)
+            except ClientUpdateRequired as error:
+                self.send_client_update_required(error)
             except ActivationError:
                 self.record_account_failure(key, timestamp)
                 self.send_json(401, {"error": "authentication failed"})
@@ -5337,19 +5659,37 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if self.path == "/api/v2/nodes":
                 try:
                     self.send_json(
-                        200, v2_node_directory(cfg["db"], self.bearer())
+                        200,
+                        v2_node_directory(
+                            cfg["db"], self.bearer(),
+                            client_version=self.client_version_header(),
+                        ),
                     )
+                except ClientUpdateRequired as error:
+                    self.send_client_update_required(error)
                 except ActivationError:
                     self.send_json(401, {"error": "unauthorized"})
+                except ValueError:
+                    self.send_json(400, {"error": "invalid request"})
                 except Exception:
                     self.send_json(503, {"error": "service unavailable"})
                 return True
             if self.path != "/api/v2/profile":
                 return False
             try:
-                self.send_json(200, v2_profile(cfg["db"], self.bearer()))
+                self.send_json(
+                    200,
+                    v2_profile(
+                        cfg["db"], self.bearer(),
+                        client_version=self.client_version_header(),
+                    ),
+                )
+            except ClientUpdateRequired as error:
+                self.send_client_update_required(error)
             except ActivationError:
                 self.send_json(401, {"error": "unauthorized"})
+            except ValueError:
+                self.send_json(400, {"error": "invalid request"})
             except Exception:
                 self.send_json(503, {"error": "service unavailable"})
             return True
@@ -5378,6 +5718,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                         self.send_json(200, result)
                     except RequestReadAborted:
                         return
+                    except ClientUpdateRequired as error:
+                        self.send_client_update_required(error)
                     except (ActivationError, ValueError, UnicodeError, json.JSONDecodeError):
                         self.send_json(401, {"error": "activation failed"})
                     except Exception:
@@ -5440,12 +5782,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
 
 
 def serve(cfg):
-    for path_key, hash_key in (
-        ("download_apk", "download_apk_sha256"),
-        ("download_source", "download_source_sha256"),
-    ):
-        if file_sha256(cfg[path_key]) != cfg[hash_key]:
-            raise ValueError(f"{path_key} checksum mismatch")
+    validate_download_artifacts(cfg)
     master_key = read_master_key(cfg["master_key"])
     migrate_billing_timezone_utc8(cfg["db"])
     auth_server = LimitedHTTPServer(
@@ -5476,6 +5813,7 @@ def serve(cfg):
 
 
 def central_server(cfg):
+    validate_download_artifacts(cfg, require_windows=True)
     try:
         listen_address = ipaddress.ip_address(cfg["central_listen"])
         listen = str(listen_address)
@@ -6270,7 +6608,7 @@ def self_test():
                 (absolute_audit_bucket,),
             )
             db.execute(
-                "INSERT INTO domain_observations VALUES (11, ?, 'midnight.example', 10)",
+                "INSERT INTO domain_observations VALUES (11, ?, '', 'midnight.example', 10)",
                 (absolute_audit_bucket,),
             )
         timezone_same_path = os.path.join(tmp, "timezone-same.db")
@@ -6329,7 +6667,11 @@ def self_test():
             timezone_same_path, 11, same_month_cutover
         )
         assert audit_detail["domains"] == [
-            {"date": "2026-08-23", "hostname": "midnight.example", "seconds": 10}
+            {
+                "date": "2026-08-23", "node_id": "",
+                "node_name": "未知 / 历史数据",
+                "hostname": "midnight.example", "seconds": 10,
+            }
         ]
         audit_page = admin_account_page(audit_detail, "timezone-csrf").decode("utf-8")
         assert "08-23 00:00 UTC+8" in audit_page
@@ -6485,6 +6827,57 @@ def self_test():
                 (billing_device, beijing_september),
             ).fetchone()
 
+        remainder_path = os.path.join(tmp, "node-remainder.db")
+        init_db(remainder_path)
+        remainder_time = now_ts()
+        with closing(db_connect(remainder_path)) as db:
+            db.execute(
+                """INSERT INTO accounts
+                       (id, name, tag, quota_bytes, enabled, created_at)
+                     VALUES (1, 'remainder', '0001', ?, 1, ?)""",
+                (DEFAULT_QUOTA_BYTES, remainder_time),
+            )
+            db.execute(
+                """INSERT INTO devices
+                       (id, account_id, platform, credential_hash, activated_at)
+                     VALUES ('remainder_device', 1, 'android', ?, ?)""",
+                (secret_hash("remainder-credential"), remainder_time),
+            )
+        record_stats(
+            remainder_path,
+            {"remainder_device": {"tx": 10, "rx": 20}},
+            {"remainder_device": 1},
+            remainder_time, 5,
+        )
+        with closing(db_connect(remainder_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            _record_stats(
+                db,
+                {"remainder_device": {"tx": 5, "rx": 7}},
+                {"remainder_device": 1},
+                remainder_time, 5, node_id="node-a",
+            )
+            db.commit()
+        remainder_rows = [
+            item for item in admin_account_detail(
+                remainder_path, 1, remainder_time
+            )["hourly"] if item["tx"] or item["rx"] or item["online_seconds"]
+        ]
+        assert [
+            (
+                item["node_id"], item["tx"], item["rx"],
+                item["online_seconds"],
+            ) for item in remainder_rows
+        ] == [
+            ("node-a", 5, 7, 5),
+            ("", 10, 20, 5),
+        ]
+        assert (
+            sum(item["tx"] for item in remainder_rows),
+            sum(item["rx"] for item in remainder_rows),
+            sum(item["online_seconds"] for item in remainder_rows),
+        ) == (15, 27, 10)
+
         db_path = os.path.join(tmp, "control.db")
         admin_password = init_db(db_path)
         assert isinstance(admin_password, str) and len(admin_password) == 24
@@ -6514,14 +6907,20 @@ def self_test():
             )
             db.commit()
         master = secrets.token_bytes(32)
-        apk_path = os.path.join(tmp, "Sam-Hysteria-test-arm64.apk")
-        source_path = os.path.join(tmp, "Sam-Hysteria-test-source.zip")
+        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.3-arm64.apk")
+        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.3-source.zip")
+        windows_path = os.path.join(
+            tmp, "Sam-Hysteria2-Windows-0.2.3-x64-setup.exe"
+        )
         apk_data = b"signed-apk-test"
         source_data = b"corresponding-source-test"
+        windows_data = b"signed-windows-test"
         with open(apk_path, "wb") as artifact:
             artifact.write(apk_data)
         with open(source_path, "wb") as artifact:
             artifact.write(source_data)
+        with open(windows_path, "wb") as artifact:
+            artifact.write(windows_data)
         cfg = {
             "db": db_path,
             "server": "example.com:10000-10010",
@@ -6530,8 +6929,22 @@ def self_test():
             "download_apk_sha256": file_sha256(apk_path),
             "download_source": source_path,
             "download_source_sha256": file_sha256(source_path),
-            "download_version": "test",
+            "download_windows": windows_path,
+            "download_windows_sha256": file_sha256(windows_path),
+            "download_version": CLIENT_RELEASE_VERSION,
         }
+        validate_download_artifacts(cfg)
+        validate_download_artifacts(cfg, require_windows=True)
+        for invalid_artifacts in (
+            {**cfg, "download_version": "0.2.2"},
+            {**cfg, "download_apk_sha256": "0" * 64},
+            {**cfg, "download_windows": source_path},
+        ):
+            try:
+                validate_download_artifacts(invalid_artifacts, require_windows=True)
+                raise AssertionError("inconsistent release artifacts were accepted")
+            except ValueError:
+                pass
         with closing(db_connect(db_path)) as db:
             db.execute(
                 """INSERT INTO nodes
@@ -6548,7 +6961,7 @@ def self_test():
             "device_id": "device_1234567890",
             "platform": "windows",
         }
-        assert validate_activation({**request, "platform": "macos"})[-1] == "macos"
+        assert validate_activation({**request, "platform": "macos"})[-2] == "macos"
         first = activate(db_path, master, cfg, request, 1_001)
         assert first == activate(db_path, master, cfg, request, 1_002)
         credential = first["connection"]["auth"]
@@ -7226,11 +7639,11 @@ def self_test():
                 (bob_id,),
             ).fetchone()["count"] == 2
             db.execute(
-                "INSERT INTO domain_observations VALUES (?, ?, 'stale.example', 1)",
+                "INSERT INTO domain_observations VALUES (?, ?, '', 'stale.example', 1)",
                 (alice_id, domain_time - DOMAIN_RETENTION_SECONDS - 300),
             )
             db.execute(
-                "INSERT INTO domain_observations VALUES (?, ?, 'boundary.example', 1)",
+                "INSERT INTO domain_observations VALUES (?, ?, '', 'boundary.example', 1)",
                 (alice_id, domain_time - DOMAIN_RETENTION_SECONDS),
             )
             db.execute(
@@ -7260,7 +7673,7 @@ def self_test():
         assert sum(item["rx"] for item in bob_detail["hourly"]) == 222
         with closing(db_connect(db_path)) as db:
             db.execute(
-                "INSERT INTO domain_observations VALUES (?, ?, 'missing-secret-stale.example', 1)",
+                "INSERT INTO domain_observations VALUES (?, ?, '', 'missing-secret-stale.example', 1)",
                 (alice_id, now_ts() - DOMAIN_RETENTION_SECONDS - 300),
             )
         missing_secret_stop = threading.Event()
@@ -7883,7 +8296,7 @@ def self_test():
             "stats_ok": True,
             "last_sync_at": admin_node_time,
             "last_report_at": admin_node_time,
-            "agent_version": "self-test",
+            "agent_version": "0.1.1",
         }
         with closing(db_connect(db_path)) as db:
             db.execute(
@@ -8387,7 +8800,7 @@ def self_test():
         with urllib.request.urlopen(profile_request, timeout=2) as response:
             api_profile = json.load(response)
 
-        def api_json(method, path, payload=None, bearer=None):
+        def api_json(method, path, payload=None, bearer=None, extra_headers=()):
             headers = {"Accept": "application/json"}
             body = None
             if payload is not None:
@@ -8395,10 +8808,130 @@ def self_test():
                 body = json.dumps(payload).encode("utf-8")
             if bearer is not None:
                 headers["Authorization"] = f"Bearer {bearer}"
+            for name, value in extra_headers:
+                headers[name] = value
             status, response_headers, response_body = public_request(
                 method, path, body, headers
             )
             return status, response_headers, json.loads(response_body)
+
+        assert numeric_version("0.2.10") > numeric_version("0.2.9")
+        assert numeric_version("0.02.3") is None
+        with closing(db_connect(db_path)) as db:
+            assert minimum_client_version(db, "android") is None
+            assert minimum_client_version(db, "windows") is None
+        parsed_minimum = build_parser().parse_args([
+            "client-version-min", "android", "0.2.3",
+        ])
+        assert (
+            parsed_minimum.platform, parsed_minimum.version
+        ) == ("android", "0.2.3")
+        for platform in ("android", "windows"):
+            minimum_client_version_set(db_path, platform, "0.2.3")
+        try:
+            minimum_client_version_set(db_path, "android", "0.2.03")
+            raise AssertionError("non-canonical minimum version was accepted")
+        except ValueError:
+            pass
+        gate_sessions = {}
+        for platform in ("android", "windows"):
+            gate_code = code_create(db_path)
+            gate_payload = {
+                "account_name": f"gate-{platform}",
+                "code": gate_code,
+                "device_id": f"gate_{platform}_device",
+                "platform": platform,
+            }
+            for client_version in (None, "0.2.2"):
+                candidate = dict(gate_payload)
+                if client_version is not None:
+                    candidate["client_version"] = client_version
+                status, headers, body = api_json(
+                    "POST", "/v1/activate", candidate
+                )
+                assert status == 426 and headers["Cache-Control"] == "no-store"
+                assert body == {
+                    "error": "client_update_required",
+                    "minimum_version": "0.2.3",
+                    "download_url": "/download/",
+                }
+            gate_payload["client_version"] = "0.2.3"
+            status, _, activated = api_json("POST", "/v1/activate", gate_payload)
+            assert status == 200
+            upgraded = session_upgrade(
+                db_path,
+                activated["connection"]["auth"],
+                {
+                    "device_id": gate_payload["device_id"],
+                    "platform": platform,
+                    "client_version": "0.2.3",
+                },
+            )
+            gate_sessions[platform] = (
+                gate_payload["device_id"], upgraded["session"]["token"]
+            )
+        gate_device, gate_token = gate_sessions["android"]
+        windows_gate_device, windows_gate_token = gate_sessions["windows"]
+        with closing(db_connect(db_path)) as db:
+            db.executemany(
+                "UPDATE devices SET client_version = '0.2.2' WHERE id = ?",
+                ((gate_device,), (windows_gate_device,)),
+            )
+            gate_snapshot = {
+                item["device_id"]: item["status"]
+                for item in node_auth_snapshot(db, "test-node", now_ts())["devices"]
+            }
+            assert gate_snapshot[gate_device] == "disabled"
+            assert gate_snapshot[windows_gate_device] == "disabled"
+            assert gate_snapshot["http_device_0001"] == "allowed"
+        try:
+            account_claim(db_path, gate_token, "gate-password")
+            raise AssertionError("under-minimum account claim was accepted")
+        except ClientUpdateRequired:
+            pass
+        for method, path, payload in (
+            ("GET", "/api/v2/profile", None),
+            ("GET", "/api/v2/nodes", None),
+            ("POST", "/api/v2/nodes/config", {"node_id": "test-node"}),
+        ):
+            status, _, body = api_json(method, path, payload, gate_token)
+            assert status == 426 and body["error"] == "client_update_required"
+        status, _, _ = api_json(
+            "GET", "/api/v2/profile", bearer=gate_token,
+            extra_headers=(("X-Sam-Client-Version", "0.2.3"),),
+        )
+        assert status == 200
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT client_version FROM devices WHERE id = ?", (gate_device,)
+            ).fetchone()[0] == "0.2.3"
+            assert next(
+                item for item in node_auth_snapshot(db, "test-node", now_ts())["devices"]
+                if item["device_id"] == gate_device
+            )["status"] == "allowed"
+        assert api_json(
+            "GET", "/api/v2/nodes", bearer=windows_gate_token,
+            extra_headers=(("X-Sam-Client-Version", "0.2.3"),),
+        )[0] == 200
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT client_version FROM devices WHERE id = ?",
+                (windows_gate_device,),
+            ).fetchone()[0] == "0.2.3"
+        assert account_claim(
+            db_path, gate_token, "gate-password"
+        )["migration"]["claimed"] is True
+        minimum_client_version_set(db_path, "android", "off")
+        minimum_client_version_set(db_path, "windows", "off")
+        legacy_gate_payload = {
+            "account_name": "gate-legacy",
+            "code": code_create(db_path),
+            "device_id": "gate_legacy_device",
+            "platform": "android",
+        }
+        assert api_json("POST", "/v1/activate", legacy_gate_payload)[0] == 200
+        with closing(db_connect(db_path)) as db:
+            assert minimum_client_version(db, "android") is None
 
         upgrade_payload = {
             "device_id": "http_device_0001",
@@ -8575,7 +9108,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.2.1-x64-setup.exe" in page
+            assert "Sam-Hysteria2-Windows-0.2.3-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
@@ -8856,6 +9389,7 @@ def self_test():
             },
         ]
         for agent_change, drain_change in (
+            ({"agent_version": "0.1.0"}, {}),
             ({"mode": "shadow", "stats_ok": None}, {}),
             ({"checked_at": drain_time - 46}, {}),
             ({"stats_ok": False}, {
@@ -8990,6 +9524,8 @@ def self_test():
             "download_apk_sha256": cfg["download_apk_sha256"],
             "download_source": cfg["download_source"],
             "download_source_sha256": cfg["download_source_sha256"],
+            "download_windows": cfg["download_windows"],
+            "download_windows_sha256": cfg["download_windows_sha256"],
             "download_version": cfg["download_version"],
         }
         try:
@@ -9107,6 +9643,8 @@ def self_test():
             assert status == 200 and headers["cache-control"] == "no-store"
             assert f'/files/{os.path.basename(cfg["download_apk"])}'.encode() in download_page
             assert f'/files/{os.path.basename(cfg["download_source"])}'.encode() in download_page
+            assert f'/files/{os.path.basename(cfg["download_windows"])}'.encode() in download_page
+            assert f"版本 {CLIENT_RELEASE_VERSION}".encode() in download_page
             assert all(
                 phrase.encode() in download_page
                 for phrase in (
@@ -9324,6 +9862,13 @@ def self_test():
                     "FROM usage_hourly WHERE device_id = ?",
                     (central_device_1,),
                 ).fetchone()) == (101, 202)
+                assert tuple(db.execute(
+                    """SELECT COALESCE(SUM(tx), 0), COALESCE(SUM(rx), 0),
+                              COALESCE(SUM(online_seconds), 0)
+                         FROM usage_hourly_nodes
+                        WHERE device_id = ? AND node_id = 'node-b'""",
+                    (central_device_1,),
+                ).fetchone()) == (101, 202, 5)
                 assert not db.execute(
                     "SELECT 1 FROM usage_hourly WHERE device_id = ?", (central_probe,)
                 ).fetchone()
@@ -9348,6 +9893,11 @@ def self_test():
             with closing(db_connect(central_path)) as db:
                 assert db.execute(
                     "SELECT COALESCE(SUM(tx), 0) FROM usage_hourly WHERE device_id = ?",
+                    (central_device_1,),
+                ).fetchone()[0] == 101
+                assert db.execute(
+                    """SELECT COALESCE(SUM(tx), 0) FROM usage_hourly_nodes
+                        WHERE device_id = ? AND node_id = 'node-b'""",
                     (central_device_1,),
                 ).fetchone()[0] == 101
                 db.execute("DROP TRIGGER fail_node_event")
@@ -9378,6 +9928,28 @@ def self_test():
                 assert int(meta_value(db, "last_stats_at")) == fresh_stats
 
             bucket = sampled_at - sampled_at % 300
+            forged_domains = json.dumps({
+                "bucket_start": bucket,
+                "observations": {
+                    central_device_1: {"forged.example": 30},
+                },
+            }, separators=(",", ":")).encode()
+            forged_time = now_ts()
+            assert central_http(
+                "POST", "/internal/v1/domains", forged_domains,
+                (
+                    ("X-Sam-Node", "node-b"),
+                    ("X-Sam-Instance", "forged_domain_0001"),
+                    ("X-Sam-Sequence", "0"),
+                    ("X-Sam-Timestamp", str(forged_time)),
+                    ("X-Sam-Signature", node_request_signature(
+                        bytes(reversed(range(32))), "node-b",
+                        "forged_domain_0001", 0,
+                        "POST", "/internal/v1/domains", forged_time,
+                        forged_domains,
+                    )),
+                ),
+            )[0] == 401
             domains = {
                 "bucket_start": bucket,
                 "observations": {
@@ -9409,14 +9981,51 @@ def self_test():
                 instance="domain_split_0001",
             )[0][0] == 200
             with closing(db_connect(central_path)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                assert _record_domain_event(
+                    db, "node-a", bucket,
+                    {central_device_1: {"api.example.com": 9}}, sampled_at,
+                ) == 1
+                db.commit()
+            with closing(db_connect(central_path)) as db:
                 assert [tuple(row) for row in db.execute(
-                    """SELECT account_id, hostname, observed_seconds
-                         FROM domain_observations ORDER BY account_id, hostname"""
+                    """SELECT account_id, node_id, hostname, observed_seconds
+                         FROM domain_observations
+                     ORDER BY account_id, node_id, hostname"""
                 )] == [
-                    (1, "api.example.com", 300),
-                    (2, "api.example.com", 20),
-                    (2, "cdn.example.com", 7),
+                    (1, "node-a", "api.example.com", 9),
+                    (1, "node-b", "api.example.com", 300),
+                    (2, "node-b", "api.example.com", 20),
+                    (2, "node-b", "cdn.example.com", 7),
                 ]
+            audit_domains = [
+                item for item in admin_account_detail(
+                    central_path, 1, sampled_at
+                )["domains"] if item["hostname"] == "api.example.com"
+            ]
+            assert {
+                (item["node_id"], item["seconds"]) for item in audit_domains
+            } == {("node-a", 9), ("node-b", 300)}
+            cap_domains = {
+                "bucket_start": bucket,
+                "observations": {
+                    central_device_1: {
+                        f"cap-{index:03d}.example": 1 for index in range(300)
+                    },
+                },
+            }
+            cap_response = node_http(
+                "/internal/v1/domains", cap_domains, 0,
+                instance="domain_cap_node_b",
+            )[0]
+            assert cap_response[0] == 200
+            assert json.loads(cap_response[2])["stored"] == 254
+            with closing(db_connect(central_path)) as db:
+                assert db.execute(
+                    """SELECT COUNT(*) FROM domain_observations
+                        WHERE account_id = 1 AND bucket_start = ?""",
+                    (bucket,),
+                ).fetchone()[0] == DOMAIN_BUCKET_HOST_LIMIT
             old_domains = {**domains, "bucket_start": bucket - 25 * 3600}
             old_response, _, _ = node_http(
                 "/internal/v1/domains", old_domains, 7
@@ -9426,7 +10035,7 @@ def self_test():
             heartbeat_time = now_ts() - 5
             heartbeat = {
                 "checked_at": heartbeat_time,
-                "agent_version": "0.1.0",
+                "agent_version": "0.1.1",
                 "mode": "active",
                 "auth": {"ok": True, "latency_ms": 12},
                 "cache": {
@@ -9714,7 +10323,7 @@ def self_test():
                 locked_at = db.execute(
                     "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
                 ).fetchone()[0]
-                assert locked_at == mixed_request_time
+                assert mixed_request_time <= locked_at <= now_ts()
 
             after_effective = {
                 "sampled_at": multiplier_effective_at + 1,
@@ -9772,6 +10381,13 @@ def self_test():
                          JOIN devices d ON d.id = h.device_id
                         WHERE d.account_id = 2"""
                 ).fetchone()[0] == 220
+                assert [tuple(item) for item in db.execute(
+                    """SELECT h.node_id, SUM(h.tx + h.rx)
+                         FROM usage_hourly_nodes h
+                         JOIN devices d ON d.id = h.device_id
+                        WHERE d.account_id = 2
+                     GROUP BY h.node_id ORDER BY h.node_id"""
+                )] == [("node-a", 120), ("node-b", 100)]
                 db.execute(
                     "INSERT INTO account_sessions VALUES (?, 2, ?, ?, ?)",
                     (
@@ -9809,6 +10425,34 @@ def self_test():
             )["account"]
             assert overview_account["used"] == detail_account["used"] == 280
             assert overview_account["status"] == detail_account["status"] == "正常"
+            detail = admin_account_detail(central_path, 2, mixed_request_time)
+            detail_by_hour = {}
+            for item in detail["hourly"]:
+                aggregate = detail_by_hour.setdefault(
+                    item["hour"], {"tx": 0, "rx": 0, "online_seconds": 0}
+                )
+                for key in aggregate:
+                    aggregate[key] += item[key]
+            with closing(db_connect(central_path)) as db:
+                canonical_by_hour = {
+                    item["hour"]: {
+                        "tx": item["tx"], "rx": item["rx"],
+                        "online_seconds": item["online_seconds"],
+                    }
+                    for item in db.execute(
+                        """SELECT h.hour, SUM(h.tx) AS tx, SUM(h.rx) AS rx,
+                                  SUM(h.online_seconds) AS online_seconds
+                             FROM usage_hourly h
+                             JOIN devices d ON d.id = h.device_id
+                            WHERE d.account_id = 2
+                         GROUP BY h.hour"""
+                    )
+                }
+            assert all(
+                detail_by_hour[hour] == canonical
+                for hour, canonical in canonical_by_hour.items()
+                if hour in detail_by_hour
+            )
             assert v2_profile(
                 central_path, session_token, next_period_start
             )["subscription"]["used_bytes"] == 0
@@ -9885,7 +10529,9 @@ def self_test():
                 "last_report_at": directory_time,
                 "connections": {
                     "observed_at": directory_time,
-                    "devices": {central_device_1: ["a.example"]},
+                    "devices": {
+                        central_device_1: ["a.example", "shared.example"]
+                    },
                 },
             }
             closed_heartbeat, closed_heartbeat_canonical, _ = node_http(
@@ -9905,7 +10551,9 @@ def self_test():
                 "last_report_at": directory_time,
                 "connections": {
                     "observed_at": directory_time,
-                    "devices": {central_device_1: ["b.example"]},
+                    "devices": {
+                        central_device_1: ["b.example", "shared.example"]
+                    },
                 },
                 "drain": {
                     "ordinary_online_devices": 1,
@@ -9920,7 +10568,20 @@ def self_test():
             )[0][0] == 200
             assert current_account_connections(
                 central_path, central_cfg, 1, central.runtime
-            ) == (["a.example", "b.example"], False)
+            ) == (["a.example", "b.example", "shared.example"], False)
+            detailed_connections, detailed_truncated = current_account_connections(
+                central_path, central_cfg, 1, central.runtime, include_nodes=True
+            )
+            assert detailed_truncated is False
+            assert [
+                (item["node_id"], item["node_name"], item["hostname"])
+                for item in detailed_connections
+            ] == [
+                ("node-a", "Osaka,Japan", "a.example"),
+                ("node-a", "Osaka,Japan", "shared.example"),
+                ("node-b", "Kumpur,Malaysia", "b.example"),
+                ("node-b", "Kumpur,Malaysia", "shared.example"),
+            ]
             central_login = urllib.parse.urlencode({
                 "username": ADMIN_USERNAME,
                 "password": central_admin_password,
@@ -9944,8 +10605,9 @@ def self_test():
                 extra_headers=admin_headers, host=admin_host,
             )
             assert status == 200 and json.loads(merged_body)["hostnames"] == [
-                "a.example", "b.example",
+                "a.example", "b.example", "shared.example",
             ]
+            assert len(json.loads(merged_body)["connections"]) == 4
             central.runtime.clear_connections("node-a")
             try:
                 current_account_connections(
@@ -9998,6 +10660,7 @@ def self_test():
             )["unavailable_reason"] == "stale"
             base_health = json.loads(available_node["health_json"])
             for change, reason in (
+                ({"agent_version": "0.1.0"}, "agent_unsupported"),
                 ({"mode": "shadow", "stats_ok": None}, "shadow"),
                 ({"cache_config_version": node_a_version + 1}, "cache_stale"),
                 ({"stats_ok": False}, "stats_unavailable"),
@@ -10015,6 +10678,27 @@ def self_test():
                 down_node, directory_time, False
             )["unavailable_reason"] == "down"
 
+            unsupported_health = json.dumps(
+                {"agent": {**base_health["agent"], "agent_version": "0.1.0"}},
+                separators=(",", ":"),
+            )
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    "UPDATE nodes SET health_json = ? WHERE id = 'node-a'",
+                    (unsupported_health,),
+                )
+            try:
+                node_selectable_set(
+                    central_path, "node-a", True, directory_time
+                )
+                raise AssertionError("unsupported Agent node became selectable")
+            except ValueError:
+                pass
+            with closing(db_connect(central_path)) as db:
+                db.execute(
+                    "UPDATE nodes SET health_json = ? WHERE id = 'node-a'",
+                    (available_node["health_json"],),
+                )
             node_selectable_set(
                 central_path, "node-a", True, directory_time
             )
@@ -10199,24 +10883,15 @@ def self_test():
             central.server_close()
             central_thread.join()
 
-        missing_downloads = central_server({
-            **central_cfg,
-            "download_apk": os.path.join(tmp, "missing.apk"),
-            "download_source": os.path.join(tmp, "missing-source.zip"),
-        })
-        missing_thread = threading.Thread(target=missing_downloads.serve_forever)
-        missing_thread.start()
         try:
-            assert central_http(
-                "GET", "/api/v2/status/auth", server=missing_downloads
-            )[0] == 200
-            assert central_http(
-                "GET", "/", host=download_host, server=missing_downloads
-            )[0] == 503
-        finally:
-            missing_downloads.shutdown()
-            missing_downloads.server_close()
-            missing_thread.join()
+            central_server({
+                **central_cfg,
+                "download_apk": os.path.join(tmp, "missing.apk"),
+                "download_source": os.path.join(tmp, "missing-source.zip"),
+            })
+            raise AssertionError("missing release artifacts were accepted")
+        except ValueError:
+            pass
 
         device_revoke(db_path, request["device_id"])
         assert record_stats(
@@ -10259,6 +10934,9 @@ def build_parser():
     devices.add_argument("account", nargs="?")
     revoke = sub.add_parser("device-revoke")
     revoke.add_argument("device_id")
+    client_minimum = sub.add_parser("client-version-min")
+    client_minimum.add_argument("platform", choices=tuple(MINIMUM_CLIENT_VERSION_META))
+    client_minimum.add_argument("version")
     register = sub.add_parser("node-register")
     register.add_argument("node_id")
     register.add_argument("display_name")
@@ -10316,7 +10994,8 @@ def main():
                 "api_host", "admin_host", "download_host", "admin_origin",
                 "node_key_dir", "server", "sni", "download_apk",
                 "download_apk_sha256", "download_source",
-                "download_source_sha256", "download_version",
+                "download_source_sha256", "download_windows",
+                "download_windows_sha256", "download_version",
             },
         )
     elif args.command == "stats-checkpoint":
@@ -10352,6 +11031,14 @@ def main():
         cleanup_retained_data(cfg["db"])
     elif args.command == "device-revoke":
         device_revoke(cfg["db"], args.device_id)
+    elif args.command == "client-version-min":
+        try:
+            version = minimum_client_version_set(
+                cfg["db"], args.platform, args.version
+            )
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        print(f"{args.platform} minimum client version: {version}")
     elif args.command == "node-register":
         try:
             key_dir = validate_node_key_dir(cfg.get("node_key_dir"))

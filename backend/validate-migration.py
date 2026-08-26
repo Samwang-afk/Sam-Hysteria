@@ -17,6 +17,7 @@ CORE_TABLES = (
     "devices",
     "activation_codes",
     "usage_hourly",
+    "usage_hourly_nodes",
     "usage_monthly",
     "domain_observations",
 )
@@ -24,6 +25,12 @@ ADMIN_PRIMARY = {"admin_salt", "admin_hash", "admin_version"}
 ADMIN_STEPUP = {"admin_stepup_salt", "admin_stepup_hash"}
 EXPECTED_USAGE_MONTHLY_COLUMNS = {
     "account_id", "period_start", "tx", "rx", "charged_decibytes",
+}
+EXPECTED_USAGE_HOURLY_NODES_COLUMNS = {
+    "device_id", "node_id", "hour", "tx", "rx", "online_seconds",
+}
+EXPECTED_DOMAIN_OBSERVATION_COLUMNS = {
+    "account_id", "bucket_start", "node_id", "hostname", "observed_seconds",
 }
 EXPECTED_NODE_COLUMNS = {
     "id", "display_name", "server_host", "port_start", "port_end", "sni",
@@ -272,7 +279,9 @@ def verify_quota_policy(db):
     return {"owner": owner, "others": others, "unused_codes": unused_codes}
 
 
-def verify_metered_schema(db, backfilled_usage, migrated_selectable):
+def verify_metered_schema(
+    db, backfilled_usage, migrated_selectable, historical_domain_count=None
+):
     require(
         set(table_columns(db, "usage_monthly"))
         == EXPECTED_USAGE_MONTHLY_COLUMNS,
@@ -281,6 +290,16 @@ def verify_metered_schema(db, backfilled_usage, migrated_selectable):
     require(
         set(table_columns(db, "nodes")) == EXPECTED_NODE_COLUMNS,
         "nodes schema is not current",
+    )
+    require(
+        set(table_columns(db, "usage_hourly_nodes"))
+        == EXPECTED_USAGE_HOURLY_NODES_COLUMNS,
+        "per-node hourly usage schema is not current",
+    )
+    require(
+        set(table_columns(db, "domain_observations"))
+        == EXPECTED_DOMAIN_OBSERVATION_COLUMNS,
+        "domain provenance schema is not current",
     )
     triggers = {
         row[0]
@@ -314,8 +333,40 @@ def verify_metered_schema(db, backfilled_usage, migrated_selectable):
         ).fetchone(),
         "invalid node state exists",
     )
+    require(
+        not db.execute(
+            """SELECT 1
+                 FROM (
+                   SELECT n.device_id, n.hour,
+                          SUM(n.tx) AS tx, SUM(n.rx) AS rx,
+                          SUM(n.online_seconds) AS online_seconds
+                     FROM usage_hourly_nodes n
+                 GROUP BY n.device_id, n.hour
+                 ) tagged
+            LEFT JOIN usage_hourly canonical
+                   ON canonical.device_id = tagged.device_id
+                  AND canonical.hour = tagged.hour
+                WHERE canonical.device_id IS NULL
+                   OR tagged.tx > canonical.tx
+                   OR tagged.rx > canonical.rx
+                   OR tagged.online_seconds > canonical.online_seconds
+                LIMIT 1"""
+        ).fetchone(),
+        "per-node usage cannot be reconciled with canonical usage",
+    )
+    if historical_domain_count is not None:
+        require(
+            db.execute(
+                "SELECT count(*) FROM domain_observations WHERE node_id = ''"
+            ).fetchone()[0] == historical_domain_count,
+            "historical domain rows were not preserved as unknown provenance",
+        )
     return {
         "charged_rows": count_rows(db, "usage_monthly"),
+        "node_hourly_rows": count_rows(db, "usage_hourly_nodes"),
+        "historical_domain_rows": db.execute(
+            "SELECT count(*) FROM domain_observations WHERE node_id = ''"
+        ).fetchone()[0],
         "active_selectable": db.execute(
             "SELECT count(*) FROM nodes WHERE active = 1 AND selectable = 1"
         ).fetchone()[0],
@@ -361,6 +412,12 @@ def validate(source_path):
                 "nodes" not in tables
                 or "selectable" not in table_columns(before, "nodes")
             )
+            historical_domain_count = None
+            if (
+                "domain_observations" not in tables
+                or "node_id" not in table_columns(before, "domain_observations")
+            ):
+                historical_domain_count = counts["domain_observations"]
             used_code_quota_digest = None
             if not policy_existed and "quota_bytes" in table_columns(before, "activation_codes"):
                 used_code_quota_digest = row_digest(
@@ -394,7 +451,8 @@ def validate(source_path):
             validate_admin_meta(meta_rows(after), True)
             quota = verify_quota_policy(after)
             metered_schema = verify_metered_schema(
-                after, backfilled_usage, migrated_selectable
+                after, backfilled_usage, migrated_selectable,
+                historical_domain_count,
             )
             first_digest = database_digest(after)
 
@@ -406,7 +464,8 @@ def validate(source_path):
                     "second initialization was not idempotent")
             require(
                 verify_metered_schema(
-                    second, backfilled_usage, migrated_selectable
+                    second, backfilled_usage, migrated_selectable,
+                    historical_domain_count,
                 ) == metered_schema,
                 "metered schema changed on second initialization",
             )
@@ -461,6 +520,11 @@ def self_test():
                 CREATE TABLE usage_monthly (
                   account_id INTEGER NOT NULL REFERENCES accounts(id), period_start INTEGER NOT NULL,
                   tx INTEGER NOT NULL, rx INTEGER NOT NULL, PRIMARY KEY (account_id, period_start));
+                CREATE TABLE domain_observations (
+                  account_id INTEGER NOT NULL REFERENCES accounts(id),
+                  bucket_start INTEGER NOT NULL, hostname TEXT NOT NULL,
+                  observed_seconds INTEGER NOT NULL,
+                  PRIMARY KEY (account_id, bucket_start, hostname));
                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
             )
             db.executemany(
@@ -476,6 +540,9 @@ def self_test():
             )
             db.execute("INSERT INTO usage_hourly VALUES ('device-1', 0, 10, 20, 30)")
             db.execute("INSERT INTO usage_monthly VALUES (2, 0, 10, 20)")
+            db.execute(
+                "INSERT INTO domain_observations VALUES (2, 0, 'legacy.example', 15)"
+            )
             db.executemany(
                 """INSERT INTO nodes
                           (id, display_name, server_host, port_start, port_end,
@@ -504,7 +571,8 @@ def self_test():
         assert hashlib.sha256(Path(path).read_bytes()).digest() == source_digest
         assert result["counts"] == {
             "accounts": 2, "devices": 1, "activation_codes": 2,
-            "usage_hourly": 1, "usage_monthly": 1, "domain_observations": 0,
+            "usage_hourly": 1, "usage_hourly_nodes": 0,
+            "usage_monthly": 1, "domain_observations": 1,
         }
         assert result["activation_codes"] == {
             "total": 2, "unused": 1, "used": 1,
@@ -513,6 +581,8 @@ def self_test():
         assert result["quota_policy"] == {"owner": 1, "others": 1, "unused_codes": 1}
         assert result["metered_schema"] == {
             "charged_rows": 1,
+            "node_hourly_rows": 0,
+            "historical_domain_rows": 1,
             "active_selectable": 1,
             "inactive_unselectable": 1,
             "triggers": ["nodes_valid_state_insert", "nodes_valid_state_update"],
