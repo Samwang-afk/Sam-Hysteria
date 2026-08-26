@@ -6,9 +6,22 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
+import java.net.URL
 
 class AccountRefreshTest {
+    @Test
+    fun clientVersionHeaderMatchesBackendContract() {
+        val connection = URL("http://localhost").openConnection() as HttpURLConnection
+
+        setClientVersionHeader(connection)
+
+        assertEquals(BuildConfig.VERSION_NAME, connection.getRequestProperty("X-Sam-Client-Version"))
+        assertEquals(null, connection.getRequestProperty("X-Client-Version"))
+        assertEquals(null, connection.getRequestProperty("X-Client-Version-Code"))
+    }
+
     @Test
     fun periodicRefreshRunsImmediatelyAndThenEveryMinute() = runBlocking {
         var refreshes = 0

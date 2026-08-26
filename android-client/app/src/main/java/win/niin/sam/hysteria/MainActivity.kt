@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (TunnelRuntime.status == TunnelStatus.CONNECTED) TunnelService.refresh(this)
         accountRefreshJob?.cancel()
         accountRefreshJob = lifecycleScope.launch {
             try {

@@ -192,7 +192,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
                     }, "vpn-switch").start()
                 }
             }
-            ACTION_REFRESH -> refreshAfterNetworkChange()
+            ACTION_REFRESH -> serviceScope.launch { refreshAccountProfile() }
             else -> Thread({
                 synchronized(lifecycleLock) {
                     if (commandServer == null && !stopping) {
@@ -317,40 +317,42 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun startAccountRefreshLoop() {
         accountRefreshJob?.cancel()
         accountRefreshJob = serviceScope.launch {
-            try {
-                runPeriodicAccountRefresh(
-                    initialDelayMillis = ACCOUNT_REFRESH_INTERVAL_MILLIS,
-                ) {
-                    if (
-                        !connected || stopping ||
-                        !profileRefreshRunning.compareAndSet(false, true)
-                    ) return@runPeriodicAccountRefresh
-                    try {
-                        val refreshed = AccountProfileRefresher.refresh(
-                            SessionStore(this@TunnelService),
-                        ) ?: return@runPeriodicAccountRefresh
-                        synchronized(lifecycleLock) {
-                            if (!connected || stopping) return@synchronized
-                            val denied = sessionAccessError(refreshed.session)
-                            if (denied != null) {
-                                stopTunnelLocked(denied)
-                            } else if (refreshed.changed) {
-                                TunnelRuntime.update(
-                                    TunnelStatus.CONNECTED,
-                                    activeNodeId = refreshed.session.connection.nodeId,
-                                    sessionChanged = true,
-                                )
-                            }
-                        }
-                    } finally {
-                        profileRefreshRunning.set(false)
-                    }
-                }
-            } catch (error: UpdateRequiredException) {
-                synchronized(lifecycleLock) {
-                    if (connected && !stopping) stopTunnelLocked(error.message)
+            runPeriodicAccountRefresh(
+                initialDelayMillis = ACCOUNT_REFRESH_INTERVAL_MILLIS,
+            ) {
+                refreshAccountProfile()
+            }
+        }
+    }
+
+    private suspend fun refreshAccountProfile() {
+        if (
+            !connected || stopping ||
+            !profileRefreshRunning.compareAndSet(false, true)
+        ) return
+        try {
+            val refreshed = AccountProfileRefresher.refresh(
+                SessionStore(this@TunnelService),
+            ) ?: return
+            synchronized(lifecycleLock) {
+                if (!connected || stopping) return@synchronized
+                val denied = sessionAccessError(refreshed.session)
+                if (denied != null) {
+                    stopTunnelLocked(denied)
+                } else if (refreshed.changed) {
+                    TunnelRuntime.update(
+                        TunnelStatus.CONNECTED,
+                        activeNodeId = refreshed.session.connection.nodeId,
+                        sessionChanged = true,
+                    )
                 }
             }
+        } catch (error: UpdateRequiredException) {
+            synchronized(lifecycleLock) {
+                if (connected && !stopping) stopTunnelLocked(error.message)
+            }
+        } finally {
+            profileRefreshRunning.set(false)
         }
     }
 

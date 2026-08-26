@@ -781,8 +781,7 @@ internal object ControlApi {
             connection.connectTimeout = 10_000
             connection.readTimeout = 10_000
             connection.setRequestProperty("Accept", "application/json")
-            connection.setRequestProperty("X-Client-Version", BuildConfig.VERSION_NAME)
-            connection.setRequestProperty("X-Client-Version-Code", BuildConfig.VERSION_CODE.toString())
+            setClientVersionHeader(connection)
             if (bearer != null) connection.setRequestProperty("Authorization", "Bearer $bearer")
             if (body != null) {
                 connection.doOutput = true
@@ -809,6 +808,10 @@ internal object ControlApi {
             connection.disconnect()
         }
     }
+}
+
+internal fun setClientVersionHeader(connection: HttpURLConnection) {
+    connection.setRequestProperty("X-Sam-Client-Version", BuildConfig.VERSION_NAME)
 }
 
 internal fun controlApiFailure(responseCode: Int, errorCode: String?): IOException = when {
