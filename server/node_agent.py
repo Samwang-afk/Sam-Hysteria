@@ -78,6 +78,11 @@ CREATE TABLE IF NOT EXISTS traffic_baseline (
   tx INTEGER NOT NULL CHECK (tx >= 0),
   rx INTEGER NOT NULL CHECK (rx >= 0)
 );
+CREATE TABLE IF NOT EXISTS activation_usage (
+  device_id TEXT PRIMARY KEY,
+  tx INTEGER NOT NULL CHECK (tx >= 0),
+  rx INTEGER NOT NULL CHECK (rx >= 0)
+);
 CREATE TABLE IF NOT EXISTS domain_buckets (
   bucket_start INTEGER NOT NULL,
   device_id TEXT NOT NULL,
@@ -1107,14 +1112,22 @@ class NodeAgent:
             handoff = json.loads(raw)
             if (
                 not isinstance(handoff, dict)
-                or set(handoff) != {"sequence", "traffic"}
+                or set(handoff) != {"sequence", "traffic", "usage"}
                 or not bounded_int(handoff["sequence"], 0, (1 << 63) - 1)
             ):
                 raise AgentError("invalid handoff checkpoint")
             traffic = self.validate_traffic(handoff["traffic"])
+            usage = self.validate_traffic(handoff["usage"])
+            if (
+                set(traffic) != set(handoff["traffic"])
+                or set(usage) != set(handoff["usage"])
+            ):
+                raise AgentError("invalid handoff checkpoint")
         except (OSError, TypeError, json.JSONDecodeError):
             raise AgentError("invalid handoff checkpoint") from None
-        return {"sequence": handoff["sequence"], "traffic": traffic}
+        return {
+            "sequence": handoff["sequence"], "traffic": traffic, "usage": usage,
+        }
 
     def validate_activation_seed(self, document):
         if (
@@ -1171,6 +1184,7 @@ class NodeAgent:
                 ):
                     raise AgentError("activation baseline does not match auth cache")
                 db.execute("DELETE FROM traffic_baseline")
+                db.execute("DELETE FROM activation_usage")
                 db.executemany(
                     "INSERT INTO traffic_baseline (device_id, tx, rx) VALUES (?, ?, ?)",
                     (
@@ -1214,6 +1228,28 @@ class NodeAgent:
                 ).fetchone():
                     raise AgentError("handoff event is not acknowledged")
                 delete_meta(db, HANDOFF_TRAFFIC_META)
+                db.commit()
+                return True
+            except Exception:
+                db.rollback()
+                raise
+
+    @mode_locked
+    def cancel_handoff(self):
+        with closing(db_connect(self.cfg["db"])) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                mode = meta_value(db, "mode")
+                handoff = self.persisted_handoff(db)
+                if handoff is None:
+                    if mode != "active":
+                        raise AgentError("handoff checkpoint is missing")
+                    db.commit()
+                    return False
+                if mode != "shadow":
+                    raise AgentError("Agent is not shadow")
+                delete_meta(db, HANDOFF_TRAFFIC_META)
+                set_meta(db, "mode", "active")
                 db.commit()
                 return True
             except Exception:
@@ -1297,6 +1333,22 @@ class NodeAgent:
             "DELETE FROM traffic_baseline WHERE device_id = ?", missing
         )
         ensure_reportable_traffic(delta)
+        for device_id, counters in delta.items():
+            previous = db.execute(
+                "SELECT tx, rx FROM activation_usage WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+            tx = counters["tx"] + (0 if previous is None else previous["tx"])
+            rx = counters["rx"] + (0 if previous is None else previous["rx"])
+            if not all(bounded_int(value, 0, (1 << 63) - 1) for value in (tx, rx)):
+                raise OSError("activation usage is too large")
+            db.execute(
+                """INSERT INTO activation_usage (device_id, tx, rx)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(device_id) DO UPDATE SET
+                       tx = excluded.tx, rx = excluded.rx""",
+                (device_id, tx, rx),
+            )
         sequence = enqueue(
             db,
             "/internal/v1/traffic",
@@ -1345,7 +1397,15 @@ class NodeAgent:
                 traffic, sequence = self.queue_traffic_sample(
                     db, traffic, online, timestamp
                 )
-                handoff = {"sequence": sequence, "traffic": traffic}
+                usage = {
+                    row["device_id"]: {"tx": row["tx"], "rx": row["rx"]}
+                    for row in db.execute(
+                        "SELECT device_id, tx, rx FROM activation_usage"
+                    )
+                }
+                handoff = {
+                    "sequence": sequence, "traffic": traffic, "usage": usage,
+                }
                 set_meta(
                     db,
                     HANDOFF_TRAFFIC_META,
@@ -1582,6 +1642,28 @@ class NodeAgent:
                 if meta_value(db, "mode") != "shadow":
                     raise AgentError("Agent is not shadow")
                 self.require_activation_seed(db, timestamp, require_fresh)
+                probe = meta_value(db, "probe_device_id")
+                known = {
+                    row["device_id"]
+                    for row in db.execute("SELECT device_id FROM auth_cache")
+                }
+                current = {
+                    device_id: counters
+                    for device_id, counters in traffic.items()
+                    if device_id in known and device_id != probe
+                }
+                seeded = {
+                    row["device_id"]: {"tx": row["tx"], "rx": row["rx"]}
+                    for row in db.execute(
+                        "SELECT device_id, tx, rx FROM traffic_baseline"
+                    )
+                }
+                if set(current) != set(seeded) or any(
+                    current[device_id][name] < counters[name]
+                    for device_id, counters in seeded.items()
+                    for name in ("tx", "rx")
+                ):
+                    raise AgentError("traffic counters changed since activation seed")
                 self.queue_traffic_sample(db, traffic, {}, timestamp)
                 delete_meta(db, "last_domain_sample_at")
                 delete_meta(db, ACTIVATION_BASELINE_SOURCE_META)
@@ -1633,10 +1715,12 @@ class NodeAgent:
                 raise AgentError("invalid activation baseline source digest")
             handoff = self.persisted_handoff(db)
             handoff_traffic = None
+            handoff_usage = None
             handoff_sequence = None
             handoff_pending = None
             if handoff is not None:
                 handoff_traffic = handoff["traffic"]
+                handoff_usage = handoff["usage"]
                 handoff_sequence = handoff["sequence"]
                 handoff_pending = db.execute(
                     "SELECT 1 FROM events WHERE sequence = ?",
@@ -1653,6 +1737,7 @@ class NodeAgent:
             "migration_source_sha256": source_digest,
             "activation_baseline_source_sha256": activation_source,
             "handoff_traffic": handoff_traffic,
+            "handoff_usage": handoff_usage,
             "handoff_sequence": handoff_sequence,
             "handoff_pending": handoff_pending,
         }
@@ -2055,11 +2140,28 @@ def self_test():
             except AgentError:
                 pass
             assert agent.seed_activation_baseline(
-                {"source_sha256": migration_digest, "traffic": {}}
-            ) == {}
+                {
+                    "source_sha256": migration_digest,
+                    "traffic": {device: {"tx": 100, "rx": 200}},
+                }
+            ) == {device: {"tx": 100, "rx": 200}}
             assert agent.status()["activation_baseline_source_sha256"] == (
                 migration_digest
             )
+            state["traffic"][blocked_device] = {"tx": 1, "rx": 1}
+            try:
+                agent.activate()
+                raise AssertionError("activation accepted a device missing from seed")
+            except AgentError:
+                pass
+            del state["traffic"][blocked_device]
+            state["traffic"][device] = {"tx": 99, "rx": 200}
+            try:
+                agent.activate()
+                raise AssertionError("activation accepted regressed traffic counters")
+            except AgentError:
+                pass
+            state["traffic"][device] = {"tx": 100, "rx": 200}
             agent.activate()
             assert agent.mode() == "active"
             assert agent.status()["activation_baseline_source_sha256"] is None
@@ -2069,7 +2171,7 @@ def self_test():
                 )] == [device]
             cutover_event = agent.current_event()
             cutover_payload = json.loads(cutover_event["body"])
-            assert cutover_payload["traffic"] == {device: {"tx": 100, "rx": 200}}
+            assert cutover_payload["traffic"] == {}
             assert cutover_payload["online"] == {}
             traffic_blocks.clear()
             assert agent.send_once()
@@ -2350,7 +2452,7 @@ def self_test():
                 ))
                 before_events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             state["traffic"] = {
-                device: {"tx": MAX_TRAFFIC_EVENT_BYTES + 1, "rx": 0}
+                device: {"tx": MAX_TRAFFIC_EVENT_BYTES + 8, "rx": 9}
             }
             try:
                 restarted.activate(require_fresh=False)
@@ -2374,7 +2476,7 @@ def self_test():
                 set_meta(db, "last_sync_at", now_ts())
             restarted.seed_activation_baseline({
                 "source_sha256": migration_digest,
-                "traffic": {},
+                "traffic": {device: {"tx": 11, "rx": 12}},
             })
             assert restarted.activate(require_fresh=False)
             with closing(db_connect(config["db"])) as db:
@@ -2383,8 +2485,12 @@ def self_test():
                     (device,),
                 ).fetchone()
                 assert tuple(baseline) == (11, 12)
+            assert json.loads(restarted.current_event()["body"])["traffic"] == {}
+            assert restarted.send_once()
+            state["traffic"] = {device: {"tx": 5, "rx": 6}}
+            restarted.collect_traffic_once()
             assert json.loads(restarted.current_event()["body"])["traffic"] == {
-                device: {"tx": 11, "rx": 12}
+                device: {"tx": 5, "rx": 6}
             }
             assert restarted.send_once()
             state["traffic"] = {device: {"tx": 41, "rx": 52}}
@@ -2394,7 +2500,9 @@ def self_test():
             assert handoff == {
                 "sequence": checkpoint_event["sequence"],
                 "traffic": {device: {"tx": 41, "rx": 52}},
+                "usage": {device: {"tx": 41, "rx": 52}},
             }
+            assert NodeAgent(config).checkpoint_handoff(checkpoint_time + 1) == handoff
             checkpoint_hits = len(state["hits"])
             with closing(db_connect(config["db"])) as db:
                 checkpoint_events = db.execute(
@@ -2407,7 +2515,7 @@ def self_test():
                     checkpoint_events
                 )
             assert json.loads(checkpoint_event["body"])["traffic"] == {
-                device: {"tx": 30, "rx": 40}
+                device: {"tx": 36, "rx": 46}
             }
             assert state["traffic"] == {device: {"tx": 41, "rx": 52}}
             assert restarted.mode() == "shadow"
@@ -2421,6 +2529,9 @@ def self_test():
             assert handoff_status["handoff_traffic"] == {
                 device: {"tx": 41, "rx": 52}
             }
+            assert handoff_status["handoff_usage"] == {
+                device: {"tx": 41, "rx": 52}
+            }
             assert handoff_status["handoff_sequence"] == checkpoint_event["sequence"]
             assert handoff_status["handoff_pending"] is True
             try:
@@ -2428,16 +2539,24 @@ def self_test():
                 raise AssertionError("pending handoff checkpoint was cleared")
             except AgentError:
                 pass
+            assert restarted.cancel_handoff()
+            assert restarted.cancel_handoff() is False
+            assert restarted.mode() == "active"
+            assert restarted.current_event()["sequence"] == checkpoint_event["sequence"]
+            with closing(db_connect(config["db"])) as db:
+                usage = db.execute(
+                    "SELECT tx, rx FROM activation_usage WHERE device_id = ?",
+                    (device,),
+                ).fetchone()
+                assert tuple(usage) == (41, 52)
             assert restarted.send_once()
             handoff_status = restarted.status()
-            assert handoff_status["handoff_sequence"] == checkpoint_event["sequence"]
-            assert handoff_status["handoff_pending"] is False
+            assert handoff_status["handoff_sequence"] is None
+            assert handoff_status["handoff_usage"] is None
             state["traffic"] = {device: {"tx": 43, "rx": 55}}
             stats_hits = len(state["hits"])
-            assert restarted.collect_traffic_once(checkpoint_time + 1) is False
-            assert len(state["hits"]) == stats_hits
-            assert restarted.resume_active()
             assert restarted.collect_traffic_once(checkpoint_time + 1)
+            assert len(state["hits"]) > stats_hits
             assert json.loads(restarted.current_event()["body"])["traffic"] == {
                 device: {"tx": 2, "rx": 3}
             }
@@ -2447,6 +2566,9 @@ def self_test():
             second_handoff = restarted.checkpoint_handoff(checkpoint_time + 2)
             second_sequence = second_handoff["sequence"]
             assert second_handoff["traffic"] == {
+                device: {"tx": 44, "rx": 57}
+            }
+            assert second_handoff["usage"] == {
                 device: {"tx": 44, "rx": 57}
             }
             assert json.loads(restarted.current_event()["body"])["traffic"] == {
@@ -2482,6 +2604,7 @@ def self_test():
             assert restarted.clear_handoff(second_sequence) is False
             handoff_status = restarted.status()
             assert handoff_status["handoff_traffic"] is None
+            assert handoff_status["handoff_usage"] is None
             assert handoff_status["handoff_sequence"] is None
             assert handoff_status["handoff_pending"] is None
 
@@ -2545,6 +2668,8 @@ def self_test():
             assert build_parser().parse_args(["flush-events"]).command == (
                 "flush-events"
             )
+            parsed_cancel = build_parser().parse_args(["cancel-handoff"])
+            assert parsed_cancel.command == "cancel-handoff"
             parsed_clear = build_parser().parse_args(
                 ["clear-handoff", str(second_sequence)]
             )
@@ -2556,6 +2681,14 @@ def self_test():
             assert parsed_seed.command == "seed-activation-baseline"
             assert parsed_seed.path == seed_path
             restarted.shadow()
+            with closing(db_connect(config["db"])) as db:
+                db.execute("DROP TABLE activation_usage")
+            init_db(config["db"])
+            with closing(db_connect(config["db"])) as db:
+                assert db.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'activation_usage'"
+                ).fetchone()
         finally:
             auth_server.shutdown()
             auth_server.server_close()
@@ -2580,6 +2713,7 @@ def build_parser():
     sub.add_parser("flush-events")
     clear_handoff = sub.add_parser("clear-handoff")
     clear_handoff.add_argument("sequence", type=int)
+    sub.add_parser("cancel-handoff")
     sub.add_parser("recover-active")
     sub.add_parser("resume-active")
     sub.add_parser("shadow")
@@ -2621,6 +2755,11 @@ def main():
         if not agent.clear_handoff(args.sequence):
             raise SystemExit("No handoff checkpoint")
         print("cleared")
+    elif args.command == "cancel-handoff":
+        if agent.cancel_handoff():
+            print("active")
+        else:
+            print("already active")
     elif args.command == "recover-active":
         agent.activate(require_fresh=False)
         print("active")

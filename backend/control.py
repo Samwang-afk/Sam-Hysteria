@@ -2003,15 +2003,41 @@ def record_stats(db_path, traffic, online, timestamp=None, interval=60):
             raise
 
 
+def validate_legacy_counter_map(value):
+    if not isinstance(value, dict) or len(value) > 4096:
+        raise ValueError("invalid legacy Stats handoff counters")
+    cleaned = {}
+    for device_id, counters in value.items():
+        if (
+            not isinstance(device_id, str)
+            or not TOKEN_RE.fullmatch(device_id)
+            or not isinstance(counters, dict)
+            or set(counters) != {"tx", "rx"}
+            or any(
+                not bounded_int(counters[name], 0, (1 << 63) - 1)
+                for name in ("tx", "rx")
+            )
+        ):
+            raise ValueError("invalid legacy Stats handoff counters")
+        cleaned[device_id] = {"tx": counters["tx"], "rx": counters["rx"]}
+    return cleaned
+
+
 def record_legacy_stats_sample(
     db_path, traffic, online, handoff_token=None, handoff_traffic=None,
-    timestamp=None, interval=60,
+    timestamp=None, interval=60, handoff_usage=None,
 ):
     if handoff_token is None:
-        if handoff_traffic is not None:
-            raise ValueError("handoff traffic requires a token")
+        if handoff_traffic is not None or handoff_usage is not None:
+            raise ValueError("handoff counters require a token")
     elif not re.fullmatch(r"[0-9a-f]{32}", handoff_token):
         raise ValueError("invalid legacy Stats handoff token")
+    if handoff_usage is not None and handoff_traffic is None:
+        raise ValueError("handoff usage requires handoff traffic")
+    if handoff_traffic is not None:
+        handoff_traffic = validate_legacy_counter_map(handoff_traffic)
+    if handoff_usage is not None:
+        handoff_usage = validate_legacy_counter_map(handoff_usage)
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -2042,7 +2068,18 @@ def record_legacy_stats_sample(
                 handoff_token is not None
                 and meta_value(db, LEGACY_STATS_DISCARD_META) != handoff_token
             )
+            if pending_handoff and any(
+                device_id not in known
+                for device_id in set(handoff_traffic or {}) | set(handoff_usage or {})
+            ):
+                raise ValueError("legacy Stats handoff contains an unknown device")
             previous_traffic = handoff_traffic if pending_handoff else baseline
+            if pending_handoff and handoff_usage is not None:
+                billed = {
+                    device_id: {"tx": counters["tx"], "rx": counters["rx"]}
+                    for device_id, counters in handoff_usage.items()
+                    if counters["tx"] or counters["rx"]
+                }
             if previous_traffic is not None:
                 for device_id, counters in cleaned.items():
                     previous = previous_traffic.get(device_id)
@@ -2050,14 +2087,21 @@ def record_legacy_stats_sample(
                         counters["tx"] < previous["tx"]
                         or counters["rx"] < previous["rx"]
                     ):
-                        billed[device_id] = counters
+                        residual = counters
                     else:
-                        delta = {
+                        residual = {
                             "tx": counters["tx"] - previous["tx"],
                             "rx": counters["rx"] - previous["rx"],
                         }
-                        if delta["tx"] or delta["rx"]:
-                            billed[device_id] = delta
+                    if residual["tx"] or residual["rx"]:
+                        accumulated = billed.get(device_id, {"tx": 0, "rx": 0})
+                        combined = {
+                            "tx": accumulated["tx"] + residual["tx"],
+                            "rx": accumulated["rx"] + residual["rx"],
+                        }
+                        if any(value > (1 << 63) - 1 for value in combined.values()):
+                            raise ValueError("legacy Stats handoff usage is too large")
+                        billed[device_id] = combined
             blocked = _record_stats(
                 db, billed, {} if pending_handoff else online,
                 timestamp, interval,
@@ -2400,13 +2444,16 @@ def node_auth_snapshot(db, node_id, timestamp):
                 "probe": True,
             }
         )
-    return {
+    snapshot = {
         "full": True,
         "generated_at": timestamp,
         "config_version": node["config_version"],
-        "migration_source_sha256": migration_source_sha256(db),
         "devices": devices,
     }
+    source_digest = migration_source_sha256(db)
+    if source_digest is not None:
+        snapshot["migration_source_sha256"] = source_digest
+    return snapshot
 
 
 def validate_traffic_event(data, timestamp, probe_device_id):
@@ -2964,35 +3011,29 @@ def read_legacy_handoff_marker(path):
     except UnicodeError:
         raise ValueError("invalid legacy Stats handoff marker") from None
     if re.fullmatch(r"[0-9a-f]{32}", text):
-        return text, None
+        return text, None, None
     try:
         document = json.loads(text)
     except json.JSONDecodeError:
         raise ValueError("invalid legacy Stats handoff marker") from None
     if (
         not isinstance(document, dict)
-        or set(document) != {"token", "traffic"}
+        or set(document) not in (
+            {"token", "traffic"}, {"token", "traffic", "usage"}
+        )
         or not isinstance(document["token"], str)
         or not re.fullmatch(r"[0-9a-f]{32}", document["token"])
-        or not isinstance(document["traffic"], dict)
-        or len(document["traffic"]) > 4096
     ):
         raise ValueError("invalid legacy Stats handoff marker")
-    traffic = {}
-    for device_id, counters in document["traffic"].items():
-        if (
-            not isinstance(device_id, str)
-            or not TOKEN_RE.fullmatch(device_id)
-            or not isinstance(counters, dict)
-            or set(counters) != {"tx", "rx"}
-            or any(
-                not bounded_int(counters[name], 0, (1 << 63) - 1)
-                for name in ("tx", "rx")
-            )
-        ):
-            raise ValueError("invalid legacy Stats handoff marker")
-        traffic[device_id] = counters
-    return document["token"], traffic
+    try:
+        traffic = validate_legacy_counter_map(document["traffic"])
+        usage = (
+            validate_legacy_counter_map(document["usage"])
+            if "usage" in document else None
+        )
+    except ValueError:
+        raise ValueError("invalid legacy Stats handoff marker") from None
+    return document["token"], traffic, usage
 
 
 def stats_loop(cfg, stop_event):
@@ -3003,12 +3044,16 @@ def stats_loop(cfg, stop_event):
         try:
             handoff_token = None
             handoff_traffic = None
+            handoff_usage = None
             try:
-                candidate, candidate_traffic = read_legacy_handoff_marker(discard_path)
+                candidate, candidate_traffic, candidate_usage = (
+                    read_legacy_handoff_marker(discard_path)
+                )
                 with closing(db_connect(cfg["db"])) as db:
                     if meta_value(db, LEGACY_STATS_DISCARD_META) != candidate:
                         handoff_token = candidate
                         handoff_traffic = candidate_traffic
+                        handoff_usage = candidate_usage
             except FileNotFoundError:
                 pass
             online = fetch_json(cfg["stats_url"], "/online", secret)
@@ -3016,6 +3061,7 @@ def stats_loop(cfg, stop_event):
             if isinstance(traffic, dict) and isinstance(online, dict):
                 over_quota, _ = record_legacy_stats_sample(
                     cfg["db"], traffic, online, handoff_token, handoff_traffic,
+                    handoff_usage=handoff_usage,
                 )
                 if over_quota:
                     kick_clients(cfg["stats_url"], secret, over_quota)
@@ -6767,13 +6813,17 @@ def self_test():
                 ).fetchone()
                 return None if row is None else (row["tx"], row["rx"])
 
-        def write_handoff_marker(token, traffic=None):
+        def write_handoff_marker(token, traffic=None, usage=None):
             with open(discard_marker, "w", encoding="ascii") as marker:
                 if traffic is None:
+                    assert usage is None
                     marker.write(token + "\n")
                 else:
+                    document = {"token": token, "traffic": traffic}
+                    if usage is not None:
+                        document["usage"] = usage
                     json.dump(
-                        {"token": token, "traffic": traffic}, marker,
+                        document, marker,
                         separators=(",", ":"), sort_keys=True,
                     )
 
@@ -6816,9 +6866,19 @@ def self_test():
             "domain_device_0002": 1,
         })
         handoff_token = "a" * 32
+        handoff_usage = {
+            request["device_id"]: {"tx": 100, "rx": 200},
+            "domain_device_0002": {"tx": 30, "rx": 40},
+        }
         write_handoff_marker(
             handoff_token,
             {request["device_id"]: {"tx": 300, "rx": 600}},
+            handoff_usage,
+        )
+        assert read_legacy_handoff_marker(discard_marker) == (
+            handoff_token,
+            {request["device_id"]: {"tx": 300, "rx": 600}},
+            handoff_usage,
         )
         with closing(db_connect(db_path)) as db:
             db.execute(
@@ -6842,8 +6902,8 @@ def self_test():
         assert os.path.isfile(discard_marker)
         alice_after_residual = device_usage(request["device_id"])
         bob_after_residual = device_usage("domain_device_0002")
-        assert alice_after_residual == (alice_before[0] + 75, alice_before[1])
-        assert bob_after_residual == (bob_before[0] + 30, bob_before[1])
+        assert alice_after_residual == (alice_before[0] + 375, alice_before[1])
+        assert bob_after_residual == (bob_before[0] + 100, bob_before[1])
         assert stats_baseline(request["device_id"]) == (321, 654)
         assert stats_baseline("domain_device_0002") == (10, 20)
 
@@ -6853,6 +6913,7 @@ def self_test():
             stats_online_payload,
             handoff_token,
             {request["device_id"]: {"tx": 300, "rx": 600}},
+            handoff_usage=handoff_usage,
         )
         assert stale_blocked == []
         assert stale_baseline == stats_traffic_payload
@@ -6886,14 +6947,40 @@ def self_test():
                 request["device_id"]: {"tx": 500, "rx": 700},
                 "domain_device_0002": {"tx": 10, "rx": 20},
             },
+            {
+                request["device_id"]: {"tx": 40, "rx": 50},
+                "domain_device_0002": {"tx": 7, "rx": 8},
+            },
         )
         run_stats_once(4, reset_token)
         alice_after_reset = device_usage(request["device_id"])
+        bob_after_reset = device_usage("domain_device_0002")
         assert alice_after_reset == (
-            alice_after_consumed[0] + 975, alice_after_consumed[1]
+            alice_after_consumed[0] + 1065, alice_after_consumed[1]
+        )
+        assert bob_after_reset == (
+            bob_after_consumed[0] + 15, bob_after_consumed[1]
         )
         assert stats_baseline(request["device_id"]) == (321, 654)
         assert stats_baseline("domain_device_0002") == (10, 20)
+
+        unknown_token = "d" * 32
+        try:
+            record_legacy_stats_sample(
+                db_path,
+                stats_traffic_payload,
+                stats_online_payload,
+                unknown_token,
+                {},
+                handoff_usage={"unknown_handoff_01": {"tx": 1, "rx": 2}},
+            )
+            raise AssertionError("unknown handoff device was accepted")
+        except ValueError:
+            pass
+        with closing(db_connect(db_path)) as db:
+            assert meta_value(db, LEGACY_STATS_DISCARD_META) == reset_token
+        assert device_usage(request["device_id"]) == alice_after_reset
+        assert device_usage("domain_device_0002") == bob_after_reset
 
         legacy_token = "c" * 32
         stats_traffic_payload[request["device_id"]] = {"tx": 400, "rx": 700}
@@ -6927,7 +7014,15 @@ def self_test():
         assert stats_baseline(request["device_id"]) == (5, 7)
 
         with open(discard_marker, "w", encoding="ascii") as marker:
-            marker.write("invalid\n")
+            json.dump(
+                {
+                    "token": "e" * 32,
+                    "traffic": {},
+                    "usage": {},
+                    "unexpected": True,
+                },
+                marker,
+            )
         invalid_stop = threading.Event()
         invalid_thread = threading.Thread(target=stats_loop, args=(cfg, invalid_stop))
         invalid_thread.start()
@@ -8256,7 +8351,9 @@ def self_test():
             assert_signed(snapshot_response, snapshot_canonical, 1)
             snapshot = json.loads(snapshot_response[2])
             assert snapshot["full"] is True
-            assert snapshot["migration_source_sha256"] is None
+            assert set(snapshot) == {
+                "full", "generated_at", "config_version", "devices",
+            }
             assert any(
                 item["device_id"] == central_device_1
                 and item["credential_sha256"] == secret_hash(
