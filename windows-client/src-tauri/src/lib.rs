@@ -54,6 +54,7 @@ const ACCOUNT_AUTH_ERROR: &str = "账号验证失败，旧连接已保留";
 const CLIENT_UPDATE_MESSAGE: &str =
     "当前客户端版本过低，必须更新后才能继续。请打开 https://download.samutcheck.pro/ 下载最新版。";
 const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const UPDATE_REQUIRED_MARKER: &str = "client-update-required";
 #[cfg(target_os = "windows")]
 const CORE_HASH: &str = "a4476dd768168a77e249050066bb32774addefcc37da123978623e7b2819de28";
 #[cfg(target_os = "windows")]
@@ -388,9 +389,14 @@ impl Runtime {
         if runtime_dir.exists() && stale_error.is_none() {
             let _ = fs::remove_file(runtime_dir.join("config.json"));
         }
-        let (status, error) = match stale_error {
-            Some(error) => ("error".into(), error),
-            None => ("stopped".into(), String::new()),
+        let update_required = load_update_required_marker(&data_dir);
+        let (status, error) = if update_required {
+            ("error".into(), CLIENT_UPDATE_MESSAGE.into())
+        } else {
+            match stale_error {
+                Some(error) => ("error".into(), error),
+                None => ("stopped".into(), String::new()),
+            }
         };
         Ok(Self {
             data_dir,
@@ -408,7 +414,7 @@ impl Runtime {
             upload_bps: 0,
             last_traffic: Instant::now(),
             migration_error: String::new(),
-            update_required: false,
+            update_required,
         })
     }
 
@@ -695,6 +701,29 @@ fn store_settings(data_dir: &Path, settings: &Settings) -> Result<(), String> {
     )
 }
 
+fn load_update_required_marker_for_version(data_dir: &Path, current_version: &str) -> bool {
+    let path = data_dir.join(UPDATE_REQUIRED_MARKER);
+    match fs::read_to_string(&path) {
+        Ok(version) if version.trim() == current_version => true,
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn load_update_required_marker(data_dir: &Path) -> bool {
+    load_update_required_marker_for_version(data_dir, env!("CARGO_PKG_VERSION"))
+}
+
+fn store_update_required_marker(data_dir: &Path) -> Result<(), String> {
+    atomic_private_write(
+        &data_dir.join(UPDATE_REQUIRED_MARKER),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+    )
+}
+
 fn persist_session_settings(
     data_dir: &Path,
     old_session: Option<&Session>,
@@ -799,56 +828,84 @@ fn upgrade_request(auth: &str, device_id: &str) -> Result<V2Payload, AccountApiE
     )
 }
 
+fn versioned_authenticated_request(
+    request: reqwest::blocking::RequestBuilder,
+    token: &str,
+) -> reqwest::blocking::RequestBuilder {
+    request
+        .bearer_auth(token)
+        .header("X-Sam-Platform", PLATFORM)
+        .header("X-Sam-Client-Version", env!("CARGO_PKG_VERSION"))
+}
+
 fn v2_profile_request(token: &str) -> Result<V2Payload, AccountApiError> {
-    v2_response(
-        api_client()?
-            .get(format!("{ACCOUNT_API}/api/v2/profile"))
-            .bearer_auth(token)
-            .header("X-Sam-Platform", PLATFORM)
-            .header("X-Sam-Client-Version", env!("CARGO_PKG_VERSION")),
+    v2_response(versioned_authenticated_request(
+        api_client()?.get(format!("{ACCOUNT_API}/api/v2/profile")),
+        token,
+    ))
+}
+
+fn nodes_request_at(base_url: &str, token: &str) -> Result<Vec<NodeEntry>, AccountApiError> {
+    let response = versioned_authenticated_request(
+        api_client()?.get(format!("{base_url}/api/v2/nodes")),
+        token,
     )
-}
-
-fn nodes_request(token: &str) -> Result<Vec<NodeEntry>, String> {
-    Ok(api_client()?
-        .get(format!("{ACCOUNT_API}/api/v2/nodes"))
-        .bearer_auth(token)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|_| "线路目录暂时不可用".to_string())?
+    .send()
+    .map_err(|_| AccountApiError::Other("线路目录暂时不可用".into()))?;
+    require_supported(response)?
+        .error_for_status()
+        .map_err(|_| AccountApiError::Other("线路目录暂时不可用".into()))?
         .json::<NodeDirectoryPayload>()
-        .map_err(|_| "线路目录响应无效".to_string())?
-        .nodes)
+        .map(|payload| payload.nodes)
+        .map_err(|_| AccountApiError::Other("线路目录响应无效".into()))
 }
 
-fn node_config_request(token: &str, requested: &str) -> Result<RemoteConnection, String> {
-    let response = api_client()?
-        .post(format!("{ACCOUNT_API}/api/v2/nodes/config"))
-        .bearer_auth(token)
-        .json(&json!({"node_id": requested}))
-        .send()
-        .map_err(|error| {
-            if error.is_timeout() {
-                "线路配置请求超时，旧线路已保留".to_string()
-            } else {
-                "线路配置暂时不可用，旧线路已保留".to_string()
-            }
-        })?;
+fn nodes_request(token: &str) -> Result<Vec<NodeEntry>, AccountApiError> {
+    nodes_request_at(ACCOUNT_API, token)
+}
+
+fn node_config_request_at(
+    base_url: &str,
+    token: &str,
+    requested: &str,
+) -> Result<RemoteConnection, AccountApiError> {
+    let response = versioned_authenticated_request(
+        api_client()?.post(format!("{base_url}/api/v2/nodes/config")),
+        token,
+    )
+    .json(&json!({"node_id": requested}))
+    .send()
+    .map_err(|error| {
+        AccountApiError::Other(if error.is_timeout() {
+            "线路配置请求超时，旧线路已保留".into()
+        } else {
+            "线路配置暂时不可用，旧线路已保留".into()
+        })
+    })?;
+    let response = require_supported(response)?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ACCOUNT_AUTH_ERROR.into());
+        return Err(AccountApiError::Other(ACCOUNT_AUTH_ERROR.into()));
     }
     if response.status() == reqwest::StatusCode::CONFLICT {
-        return Err("该线路当前不可用，旧线路已保留".into());
+        return Err(AccountApiError::Other(
+            "该线路当前不可用，旧线路已保留".into(),
+        ));
     }
     let payload = response
         .error_for_status()
-        .map_err(|_| "线路配置暂时不可用，旧线路已保留".to_string())?
+        .map_err(|_| AccountApiError::Other("线路配置暂时不可用，旧线路已保留".into()))?
         .json::<NodeConfigPayload>()
-        .map_err(|_| "线路配置响应无效，旧线路已保留".to_string())?;
+        .map_err(|_| AccountApiError::Other("线路配置响应无效，旧线路已保留".into()))?;
     if payload.connection.node_id != requested {
-        return Err("线路配置与请求不匹配，旧线路已保留".into());
+        return Err(AccountApiError::Other(
+            "线路配置与请求不匹配，旧线路已保留".into(),
+        ));
     }
     Ok(payload.connection)
+}
+
+fn node_config_request(token: &str, requested: &str) -> Result<RemoteConnection, AccountApiError> {
+    node_config_request_at(ACCOUNT_API, token, requested)
 }
 
 fn login_request(
@@ -1109,7 +1166,7 @@ fn refresh_candidate(
         .ok_or_else(|| AccountApiError::Other("账号会话缺失，旧连接已保留".into()))?
         .token
         .clone();
-    let remote = node_config_request(&token, selected_node_id).map_err(AccountApiError::Other)?;
+    let remote = node_config_request(&token, selected_node_id)?;
     merge_node_connection(&candidate, selected_node_id, remote, known)
         .map_err(AccountApiError::Other)
 }
@@ -1118,18 +1175,19 @@ fn resolve_selected_connection(
     candidate: Session,
     selected_node_id: &str,
     known: &BTreeMap<String, KnownNodeConfig>,
-) -> Result<Session, String> {
+) -> Result<Session, AccountApiError> {
     if selected_node_id.is_empty() || session_error(&candidate).is_some() {
         return Ok(candidate);
     }
     let token = candidate
         .account_session
         .as_ref()
-        .ok_or("账号会话缺失，旧连接已保留")?
+        .ok_or_else(|| AccountApiError::Other("账号会话缺失，旧连接已保留".into()))?
         .token
         .clone();
     let remote = node_config_request(&token, selected_node_id)?;
     merge_node_connection(&candidate, selected_node_id, remote, known)
+        .map_err(AccountApiError::Other)
 }
 
 fn should_retry_upgrade(session: &Session, error: &AccountApiError) -> bool {
@@ -1968,6 +2026,60 @@ fn cleanup_stale_proxy(data_dir: &Path) -> Result<(), String> {
     proxy.remove_owner()
 }
 
+#[cfg(target_os = "windows")]
+fn terminate_spawned_child(child: &mut Child) -> Result<(), String> {
+    if child
+        .try_wait()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(());
+    }
+    child.kill().map_err(|error| error.to_string())?;
+    child.wait().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn setup_spawned_child<T>(
+    child: &mut Child,
+    setup: impl FnOnce(&Child) -> Result<T, String>,
+) -> Result<T, String> {
+    match setup(child) {
+        Ok(value) => Ok(value),
+        Err(error) => match terminate_spawned_child(child) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(format!(
+                "{error}；清理未受管 VPN Core 失败：{cleanup_error}"
+            )),
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn create_kill_on_close_job(child: &Child) -> Result<HANDLE, String> {
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()).map_err(|error| error.to_string())? };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let result = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            std::mem::size_of_val(&info) as u32,
+        )
+        .and_then(|_| AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())))
+        .map_err(|error| error.to_string())
+    };
+    if let Err(error) = result {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return Err(error);
+    }
+    Ok(job)
+}
+
 fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     let checked = Command::new(binary)
         .args(["check", "-c"])
@@ -1993,23 +2105,7 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     {
-        let job =
-            unsafe { CreateJobObjectW(None, PCWSTR::null()).map_err(|error| error.to_string())? };
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as _,
-                std::mem::size_of_val(&info) as u32,
-            )
-            .and_then(|_| AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())))
-            .map_err(|error| {
-                let _ = CloseHandle(job);
-                error.to_string()
-            })?;
-        }
+        let job = setup_spawned_child(&mut child, create_kill_on_close_job)?;
         let mut stderr = child.stderr.take().ok_or("无法读取 VPN Core 日志")?;
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(CORE_STDERR_LIMIT)));
         let reader_tail = stderr_tail.clone();
@@ -2196,6 +2292,7 @@ fn ensure_client_supported(runtime: &Runtime) -> Result<(), String> {
 fn mark_update_required_serialized(app: &AppHandle) -> String {
     let _ = stop_running_core(app);
     if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+        let _ = store_update_required_marker(&runtime.data_dir);
         runtime.update_required = true;
         runtime.status = "error".into();
         runtime.error = CLIENT_UPDATE_MESSAGE.into();
@@ -2217,6 +2314,20 @@ fn account_api_serialized<T>(
     }
 }
 
+fn account_api_concurrent<T>(
+    app: &AppHandle,
+    result: Result<T, AccountApiError>,
+) -> Result<T, String> {
+    match result {
+        Err(AccountApiError::UpdateRequired) => {
+            let lifecycle = app.state::<LifecycleGate>();
+            let _guard = lifecycle.0.lock().map_err(|_| "lifecycle lock failed")?;
+            Err(mark_update_required_serialized(app))
+        }
+        other => account_api_serialized(app, other),
+    }
+}
+
 fn same_session(current: Option<&Session>, expected: Option<&Session>) -> bool {
     match (current, expected) {
         (None, None) => true,
@@ -2227,10 +2338,10 @@ fn same_session(current: Option<&Session>, expected: Option<&Session>) -> bool {
 
 fn profile_candidate(
     current: &Session,
-    expected_session: &AccountSession,
+    expected_session: &Session,
     response: V2Payload,
 ) -> Option<Session> {
-    if current.account_session.as_ref() != Some(expected_session) {
+    if current != expected_session {
         return None;
     }
     let mut candidate = current.clone();
@@ -2240,12 +2351,12 @@ fn profile_candidate(
     Some(candidate)
 }
 
-fn commit_quiet_profile(app: &AppHandle, expected_session: &AccountSession, response: V2Payload) {
+fn commit_quiet_profile(app: &AppHandle, expected_session: &Session, response: V2Payload) {
     let lifecycle = app.state::<LifecycleGate>();
     let Ok(_lifecycle_guard) = lifecycle.0.try_lock() else {
         return;
     };
-    let error = {
+    let denied = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let Ok(mut runtime) = runtime_state.lock() else {
             return;
@@ -2262,18 +2373,17 @@ fn commit_quiet_profile(app: &AppHandle, expected_session: &AccountSession, resp
         if store_session(&runtime.data_dir, &candidate).is_err() {
             return;
         }
-        let error = session_error(&candidate).map(str::to_owned);
+        let denied = session_error(&candidate).map(|error| (error.to_owned(), candidate.clone()));
         runtime.session = Some(candidate);
-        error
+        denied
     };
-    if let Some(error) = error {
+    if let Some((error, committed_session)) = denied {
         let _ = stop_running_core(app);
         if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
             if runtime
                 .session
                 .as_ref()
-                .and_then(|session| session.account_session.as_ref())
-                == Some(expected_session)
+                .is_some_and(|session| session == &committed_session)
             {
                 runtime.status = "error".into();
                 runtime.error = error;
@@ -2300,12 +2410,17 @@ fn refresh_profile_quiet(app: &AppHandle) {
         let Some(session) = runtime.session.as_ref() else {
             return;
         };
-        let Some(account_session) = session.account_session.as_ref() else {
+        if session.account_session.is_none() {
             return;
-        };
-        account_session.clone()
+        }
+        session.clone()
     };
-    match v2_profile_request(&expected_session.token) {
+    let token = &expected_session
+        .account_session
+        .as_ref()
+        .expect("account session checked above")
+        .token;
+    match v2_profile_request(token) {
         Ok(response) => commit_quiet_profile(app, &expected_session, response),
         Err(AccountApiError::UpdateRequired) => {
             let lifecycle = app.state::<LifecycleGate>();
@@ -2794,7 +2909,7 @@ fn select_node_serialized(app: &AppHandle, requested: &str) -> Result<ClientStat
         .ok_or("请先完成账号升级")?
         .token
         .clone();
-    let remote = node_config_request(&token, requested)?;
+    let remote = account_api_serialized(app, node_config_request(&token, requested))?;
     let candidate =
         merge_node_connection(&current, requested, remote, &settings.known_node_configs)?;
     let mut new_settings = settings.clone();
@@ -2895,10 +3010,13 @@ fn login_account(
         &settings.selected_node_id,
         &settings.known_node_configs,
     )?;
-    let candidate = resolve_selected_connection(
-        candidate,
-        &settings.selected_node_id,
-        &settings.known_node_configs,
+    let candidate = account_api_serialized(
+        &app,
+        resolve_selected_connection(
+            candidate,
+            &settings.selected_node_id,
+            &settings.known_node_configs,
+        ),
     )?;
     if let Some(error) = session_error(&candidate) {
         return Err(error.into());
@@ -2938,10 +3056,13 @@ fn claim_account(password: String, app: AppHandle) -> Result<ClientState, String
         &settings.selected_node_id,
         &settings.known_node_configs,
     )?;
-    let candidate = resolve_selected_connection(
-        candidate,
-        &settings.selected_node_id,
-        &settings.known_node_configs,
+    let candidate = account_api_serialized(
+        &app,
+        resolve_selected_connection(
+            candidate,
+            &settings.selected_node_id,
+            &settings.known_node_configs,
+        ),
     )?;
     let mut new_settings = settings.clone();
     remember_node(&mut new_settings, &candidate.connection);
@@ -2996,10 +3117,13 @@ fn claim_migration(
         &settings.selected_node_id,
         &settings.known_node_configs,
     )?;
-    let candidate = resolve_selected_connection(
-        candidate,
-        &settings.selected_node_id,
-        &settings.known_node_configs,
+    let candidate = account_api_serialized(
+        &app,
+        resolve_selected_connection(
+            candidate,
+            &settings.selected_node_id,
+            &settings.known_node_configs,
+        ),
     )?;
     let mut new_settings = settings.clone();
     remember_node(&mut new_settings, &candidate.connection);
@@ -3023,7 +3147,7 @@ async fn list_nodes(app: AppHandle) -> Result<Vec<NodeEntry>, String> {
                 .map(|session| session.token.clone())
                 .ok_or("请先完成账号升级")?
         };
-        nodes_request(&token)
+        account_api_concurrent(&app, nodes_request(&token))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -3309,6 +3433,28 @@ mod tests {
             server: server.into(),
             sni: sni.into(),
         }
+    }
+
+    fn update_required_server(request_count: usize) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::with_capacity(request_count);
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let count = stream.read(&mut buffer).unwrap();
+                requests.push(String::from_utf8_lossy(&buffer[..count]).into_owned());
+                let body = r#"{"error":"client_update_required","minimum_version":"0.2.4"}"#;
+                let response = format!(
+                    "HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            requests
+        });
+        (format!("http://{address}"), server)
     }
 
     #[test]
@@ -3599,6 +3745,58 @@ mod tests {
         assert_eq!(legacy.connection.auth, "still-present");
     }
 
+    #[test]
+    fn node_endpoints_send_version_and_preserve_update_required() {
+        let (base_url, server) = update_required_server(2);
+        assert!(matches!(
+            nodes_request_at(&base_url, "token"),
+            Err(AccountApiError::UpdateRequired)
+        ));
+        assert!(matches!(
+            node_config_request_at(&base_url, "token", "hk-prem"),
+            Err(AccountApiError::UpdateRequired)
+        ));
+        for request in server.join().unwrap() {
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains(&format!(
+                "x-sam-client-version: {}",
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+    }
+
+    #[test]
+    fn update_required_marker_survives_same_build_and_clears_for_new_build() {
+        let root =
+            std::env::temp_dir().join(format!("sam-update-marker-{}", random_hex(8).unwrap()));
+        fs::create_dir(&root).unwrap();
+        store_update_required_marker(&root).unwrap();
+        assert!(load_update_required_marker_for_version(
+            &root,
+            env!("CARGO_PKG_VERSION")
+        ));
+        assert!(root.join(UPDATE_REQUIRED_MARKER).exists());
+        assert!(!load_update_required_marker_for_version(&root, "0.2.4"));
+        assert!(!root.join(UPDATE_REQUIRED_MARKER).exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn failed_job_setup_reaps_spawned_child() {
+        let mut child = Command::new("ping.exe")
+            .args(["-t", "127.0.0.1"])
+            .creation_flags(0x08000000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let result: Result<(), String> =
+            setup_spawned_child(&mut child, |_| Err("forced job failure".into()));
+        assert_eq!(result, Err("forced job failure".into()));
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn session_replacement_is_atomic_and_save_failure_keeps_old() {
@@ -3653,7 +3851,7 @@ mod tests {
     #[test]
     fn quiet_profile_updates_only_account_subscription_and_access() {
         let current = versioned_session("device-auth", "my-prem", 10);
-        let expected = current.account_session.clone().unwrap();
+        let expected = current.clone();
         let response: V2Payload = serde_json::from_value(json!({
             "account": {"display_name": "updated #0001"},
             "subscription": {"used_bytes": 22, "quota_bytes": 99, "period_start": "new-a", "period_end": "new-b"},
@@ -3670,9 +3868,18 @@ mod tests {
         assert!(candidate.connection == current.connection);
         assert!(candidate.account_session == current.account_session);
         assert!(candidate.migration == current.migration);
+    }
 
-        let mut stale = expected;
-        stale.token = "stale-token".into();
+    #[test]
+    fn stale_same_token_profile_snapshot_is_rejected() {
+        let current = versioned_session("device-auth", "my-prem", 10);
+        let expected = current.clone();
+        let mut newer = current.clone();
+        newer.subscription.used_bytes = 23;
+        newer.access = Access {
+            allowed: false,
+            reason: Some("disabled".into()),
+        };
         let response: V2Payload = serde_json::from_value(json!({
             "account": {"display_name": "stale"},
             "subscription": {"used_bytes": 1, "quota_bytes": 2, "period_start": "a", "period_end": "b"},
@@ -3680,7 +3887,7 @@ mod tests {
             "connection": {"server": "other.example:17744", "tls": {"sni": "other.example"}, "node_id": "hk-prem", "config_version": 99}
         }))
         .unwrap();
-        assert!(profile_candidate(&current, &stale, response).is_none());
+        assert!(profile_candidate(&newer, &expected, response).is_none());
     }
 
     #[test]
