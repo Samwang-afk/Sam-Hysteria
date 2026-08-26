@@ -24,6 +24,9 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class AuthorizationException : IOException("登录或激活信息无效")
 internal class NodeUnavailableException : IOException("该线路暂不可用，请稍后重试")
+internal class UpdateRequiredException : IOException(UPDATE_REQUIRED_MESSAGE)
+
+internal const val UPDATE_REQUIRED_MESSAGE = "当前客户端版本已停用，请更新后继续使用"
 
 internal data class AccountInfo(
     val name: String,
@@ -157,6 +160,20 @@ internal data class ClientSession(
         access = root.getJSONObject("access").toAccess(),
     )
 
+    fun withAccountProfile(
+        account: AccountInfo,
+        subscription: SubscriptionInfo,
+        accountSession: AccountSessionInfo? = this.accountSession,
+        migration: MigrationInfo? = this.migration,
+        access: AccessInfo = this.access,
+    ): ClientSession = copy(
+        account = account,
+        subscription = subscription,
+        accountSession = accountSession,
+        migration = migration,
+        access = access,
+    )
+
     fun toJson(): String = JSONObject()
         .put("account", account.toJson())
         .put("subscription", subscription.toJson())
@@ -205,6 +222,9 @@ internal fun selectRefreshedSession(
     candidate: Result<ClientSession>,
     latest: ClientSession?,
 ): ClientSession {
+    candidate.exceptionOrNull()?.let { error ->
+        if (error is UpdateRequiredException) throw error
+    }
     val next = candidate.getOrNull()
     if (next != null && sessionAccessError(next) != null) return next
     return latest ?: next ?: current
@@ -570,6 +590,7 @@ internal object ControlApi {
                 .put("account_name", accountName)
                 .put("device_id", deviceId)
                 .put("platform", "android")
+                .put("client_version", BuildConfig.VERSION_NAME)
             val response = request(BASE_URL, "POST", "/v1/activate", body = body)
             ClientSession(
                 response.getJSONObject("account").toAccount(),
@@ -608,6 +629,19 @@ internal object ControlApi {
         val token = session.accountSession?.token ?: throw AuthorizationException()
         session.withV2Profile(
             request(BASE_URL, "GET", "/api/v2/profile", bearer = token),
+        )
+    }
+
+    suspend fun accountProfile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {
+        if (session.accountSession == null) return@withContext legacyProfile(session)
+        val token = session.accountSession.token
+        val root = request(BASE_URL, "GET", "/api/v2/profile", bearer = token)
+        session.withAccountProfile(
+            account = root.getJSONObject("account").toAccount(),
+            subscription = root.getJSONObject("subscription").toSubscription(),
+            accountSession = root.optJSONObject("session")?.toAccountSession() ?: session.accountSession,
+            migration = root.optJSONObject("migration")?.toMigration() ?: session.migration,
+            access = root.getJSONObject("access").toAccess(),
         )
     }
 
@@ -747,6 +781,8 @@ internal object ControlApi {
             connection.connectTimeout = 10_000
             connection.readTimeout = 10_000
             connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("X-Client-Version", BuildConfig.VERSION_NAME)
+            connection.setRequestProperty("X-Client-Version-Code", BuildConfig.VERSION_CODE.toString())
             if (bearer != null) connection.setRequestProperty("Authorization", "Bearer $bearer")
             if (body != null) {
                 connection.doOutput = true
@@ -755,17 +791,16 @@ internal object ControlApi {
                     it.write(body.toString().toByteArray(StandardCharsets.UTF_8))
                 }
             }
-            if (connection.responseCode !in 200..299) {
-                if (connection.responseCode == 401) throw AuthorizationException()
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
                 val errorCode = runCatching {
                     connection.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use {
                         JSONObject(it.readText()).optString("error")
                     }
                 }.getOrNull()
-                if (connection.responseCode == 409 && errorCode == "node_unavailable") {
-                    throw NodeUnavailableException()
-                }
-                throw IOException("服务器暂时不可用")
+                val error = controlApiFailure(responseCode, errorCode)
+                if (error is UpdateRequiredException) ClientUpdateRuntime.requireUpdate()
+                throw error
             }
             return connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use {
                 JSONObject(it.readText())
@@ -774,6 +809,13 @@ internal object ControlApi {
             connection.disconnect()
         }
     }
+}
+
+internal fun controlApiFailure(responseCode: Int, errorCode: String?): IOException = when {
+    responseCode == 401 -> AuthorizationException()
+    responseCode == 409 && errorCode == "node_unavailable" -> NodeUnavailableException()
+    responseCode == 426 && errorCode == "client_update_required" -> UpdateRequiredException()
+    else -> IOException("服务器暂时不可用")
 }
 
 private fun JSONObject.toNodeInfo() = NodeInfo(
