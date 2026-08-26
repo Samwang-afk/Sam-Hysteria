@@ -1091,6 +1091,7 @@ with os.fdopen(descriptor, "w", encoding="utf-8") as output:
     output.write("\n")
 PY
 chown root:"$SERVICE_USER" "$AGENT_CONFIG"
+chmod 0640 "$AGENT_CONFIG"
 
 /usr/bin/python3 - "$CONTROL_CONFIG" "$HYSTERIA_SERVICE" "$HYSTERIA_CONFIG" \
   "$ORIGINAL_CONFIG" "$HTTP_CONFIG" "$NODE_ID" "$CENTRAL_URL" <<'PY'
