@@ -1,3 +1,4 @@
 .secrets/
+.superpowers/
 __pycache__/
 *.pyc
