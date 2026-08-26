@@ -27,7 +27,7 @@ import urllib.request
 from contextlib import closing, contextmanager
 
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -59,6 +59,9 @@ HANDOFF_TRAFFIC_META = "handoff_traffic_v1"
 ACTIVATION_BASELINE_SOURCE_META = "activation_baseline_source_sha256_v1"
 ACTIVATION_HYSTERIA_IDENTITY_META = "activation_hysteria_identity_v1"
 TRAFFIC_HYSTERIA_IDENTITY_META = "traffic_hysteria_identity_v1"
+LAST_TRAFFIC_ACK_META = "last_traffic_sample_acked_at"
+ONLINE_ZERO_SINCE_META = "ordinary_online_zero_since"
+ONLINE_OBSERVATION_MAX_GAP = 30
 HYSTERIA_SERVICE = "hysteria-server.service"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -880,6 +883,7 @@ class NodeAgent:
         self._connections_lock = threading.Lock()
         self._connections = None
         self._connections_at = None
+        self._online_observed_at = None
         self._last_log = {}
         context = ssl.create_default_context()
         self.opener = urllib.request.build_opener(
@@ -1095,6 +1099,15 @@ class NodeAgent:
                             raise AgentError("invalid central response")
                         if event["created_at"] >= timestamp - 300:
                             blocked = payload["blocked_device_ids"]
+                        try:
+                            sampled_at = json.loads(event["body"].decode("utf-8"))[
+                                "sampled_at"
+                            ]
+                        except (KeyError, TypeError, UnicodeError, json.JSONDecodeError):
+                            raise AgentError("invalid queued traffic event") from None
+                        if not bounded_int(sampled_at, 0, (1 << 63) - 1):
+                            raise AgentError("invalid queued traffic event")
+                        set_meta(db, LAST_TRAFFIC_ACK_META, sampled_at)
                         set_meta(db, "last_report_at", timestamp)
                     elif event["path"] == "/internal/v1/domains":
                         if not isinstance(payload, dict) or set(payload) != {
@@ -1759,17 +1772,69 @@ class NodeAgent:
             self.cfg["db"], timestamp
         )
         stats_ok = None
+        online = None
+        previous_online_observed_at = self._online_observed_at
         if mode == "active":
             try:
-                self.validate_online(self._stats_json("/online"))
+                online = self.validate_online(self._stats_json("/online"))
                 stats_ok = True
+                self._online_observed_at = timestamp
             except Exception:
                 stats_ok = False
+                self._online_observed_at = None
+        else:
+            self._online_observed_at = None
         with closing(db_connect(self.cfg["db"])) as db:
             try:
                 last_report = int(meta_value(db, "last_report_at"))
             except (TypeError, ValueError):
                 last_report = None
+            pending_events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            try:
+                last_traffic_ack = int(meta_value(db, LAST_TRAFFIC_ACK_META))
+                if not bounded_int(last_traffic_ack, 0, timestamp):
+                    delete_meta(db, LAST_TRAFFIC_ACK_META)
+                    last_traffic_ack = None
+            except (TypeError, ValueError):
+                last_traffic_ack = None
+            drain = None
+            if mode == "active":
+                ordinary_online = None
+                zero_since = None
+                if stats_ok:
+                    probe = meta_value(db, "probe_device_id")
+                    ordinary_online = sum(
+                        device_id != probe for device_id in online
+                    )
+                    if ordinary_online:
+                        delete_meta(db, ONLINE_ZERO_SINCE_META)
+                    else:
+                        continuous = bounded_int(
+                            previous_online_observed_at,
+                            timestamp - ONLINE_OBSERVATION_MAX_GAP,
+                            timestamp,
+                        )
+                        try:
+                            zero_since = int(meta_value(db, ONLINE_ZERO_SINCE_META))
+                            if not continuous or not bounded_int(
+                                zero_since, 0, previous_online_observed_at
+                            ):
+                                raise ValueError
+                        except (TypeError, ValueError):
+                            zero_since = timestamp
+                            set_meta(db, ONLINE_ZERO_SINCE_META, zero_since)
+                            delete_meta(db, LAST_TRAFFIC_ACK_META)
+                            last_traffic_ack = None
+                else:
+                    delete_meta(db, ONLINE_ZERO_SINCE_META)
+                drain = {
+                    "ordinary_online_devices": ordinary_online,
+                    "ordinary_online_zero_since": zero_since,
+                    "pending_events": pending_events,
+                    "last_traffic_sample_acked_at": last_traffic_ack,
+                }
+            else:
+                delete_meta(db, ONLINE_ZERO_SINCE_META)
         connections = None
         if mode == "active" and stats_ok:
             with self._connections_lock:
@@ -1785,7 +1850,7 @@ class NodeAgent:
                             for device_id, hostnames in self._connections.items()
                         },
                     }
-        return {
+        payload = {
             "checked_at": timestamp,
             "agent_version": VERSION,
             "mode": mode,
@@ -1800,6 +1865,9 @@ class NodeAgent:
             "last_report_at": last_report,
             "connections": connections,
         }
+        if drain is not None:
+            payload["drain"] = drain
+        return payload
 
     @mode_locked
     def queue_heartbeat(self, timestamp=None):
@@ -2063,6 +2131,7 @@ def self_test():
             "hits": [],
             "kicks": [],
             "fail_streams": False,
+            "fail_online": False,
             "fail_kick": False,
             "block_path": None,
             "block_entered": threading.Event(),
@@ -2091,6 +2160,9 @@ def self_test():
                         self.reply(500)
                         return
                 if self.path == "/dump/streams" and state["fail_streams"]:
+                    self.reply(500)
+                    return
+                if self.path == "/online" and state["fail_online"]:
                     self.reply(500)
                     return
                 values = {
@@ -2432,6 +2504,7 @@ def self_test():
             shadow_heartbeat = agent.heartbeat_payload()
             assert shadow_heartbeat["stats"] == {"ok": None}
             assert shadow_heartbeat["connections"] is None
+            assert "drain" not in shadow_heartbeat
             assert len(state["hits"]) == shadow_hits
             agent.queue_heartbeat()
             assert agent.send_once()
@@ -2560,12 +2633,16 @@ def self_test():
             traffic_payload = json.loads(traffic_event["body"])
             assert traffic_payload["traffic"] == {device: {"tx": 30, "rx": 50}}
             assert traffic_payload["online"] == {device: 1}
+            with closing(db_connect(config["db"])) as db:
+                ack_before_lost_response = meta_value(db, LAST_TRAFFIC_ACK_META)
             fail_sequences.add(traffic_event["sequence"])
             try:
                 agent.send_once()
                 raise AssertionError("lost response removed event")
             except OSError:
                 pass
+            with closing(db_connect(config["db"])) as db:
+                assert meta_value(db, LAST_TRAFFIC_ACK_META) == ack_before_lost_response
             restarted = NodeAgent(config)
             restarted.hysteria_identity = fake_hysteria_identity
             restarted.cfg["auth_port"] = auth_server.server_port
@@ -2574,6 +2651,8 @@ def self_test():
             state["fail_kick"] = True
             assert restarted.send_once()
             assert deliveries[-1] == deliveries[-2]
+            with closing(db_connect(config["db"])) as db:
+                assert int(meta_value(db, LAST_TRAFFIC_ACK_META)) == sample_time
             assert authenticate(config["db"], credential) is None
             with closing(db_connect(config["db"])) as db:
                 assert db.execute("SELECT COUNT(*) FROM kick_pending").fetchone()[0] == 1
@@ -2639,6 +2718,82 @@ def self_test():
                 device: {"tx": 7, "rx": 9}
             }
             assert restarted.send_once()
+
+            state["online"] = {device: 1}
+            online_heartbeat = restarted.heartbeat_payload(sample_time + 181)
+            assert online_heartbeat["drain"] == {
+                "ordinary_online_devices": 1,
+                "ordinary_online_zero_since": None,
+                "pending_events": 0,
+                "last_traffic_sample_acked_at": sample_time + 180,
+            }
+            state["online"] = {probe: 1}
+            zero_heartbeat = restarted.heartbeat_payload(sample_time + 182)
+            assert zero_heartbeat["drain"] == {
+                "ordinary_online_devices": 0,
+                "ordinary_online_zero_since": sample_time + 182,
+                "pending_events": 0,
+                "last_traffic_sample_acked_at": None,
+            }
+            assert restarted.heartbeat_payload(sample_time + 183)["drain"][
+                "ordinary_online_zero_since"
+            ] == sample_time + 182
+            state["online"] = {device: 1}
+            assert restarted.heartbeat_payload(sample_time + 184)["drain"][
+                "ordinary_online_zero_since"
+            ] is None
+
+            state["online"] = {probe: 1}
+            assert restarted.heartbeat_payload(sample_time + 185)["drain"][
+                "ordinary_online_zero_since"
+            ] == sample_time + 185
+            with closing(db_connect(config["db"])) as db:
+                set_meta(db, LAST_TRAFFIC_ACK_META, sample_time + 186)
+            after_restart = NodeAgent(config)
+            after_restart.hysteria_identity = fake_hysteria_identity
+            after_restart.cfg["auth_port"] = auth_server.server_port
+            after_restart.post_event = fake_post
+            restarted_heartbeat = after_restart.heartbeat_payload(sample_time + 186)
+            assert restarted_heartbeat["drain"]["ordinary_online_zero_since"] == (
+                sample_time + 186
+            )
+            assert restarted_heartbeat["drain"]["last_traffic_sample_acked_at"] is None
+            after_restart.collect_traffic_once(sample_time + 187)
+            assert after_restart.send_once()
+            assert after_restart.heartbeat_payload(sample_time + 188)["drain"][
+                "last_traffic_sample_acked_at"
+            ] == sample_time + 187
+            state["fail_online"] = True
+            failed_online = after_restart.heartbeat_payload(sample_time + 189)
+            assert failed_online["drain"]["ordinary_online_devices"] is None
+            assert failed_online["drain"]["ordinary_online_zero_since"] is None
+            with closing(db_connect(config["db"])) as db:
+                assert meta_value(db, ONLINE_ZERO_SINCE_META) is None
+            state["fail_online"] = False
+
+            pending_sequence = queue_event(
+                config["db"], "/internal/v1/auth/snapshot", {}, sample_time + 190
+            )
+            assert after_restart.heartbeat_payload(sample_time + 190)["drain"][
+                "pending_events"
+            ] == 1
+            with closing(db_connect(config["db"])) as db:
+                db.execute("DELETE FROM events WHERE sequence = ?", (pending_sequence,))
+
+            assert after_restart.heartbeat_payload(sample_time + 221)["drain"][
+                "ordinary_online_zero_since"
+            ] == sample_time + 221
+            with closing(db_connect(config["db"])) as db:
+                set_meta(db, LAST_TRAFFIC_ACK_META, sample_time + 300)
+            assert after_restart.heartbeat_payload(sample_time + 222)["drain"][
+                "last_traffic_sample_acked_at"
+            ] is None
+            assert after_restart.heartbeat_payload(sample_time + 300)["drain"][
+                "last_traffic_sample_acked_at"
+            ] is None
+            with closing(db_connect(config["db"])) as db:
+                set_meta(db, LAST_TRAFFIC_ACK_META, sample_time + 180)
+            state["online"] = {device: 1}
 
             with closing(db_connect(config["db"])) as db:
                 db.execute(
