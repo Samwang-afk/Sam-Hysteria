@@ -430,15 +430,6 @@ fi
 chmod 0640 "$CONFIG_DIR/master.key"
 chown root:"$SERVICE_USER" "$CONFIG_DIR/master.key"
 
-if [ -s "$STATE_DIR/control.db" ]; then
-  /bin/sh "$SOURCE_DIR/backup-control.sh"
-  chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db"
-  [ ! -e "$STATE_DIR/control.db-wal" ] || chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db-wal"
-  [ ! -e "$STATE_DIR/control.db-shm" ] || chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db-shm"
-elif [ -e /root/sam-control-initial-admin.txt ]; then
-  fail "remove or secure the stale initial administrator password file before creating a new database"
-fi
-
 apk_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_CURRENT" | awk '{print $1}')
 source_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_SOURCE_CURRENT" | awk '{print $1}')
 windows_sha=$(sha256sum "$DOWNLOAD_DIR/$WINDOWS_CURRENT" | awk '{print $1}')
@@ -497,14 +488,39 @@ mv -f "$config_tmp" "$CONFIG_DIR/config.json"
 trap - EXIT HUP INT TERM
 config_tmp=
 
+central_was_active=0
+if systemctl is-active --quiet sam-control; then
+  central_was_active=1
+  systemctl stop sam-control
+fi
+cleanup_migration() {
+  [ -z "${init_output:-}" ] || rm -f -- "$init_output"
+  [ "$central_was_active" -eq 0 ] || systemctl start sam-control >/dev/null 2>&1 || true
+}
+trap cleanup_migration EXIT HUP INT TERM
+
+if [ -s "$STATE_DIR/control.db" ]; then
+  /bin/sh "$SOURCE_DIR/backup-control.sh"
+  chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db"
+  [ ! -e "$STATE_DIR/control.db-wal" ] || chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db-wal"
+  [ ! -e "$STATE_DIR/control.db-shm" ] || chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR/control.db-shm"
+elif [ -e /root/sam-control-initial-admin.txt ]; then
+  fail "remove or secure the stale initial administrator password file before creating a new database"
+fi
+
 init_output=$(mktemp /root/.sam-control-init.XXXXXX)
-trap 'rm -f -- "$init_output"' EXIT HUP INT TERM
 runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/control.py" \
   --config "$CONFIG_DIR/config.json" init > "$init_output"
 if [ -s "$init_output" ]; then
   install -m 0600 -o root -g root "$init_output" /root/sam-control-initial-admin.txt
 fi
 rm -f -- "$init_output"
+init_output=
+
+if [ "$central_was_active" -eq 1 ]; then
+  systemctl start sam-control
+fi
+central_was_active=0
 trap - EXIT HUP INT TERM
 
 if [ -n "$PROBE_CONFIG_SOURCE" ]; then
