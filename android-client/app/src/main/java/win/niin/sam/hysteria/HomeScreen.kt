@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -50,6 +51,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.CheckCircleOutline
@@ -57,6 +60,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Timer
@@ -110,6 +114,8 @@ import java.util.Locale
 private val Ink = Color(0xFF101713)
 private val GreenInk = Color(0xFF164F36)
 private val GreenCard = Color(0xFFD6ECD2)
+private val PremiumInk = Color(0xFF5E3CC6)
+private val PremiumCard = Color(0xFFE9E2FF)
 private val DisconnectedCard = Color(0xFFE5E9E2)
 private val ScreenBackground = Color(0xFFFAF9F5)
 private val QuietCard = Color(0xFFF4F3EF)
@@ -165,6 +171,7 @@ fun SamHysteriaApp() {
     val scope = rememberCoroutineScope()
     val tunnelStatus = TunnelRuntime.status
     val sessionRevision = TunnelRuntime.sessionRevision
+    val updateRequired = ClientUpdateRuntime.required
     var download by remember { mutableStateOf("—") }
     var upload by remember { mutableStateOf("—") }
     var nodes by remember { mutableStateOf(emptyList<NodeInfo>()) }
@@ -195,24 +202,6 @@ fun SamHysteriaApp() {
         return store.commitRefreshedSession(expected, candidate)
     }
 
-    LaunchedEffect(session?.account?.tag) {
-        val current = session ?: return@LaunchedEffect
-        if (tunnelStatus != TunnelStatus.STOPPED) return@LaunchedEffect
-        try {
-            session = refreshStoppedSession()
-            accountNotice = null
-        } catch (_: AuthorizationException) {
-            accountNotice = "账号会话需要登录，本地 VPN 凭据已保留"
-            try {
-                session = store.update(ControlApi::legacyProfile)
-            } catch (_: Exception) {
-                // The last committed session remains usable.
-            }
-        } catch (_: Exception) {
-            accountNotice = "控制服务暂时不可用，本地 VPN 凭据已保留"
-        }
-    }
-
     LaunchedEffect(sessionRevision) {
         if (sessionRevision > 0) store.load()?.let { session = it }
     }
@@ -228,6 +217,12 @@ fun SamHysteriaApp() {
     LaunchedEffect(session, tunnelStatus) {
         val denied = session?.let(::sessionAccessError) ?: return@LaunchedEffect
         accountNotice = denied
+        if (tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
+    }
+
+    LaunchedEffect(updateRequired, tunnelStatus) {
+        if (!updateRequired) return@LaunchedEffect
+        accountNotice = UPDATE_REQUIRED_MESSAGE
         if (tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
     }
 
@@ -260,6 +255,10 @@ fun SamHysteriaApp() {
     }
 
     fun connect() {
+        if (ClientUpdateRuntime.isRequired()) {
+            accountNotice = UPDATE_REQUIRED_MESSAGE
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -269,9 +268,20 @@ fun SamHysteriaApp() {
         if (permission == null) TunnelService.start(context) else vpnPermission.launch(permission)
     }
 
+    val activeSession = session
+    val selectedNodeId = activeSession?.let {
+        TunnelRuntime.activeNodeId ?: it.selectedNodeId ?: it.connection.nodeId
+    }.orEmpty()
+    val premiumTheme = activeSession != null && isPremiumLine(selectedNodeId, nodes)
+    val accent = if (premiumTheme) PremiumInk else GreenInk
+
     MaterialTheme(
         colorScheme = lightColorScheme(
-            primary = GreenInk,
+            primary = accent,
+            primaryContainer = if (premiumTheme) PremiumCard else GreenCard,
+            onPrimaryContainer = if (premiumTheme) Color(0xFF281854) else Color(0xFF10271B),
+            secondary = if (premiumTheme) Color(0xFF624E91) else Color(0xFF275F43),
+            outlineVariant = if (premiumTheme) Color(0x295E3CC6) else Hairline,
             background = ScreenBackground,
             surface = ScreenBackground,
             onBackground = Ink,
@@ -279,7 +289,6 @@ fun SamHysteriaApp() {
         ),
         typography = ManropeTypography,
     ) {
-        val activeSession = session
         Surface(modifier = Modifier.fillMaxSize(), color = ScreenBackground) {
             if (activeSession == null) {
                 if (showAccountEntry) {
@@ -335,6 +344,10 @@ fun SamHysteriaApp() {
                     error = TunnelRuntime.error,
                     accountNotice = accountNotice,
                     onRetryAccount = { onResult ->
+                        if (ClientUpdateRuntime.isRequired()) {
+                            onResult(UPDATE_REQUIRED_MESSAGE)
+                            return@HomeScreen
+                        }
                         if (tunnelStatus != TunnelStatus.STOPPED) {
                             TunnelService.refresh(context)
                             onResult(null)
@@ -403,7 +416,8 @@ fun SamHysteriaApp() {
                             TunnelStatus.STARTING -> Unit
                         }
                     },
-                    currentNode = currentNode(activeSession, nodes),
+                    currentNode = currentNode(activeSession, nodes, selectedNodeId),
+                    premiumLine = premiumTheme,
                     onOpenNodes = { showNodeSheet = true },
                 )
             }
@@ -638,6 +652,7 @@ private fun HomeScreen(
     onMigration: (String, String, (String?) -> Unit) -> Unit,
     onToggle: () -> Unit,
     currentNode: NodeInfo,
+    premiumLine: Boolean,
     onOpenNodes: () -> Unit,
 ) {
     Column(
@@ -659,7 +674,7 @@ private fun HomeScreen(
             )
         }
         Spacer(Modifier.height(12.dp))
-        ConnectionCard(connection, currentNode, onToggle, onOpenNodes)
+        ConnectionCard(connection, currentNode, premiumLine, onToggle, onOpenNodes)
         Spacer(Modifier.height(12.dp))
         TrafficCard(session)
         Spacer(Modifier.height(12.dp))
@@ -667,8 +682,7 @@ private fun HomeScreen(
     }
 }
 
-private fun currentNode(session: ClientSession, nodes: List<NodeInfo>): NodeInfo {
-    val selected = session.selectedNodeId ?: session.connection.nodeId
+private fun currentNode(session: ClientSession, nodes: List<NodeInfo>, selected: String): NodeInfo {
     return nodes.firstOrNull { it.nodeId == selected } ?: NodeInfo(
         nodeId = selected.takeIf { Regex("^[a-z0-9][a-z0-9_-]{0,63}$").matches(it) } ?: "current",
         displayName = selected.ifEmpty { "当前节点" },
@@ -681,6 +695,11 @@ private fun currentNode(session: ClientSession, nodes: List<NodeInfo>): NodeInfo
         status = "unknown",
         unavailableReason = null,
     )
+}
+
+internal fun isPremiumLine(nodeId: String, nodes: List<NodeInfo>): Boolean {
+    val node = nodes.firstOrNull { it.nodeId == nodeId }
+    return if (node != null) showsPremiumLineNote(node) else nodeId == "my-prem" && nodes.isEmpty()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -696,20 +715,21 @@ private fun NodeSelectorSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = ScreenBackground,
+        containerColor = Color.White,
     ) {
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding()
-                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding(),
         ) {
-            Text("选择线路", color = Ink, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
-            Spacer(Modifier.height(5.dp))
-            Text("手动选择要使用的节点", color = Color(0xFF59635D), fontSize = 13.sp)
-            if (error != null) {
-                Spacer(Modifier.height(10.dp))
-                Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+            Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp)) {
+                Text("选择线路", color = Ink, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
+                Spacer(Modifier.height(5.dp))
+                Text("仅在此 Android 设备上生效", color = Color(0xFF59635D), fontSize = 13.sp)
+                if (error != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                }
             }
-            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color(0xFFE1E3DF))
             if (nodes.isEmpty()) {
                 Box(
                     Modifier.fillMaxWidth().height(96.dp),
@@ -722,7 +742,7 @@ private fun NodeSelectorSheet(
                     }
                 }
             } else {
-                nodes.forEach { node ->
+                nodes.forEachIndexed { index, node ->
                     NodeRow(
                         node = node,
                         selected = node.nodeId == currentNodeId,
@@ -730,9 +750,34 @@ private fun NodeSelectorSheet(
                         enabled = selectingNodeId == null,
                         onClick = { onSelect(node) },
                     )
-                    Spacer(Modifier.height(10.dp))
+                    if (index != nodes.lastIndex) {
+                        HorizontalDivider(color = Color(0xFFE1E3DF))
+                    }
+                }
+                if (nodes.any(::showsPremiumLineNote)) {
+                    HorizontalDivider(color = Color(0xFFE1E3DF))
+                    Surface(
+                        color = Color(0xFFF4F0FF),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    ) {
+                        Text(
+                            "CN2 GIA 是当前最顶级跨国线路；去程中国移动专线，回程 CN2 AS4809 线路，网络高峰不拥堵。",
+                            color = Color(0xFF4D347F),
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            modifier = Modifier.padding(15.dp),
+                        )
+                    }
                 }
             }
+            Text(
+                "维护、离线或管理员未开放的线路保持显示但不可选择。",
+                color = Color(0xFF69716C),
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(start = 24.dp, top = 14.dp, end = 24.dp, bottom = 22.dp),
+            )
         }
     }
 }
@@ -745,60 +790,136 @@ private fun NodeRow(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
-    val accent = when (node.accentToken) {
-        "gold" -> Color(0xFFC28D18)
-        "orange" -> Color(0xFFE37A32)
-        else -> Color(0xFF3478D4)
-    }
+    val accent = nodeAccent(node.accentToken)
     val clickable = enabled && node.canSelect
-    val stripe = if (node.canSelect) accent else Color(0xFFADB3AF)
+    val status = nodeAvailabilityLabel(node)
+    val selectedPremium = selected && showsPremiumLineNote(node)
+    val stripe = if (node.canSelect || selected) accent else accent.copy(alpha = 0.24f)
     val nameColor = when {
         !node.canSelect -> Color(0xFF7B827D)
-        node.accentToken == "gold" -> Color(0xFF9A6B05)
+        node.accentToken == "gold" -> Color(0xFF5E3CC6)
         else -> Ink
     }
     Row(
-        modifier = Modifier.fillMaxWidth().height(82.dp).clip(RoundedCornerShape(18.dp))
-            .background(if (selected) Color(0xFFEAF2E7) else QuietCard)
-            .clickable(enabled = clickable, role = Role.Button, onClick = onClick),
+        modifier = Modifier.fillMaxWidth().height(96.dp).background(Color.White)
+            .semantics {
+                stateDescription = when {
+                    selectedPremium -> "当前高速线路，$status"
+                    selected -> "当前线路，$status"
+                    else -> status
+                }
+            }
+            .selectable(
+                selected = selected,
+                enabled = clickable,
+                role = Role.RadioButton,
+                onClick = onClick,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(5.dp).fillMaxHeight().background(stripe))
-        Column(Modifier.weight(1f).padding(horizontal = 15.dp)) {
+        Box(
+            Modifier.padding(start = 16.dp).width(5.dp).height(64.dp)
+                .clip(RoundedCornerShape(3.dp)).background(stripe),
+        )
+        Spacer(Modifier.width(14.dp))
+        if (loading) {
+            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+        } else {
+            Icon(
+                imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = when {
+                    selected -> MaterialTheme.colorScheme.primary
+                    node.canSelect -> Color(0xFF9AA39D)
+                    else -> Color(0xFFC1C7C3)
+                },
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     node.displayName,
                     color = nameColor,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    modifier = Modifier.weight(1f),
-                )
-                if (selected) Text("当前", color = GreenInk, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                node.lineDescription,
-                color = if (node.canSelect) Color(0xFF4B5750) else Color(0xFF858B87),
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!node.canSelect) {
-                Text(
-                    node.unavailableReason ?: node.status,
-                    color = Color(0xFF8B514D),
-                    fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (selectedPremium) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.Filled.Bolt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "线路",
+                    color = if (node.canSelect) Color(0xFF4B5750) else Color(0xFF858B87),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    node.lineDescription,
+                    color = if (node.canSelect) Color(0xFF59635D) else Color(0xFF969C98),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
             }
         }
-        if (loading) {
-            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(15.dp))
+        Spacer(Modifier.width(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(8.dp).clip(CircleShape)
+                    .background(if (node.canSelect) Color(0xFF45AD6B) else Color(0xFFB7BEBA)),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                status,
+                color = if (node.canSelect) Color(0xFF34784F) else Color(0xFF858D88),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
+        Spacer(Modifier.width(18.dp))
     }
 }
+
+private fun nodeAccent(token: String) = when (token) {
+    "gold" -> Color(0xFF7C5CE0)
+    "orange" -> Color(0xFFE37A32)
+    else -> Color(0xFF3478D4)
+}
+
+internal fun nodeAvailabilityLabel(node: NodeInfo): String {
+    if (node.canSelect) return "可用"
+    return when (node.unavailableReason ?: node.status) {
+        "closed" -> "未开放"
+        "maintenance" -> "维护中"
+        "shadow" -> "影子模式"
+        "stale" -> "心跳过期"
+        "stats_unavailable" -> "统计不可用"
+        "cache_stale" -> "缓存未同步"
+        "down" -> "离线"
+        "degraded" -> "降级"
+        "unknown" -> "未知"
+        else -> "不可用"
+    }
+}
+
+internal fun showsPremiumLineNote(node: NodeInfo): Boolean =
+    node.accentToken == "gold" && node.usageMultiplierTenths == 22
 
 @Composable
 private fun AccountAccessCard(
@@ -911,7 +1032,7 @@ private fun AccountAccessCard(
             Button(
                 onClick = { submit() },
                 enabled = !loading,
-                colors = ButtonDefaults.buttonColors(containerColor = GreenInk),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
                 if (loading) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
@@ -928,7 +1049,8 @@ private fun ProfileHeader(connection: ConnectionUiState, error: String?) {
             painter = painterResource(R.drawable.avatar),
             contentDescription = "Sam",
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(56.dp).clip(CircleShape).border(7.dp, Color(0xFFE2EDDD), CircleShape),
+            modifier = Modifier.size(56.dp).clip(CircleShape)
+                .border(7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
         )
         Spacer(Modifier.width(13.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -981,10 +1103,10 @@ private fun StatusDot(connected: Boolean) {
 private fun ProTipCard(tip: String) {
     Surface(color = QuietCard, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 18.dp, vertical = 13.dp), verticalAlignment = Alignment.Top) {
-            Icon(Icons.Outlined.Lightbulb, contentDescription = null, tint = GreenInk, modifier = Modifier.size(21.dp))
+            Icon(Icons.Outlined.Lightbulb, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
             Spacer(Modifier.width(11.dp))
             Column {
-                Text("PRO TIP", color = GreenInk, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp)
+                Text("PRO TIP", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp)
                 Spacer(Modifier.height(4.dp))
                 Text(tip, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Ink, fontSize = 14.sp, lineHeight = 20.sp)
             }
@@ -996,11 +1118,12 @@ private fun ProTipCard(tip: String) {
 private fun ConnectionCard(
     state: ConnectionUiState,
     node: NodeInfo,
+    premiumLine: Boolean,
     onToggle: () -> Unit,
     onOpenNodes: () -> Unit,
 ) {
     val background by animateColorAsState(
-        targetValue = if (state.connected) GreenCard else DisconnectedCard,
+        targetValue = if (state.connected) MaterialTheme.colorScheme.primaryContainer else DisconnectedCard,
         animationSpec = tween(280, easing = FastOutSlowInEasing),
         label = "connection background",
     )
@@ -1046,9 +1169,9 @@ private fun ConnectionCard(
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(role = Role.Button, onClick = onOpenNodes),
             ) {
-                DetailRow(Icons.Outlined.LocationOn, "${node.displayName} · 线路")
+                DetailRow(Icons.Outlined.LocationOn, "${node.displayName} · 线路", premiumLine)
             }
-            HorizontalDivider(color = Hairline)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier.fillMaxWidth().height(65.dp).padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1075,7 +1198,8 @@ private fun ConnectionButton(state: ConnectionUiState, onToggle: () -> Unit) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier.scale(scale).height(40.dp).width(72.dp).clip(RoundedCornerShape(17.dp))
-            .background(Color(0x1A286A43)).semantics { stateDescription = state.statusText }
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+            .semantics { stateDescription = state.statusText }
             .clickable(
                 enabled = state.status != TunnelStatus.STARTING,
                 interactionSource = interaction,
@@ -1091,11 +1215,24 @@ private fun ConnectionButton(state: ConnectionUiState, onToggle: () -> Unit) {
 }
 
 @Composable
-private fun DetailRow(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String) {
+private fun DetailRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    premiumLine: Boolean,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = Color(0xFF275F43), modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(7.dp))
-        Text(text, color = Color(0xFF275F43), fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+        Text(text, color = MaterialTheme.colorScheme.secondary, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+        if (premiumLine) {
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Filled.Bolt,
+                contentDescription = "CN2 GIA 高速跨国专线",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -1109,22 +1246,22 @@ private fun Metric(
 ) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, contentDescription = null, tint = GreenInk, modifier = Modifier.size(15.dp))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(4.dp))
             AnimatedContent(targetState = value, label = "$label value") { current ->
-                Text(current, color = Color(0xFF09170F), fontSize = 17.sp, lineHeight = 19.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.4).sp)
+                Text(current, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 17.sp, lineHeight = 19.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.4).sp)
             }
             Spacer(Modifier.width(3.dp))
-            Text(unit, color = Color(0xFF09170F), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            Text(unit, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 9.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(2.dp))
-        Text(label, color = Color(0xFF275F43), fontSize = 11.sp, lineHeight = 13.sp)
+        Text(label, color = MaterialTheme.colorScheme.secondary, fontSize = 11.sp, lineHeight = 13.sp)
     }
 }
 
 @Composable
 private fun MetricDivider() {
-    Box(Modifier.width(1.dp).fillMaxHeight().background(Color(0x2E164F36)))
+    Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
 }
 
 @Composable
@@ -1139,7 +1276,7 @@ private fun TrafficCard(session: ClientSession) {
         animationSpec = tween(700, delayMillis = 100, easing = FastOutSlowInEasing),
         label = "monthly usage",
     )
-    Surface(color = GreenCard, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
+    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
         Column {
             Column(Modifier.padding(start = 19.dp, top = 13.dp, end = 19.dp, bottom = 12.dp)) {
                 TitleWithIcon(Icons.Outlined.Assessment, "本月流量")
@@ -1147,17 +1284,17 @@ private fun TrafficCard(session: ClientSession) {
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(formatBytes(session.subscription.usedBytes), color = Ink, fontSize = 31.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.7).sp)
                     Spacer(Modifier.width(9.dp))
-                    Text("/ ${formatBytes(session.subscription.quotaBytes)}", color = Color(0xFF275F43), fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
+                    Text("/ ${formatBytes(session.subscription.quotaBytes)}", color = MaterialTheme.colorScheme.secondary, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
                 }
                 Spacer(Modifier.height(7.dp))
-                Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(Color(0x29164F36))) {
-                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().clip(CircleShape).background(Color(0xFF19583A)))
+                Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant)) {
+                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().clip(CircleShape).background(MaterialTheme.colorScheme.primary))
                 }
             }
-            HorizontalDivider(color = Hairline)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
                 FooterItem(Modifier.weight(1.18f), Icons.Outlined.PersonOutline, "Signed in as ${session.account.displayName}", 12)
-                Box(Modifier.width(1.dp).fillMaxHeight().background(Color(0x2E164F36)))
+                Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
                 FooterItem(Modifier.weight(0.82f), Icons.AutoMirrored.Outlined.ReceiptLong, "查看订阅", 13)
             }
         }
@@ -1167,9 +1304,9 @@ private fun TrafficCard(session: ClientSession) {
 @Composable
 private fun FooterItem(modifier: Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, fontSize: Int) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-        Icon(icon, contentDescription = null, tint = GreenInk, modifier = Modifier.size(16.dp))
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
-        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color(0xFF10271B), fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold)
+        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -1187,7 +1324,7 @@ private fun SettingsCard() {
 @Composable
 private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, subtitle: String) {
     Row(Modifier.fillMaxWidth().height(51.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = GreenInk, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(11.dp))
         Text(title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
         Text(subtitle, color = Color(0xFF454D47), fontSize = 13.sp)
@@ -1197,7 +1334,7 @@ private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, t
 @Composable
 private fun TitleWithIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = GreenInk, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
         Spacer(Modifier.width(8.dp))
         Text(title, color = Ink, fontSize = 16.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold)
     }
@@ -1243,6 +1380,7 @@ private fun Pixel10Preview() {
                 "ok",
                 null,
             ),
+            premiumLine = true,
             onOpenNodes = {},
         )
     }

@@ -38,6 +38,12 @@ import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.net.Inet6Address
 import java.security.KeyStore
@@ -134,6 +140,24 @@ internal object TunnelRuntime {
             if (sessionChanged) sessionRevision += 1
         }
     }
+
+    fun notifySessionChanged() {
+        main.post { sessionRevision += 1 }
+    }
+}
+
+internal object ClientUpdateRuntime {
+    private val requiredFlag = AtomicBoolean(false)
+    private val main = Handler(Looper.getMainLooper())
+
+    var required by mutableStateOf(false)
+        private set
+
+    fun requireUpdate() {
+        if (requiredFlag.compareAndSet(false, true)) main.post { required = true }
+    }
+
+    fun isRequired(): Boolean = requiredFlag.get()
 }
 
 class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
@@ -143,6 +167,8 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val profileRefreshRunning = AtomicBoolean(false)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var accountRefreshJob: Job? = null
     private val lifecycleLock = Any()
     @Volatile private var connected = false
     @Volatile private var stopping = false
@@ -191,12 +217,14 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         synchronized(lifecycleLock) {
             if (!stopping) closeCoreLocked()
         }
+        serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun startTunnelLocked() {
         var failure = "VPN 启动失败，请重试"
         try {
+            if (ClientUpdateRuntime.isRequired()) throw UpdateRequiredException()
             val store = SessionStore(this)
             var session = store.load() ?: error("需要重新激活")
             session = refreshSessionLocked(store, session)
@@ -247,6 +275,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             check(fileDescriptor != null) { "无法建立系统 VPN" }
             commandServer = server
             connected = true
+            startAccountRefreshLoop()
         } catch (error: Exception) {
             runCatching { server.closeService() }
             runCatching { fileDescriptor?.close() }
@@ -285,6 +314,46 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         }, "vpn-profile-refresh").start()
     }
 
+    private fun startAccountRefreshLoop() {
+        accountRefreshJob?.cancel()
+        accountRefreshJob = serviceScope.launch {
+            try {
+                runPeriodicAccountRefresh(
+                    initialDelayMillis = ACCOUNT_REFRESH_INTERVAL_MILLIS,
+                ) {
+                    if (
+                        !connected || stopping ||
+                        !profileRefreshRunning.compareAndSet(false, true)
+                    ) return@runPeriodicAccountRefresh
+                    try {
+                        val refreshed = AccountProfileRefresher.refresh(
+                            SessionStore(this@TunnelService),
+                        ) ?: return@runPeriodicAccountRefresh
+                        synchronized(lifecycleLock) {
+                            if (!connected || stopping) return@synchronized
+                            val denied = sessionAccessError(refreshed.session)
+                            if (denied != null) {
+                                stopTunnelLocked(denied)
+                            } else if (refreshed.changed) {
+                                TunnelRuntime.update(
+                                    TunnelStatus.CONNECTED,
+                                    activeNodeId = refreshed.session.connection.nodeId,
+                                    sessionChanged = true,
+                                )
+                            }
+                        }
+                    } finally {
+                        profileRefreshRunning.set(false)
+                    }
+                }
+            } catch (error: UpdateRequiredException) {
+                synchronized(lifecycleLock) {
+                    if (connected && !stopping) stopTunnelLocked(error.message)
+                }
+            }
+        }
+    }
+
     private fun switchNodeLocked(nodeId: String) {
         if (stopping || !connected || commandServer == null) {
             TunnelRuntime.update(TunnelStatus.STOPPED, "请先建立 VPN 连接")
@@ -310,6 +379,10 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             closeTarget = ::closeCoreLocked,
             restartOld = { startCoreLocked(old) },
         )
+        if (result.error is UpdateRequiredException) {
+            stopTunnelLocked(result.error.message)
+            return
+        }
         finishSwitchLocked(result, old, committed, "切换失败")
     }
 
@@ -320,6 +393,9 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         val candidate = try {
             runBlocking { ControlApi.refresh(current, store.deviceId()) }
         } catch (_: NodeUnavailableException) {
+            return
+        } catch (error: UpdateRequiredException) {
+            stopTunnelLocked(error.message)
             return
         } catch (_: Exception) {
             return
@@ -413,6 +489,8 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun closeCoreLocked() {
         connected = false
+        accountRefreshJob?.cancel()
+        accountRefreshJob = null
         runCatching { commandServer?.closeService() }
         runCatching { fileDescriptor?.close() }
         fileDescriptor = null
@@ -633,6 +711,8 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
                 activeNodeId = refreshed.connection.nodeId,
                 sessionChanged = true,
             )
+        } catch (error: UpdateRequiredException) {
+            if (!stopping) stopTunnelLocked(error.message)
         } catch (_: Exception) {
             if (!stopping) stopTunnelLocked("VPN Core 已退出，请重连")
         }

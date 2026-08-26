@@ -6,8 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var accountRefreshJob: Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -15,5 +20,32 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.BLACK),
         )
         setContent { SamHysteriaApp() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        accountRefreshJob?.cancel()
+        accountRefreshJob = lifecycleScope.launch {
+            try {
+                runPeriodicAccountRefresh {
+                    if (
+                        TunnelRuntime.status != TunnelStatus.STOPPED ||
+                        ClientUpdateRuntime.isRequired()
+                    ) return@runPeriodicAccountRefresh
+                    val refreshed = AccountProfileRefresher.refresh(
+                        SessionStore(this@MainActivity),
+                    ) ?: return@runPeriodicAccountRefresh
+                    if (refreshed.changed) TunnelRuntime.notifySessionChanged()
+                }
+            } catch (_: UpdateRequiredException) {
+                // The authoritative runtime state drives the update-required UI.
+            }
+        }
+    }
+
+    override fun onStop() {
+        accountRefreshJob?.cancel()
+        accountRefreshJob = null
+        super.onStop()
     }
 }

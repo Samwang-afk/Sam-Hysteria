@@ -191,6 +191,32 @@ class ConnectionUiStateTest {
     }
 
     @Test
+    fun nodePresentationUsesRealAvailabilityAndPremiumMetadata() {
+        val premium = NodeInfo(
+            "my-prem",
+            "Kumpur,Malaysia",
+            "CN2 GIA 高速跨国专线 · 2.2× 用量",
+            "gold",
+            22,
+            true,
+            true,
+            true,
+            "ok",
+            null,
+        )
+        val closed = premium.copy(selectable = false, available = false, unavailableReason = "closed")
+
+        assertEquals("可用", nodeAvailabilityLabel(premium))
+        assertEquals("未开放", nodeAvailabilityLabel(closed))
+        assertTrue(showsPremiumLineNote(premium))
+        assertFalse(showsPremiumLineNote(premium.copy(usageMultiplierTenths = 10)))
+        assertTrue(isPremiumLine("my-prem", listOf(premium)))
+        assertFalse(isPremiumLine("my-prem", listOf(premium.copy(usageMultiplierTenths = 10))))
+        assertTrue(isPremiumLine("my-prem", emptyList()))
+        assertFalse(isPremiumLine("hk-prem", emptyList()))
+    }
+
+    @Test
     fun switchTransactionRunsInCommitOrder() {
         val events = mutableListOf<String>()
         val result = runSwitchTransaction(
