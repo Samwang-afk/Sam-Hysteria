@@ -27,7 +27,7 @@ import urllib.request
 from contextlib import closing, contextmanager
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -55,6 +55,7 @@ DOMAIN_EVENT_PAIR_LIMIT = 1024
 KICK_BATCH_LIMIT = 256
 FLUSH_EVENT_LIMIT = 10000
 MIGRATION_SOURCE_SHA256_META = "migration_source_sha256_v1"
+APPLIED_AUTH_REVISION_META = "applied_auth_revision"
 HANDOFF_TRAFFIC_META = "handoff_traffic_v1"
 ACTIVATION_BASELINE_SOURCE_META = "activation_baseline_source_sha256_v1"
 ACTIVATION_HYSTERIA_IDENTITY_META = "activation_hysteria_identity_v1"
@@ -719,15 +720,20 @@ def stream_hostname(stream):
 
 def validate_snapshot(payload, timestamp):
     required = {"full", "generated_at", "config_version", "devices"}
-    if not isinstance(payload, dict) or frozenset(payload) not in {
-        frozenset(required), frozenset(required | {"migration_source_sha256"})
-    }:
+    optional = {"auth_revision", "migration_source_sha256"}
+    if (
+        not isinstance(payload, dict)
+        or not required.issubset(payload)
+        or not set(payload).issubset(required | optional)
+    ):
         raise AgentError("invalid auth snapshot")
     source_digest = payload.get("migration_source_sha256")
     if (
         payload["full"] is not True
         or not bounded_int(payload["generated_at"], 0, timestamp + 60)
         or not bounded_int(payload["config_version"], 1, (1 << 63) - 1)
+        or "auth_revision" in payload
+        and not bounded_int(payload["auth_revision"], 1, (1 << 63) - 1)
         or source_digest is not None
         and not isinstance(source_digest, str)
         or isinstance(source_digest, str)
@@ -789,6 +795,10 @@ def apply_snapshot(db, payload, timestamp, records=None):
     )
     set_meta(db, "last_sync_at", timestamp)
     set_meta(db, "config_version", payload["config_version"])
+    if "auth_revision" in payload:
+        set_meta(db, APPLIED_AUTH_REVISION_META, payload["auth_revision"])
+    else:
+        delete_meta(db, APPLIED_AUTH_REVISION_META)
     source_digest = payload.get("migration_source_sha256")
     if source_digest is None:
         delete_meta(db, MIGRATION_SOURCE_SHA256_META)
@@ -1052,6 +1062,41 @@ class NodeAgent:
                             (event["sequence"],),
                         )
                     return True
+            if (
+                status == 409
+                and event["path"] == "/internal/v1/auth/snapshot"
+                and raw == b'{"error":"snapshot_superseded"}'
+            ):
+                timestamp = now_ts()
+                with closing(db_connect(self.cfg["db"])) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        current = db.execute(
+                            "SELECT path, body FROM events WHERE sequence = ?",
+                            (event["sequence"],),
+                        ).fetchone()
+                        if (
+                            current is None
+                            or current["path"] != event["path"]
+                            or not hmac.compare_digest(
+                                bytes(current["body"]), event["body"]
+                            )
+                        ):
+                            raise AgentError("event changed during delivery")
+                        db.execute(
+                            "DELETE FROM events WHERE sequence = ?",
+                            (event["sequence"],),
+                        )
+                        replacement = enqueue(
+                            db, "/internal/v1/auth/snapshot", {}, timestamp
+                        )
+                        if replacement <= event["sequence"]:
+                            raise AgentError("invalid replacement event sequence")
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                        raise
+                return True
             if status != 200:
                 raise CentralRejected(f"central status {status}")
             try:
@@ -1770,6 +1815,16 @@ class NodeAgent:
                 last_report = int(meta_value(db, "last_report_at"))
             except (TypeError, ValueError):
                 last_report = None
+            try:
+                applied_auth_revision = int(
+                    meta_value(db, APPLIED_AUTH_REVISION_META)
+                )
+                if not bounded_int(
+                    applied_auth_revision, 1, (1 << 63) - 1
+                ):
+                    raise ValueError
+            except (TypeError, ValueError):
+                applied_auth_revision = None
         connections = None
         if mode == "active" and stats_ok:
             with self._connections_lock:
@@ -1785,7 +1840,7 @@ class NodeAgent:
                             for device_id, hostnames in self._connections.items()
                         },
                     }
-        return {
+        payload = {
             "checked_at": timestamp,
             "agent_version": VERSION,
             "mode": mode,
@@ -1800,6 +1855,9 @@ class NodeAgent:
             "last_report_at": last_report,
             "connections": connections,
         }
+        if applied_auth_revision is not None:
+            payload["applied_auth_revision"] = applied_auth_revision
+        return payload
 
     @mode_locked
     def queue_heartbeat(self, timestamp=None):
@@ -2199,6 +2257,7 @@ def self_test():
             "full": True,
             "generated_at": now_ts(),
             "config_version": 7,
+            "auth_revision": 9,
             "migration_source_sha256": migration_digest,
             "devices": [
                 {
@@ -2230,6 +2289,7 @@ def self_test():
         fail_sequences = set()
         traffic_blocks = [device]
         heartbeat_status = [200]
+        snapshot_reply = [(200, json_body(snapshot))]
 
         def fake_post(event):
             deliveries.append(
@@ -2239,7 +2299,7 @@ def self_test():
                 fail_sequences.remove(event["sequence"])
                 raise OSError("lost response")
             if event["path"] == "/internal/v1/auth/snapshot":
-                return 200, json_body(snapshot)
+                return snapshot_reply[0]
             if event["path"] == "/internal/v1/traffic":
                 return 200, json_body(
                     {"ok": True, "blocked_device_ids": list(traffic_blocks)}
@@ -2383,12 +2443,43 @@ def self_test():
             assert validate_snapshot(
                 {**snapshot, "migration_source_sha256": None}, now_ts()
             )
+            legacy_snapshot = {
+                key: value
+                for key, value in snapshot.items()
+                if key not in {"auth_revision", "migration_source_sha256"}
+            }
+            assert validate_snapshot(legacy_snapshot, now_ts())
+            assert validate_snapshot(
+                {
+                    key: value
+                    for key, value in snapshot.items()
+                    if key != "auth_revision"
+                },
+                now_ts(),
+            )
+            assert validate_snapshot(
+                {
+                    key: value
+                    for key, value in snapshot.items()
+                    if key != "migration_source_sha256"
+                },
+                now_ts(),
+            )
+            for invalid_revision in (True, 0, 1 << 63, None, "9"):
+                try:
+                    validate_snapshot(
+                        {**snapshot, "auth_revision": invalid_revision}, now_ts()
+                    )
+                    raise AssertionError("invalid auth revision accepted")
+                except AgentError:
+                    pass
             assert auth_request(credential) == (200, {"ok": True, "id": device})
             assert auth_request("wrong") == (200, {"ok": False, "id": ""})
             assert auth_request(None) == (200, {"ok": False, "id": ""})
             with closing(db_connect(config["db"])) as db:
                 received = int(meta_value(db, "last_sync_at"))
                 assert meta_value(db, MIGRATION_SOURCE_SHA256_META) == migration_digest
+                assert meta_value(db, "applied_auth_revision") == "9"
                 assert db.execute("SELECT COUNT(*) FROM kick_pending").fetchone()[0] == 1
             assert agent.status()["migration_source_sha256"] == migration_digest
             assert authenticate(config["db"], credential, received + CACHE_MAX_AGE) == device
@@ -2412,28 +2503,65 @@ def self_test():
                 pass
             assert authenticate(config["db"], credential) == device
             assert agent.status()["migration_source_sha256"] == migration_digest
-            legacy_snapshot = {
-                key: value
-                for key, value in snapshot.items()
-                if key != "migration_source_sha256"
-            }
             with closing(db_connect(config["db"])) as db:
                 db.execute("BEGIN IMMEDIATE")
                 apply_snapshot(db, legacy_snapshot, now_ts())
                 db.commit()
                 assert meta_value(db, MIGRATION_SOURCE_SHA256_META) is None
+                assert meta_value(db, "applied_auth_revision") is None
+                assert "applied_auth_revision" not in agent.heartbeat_payload()
                 db.execute("BEGIN IMMEDIATE")
                 apply_snapshot(db, snapshot, now_ts())
                 db.commit()
                 assert meta_value(db, MIGRATION_SOURCE_SHA256_META) == migration_digest
+                assert meta_value(db, "applied_auth_revision") == "9"
 
             shadow_hits = len(state["hits"])
             assert agent.collect_traffic_once() is False
             shadow_heartbeat = agent.heartbeat_payload()
             assert shadow_heartbeat["stats"] == {"ok": None}
             assert shadow_heartbeat["connections"] is None
+            assert shadow_heartbeat["applied_auth_revision"] == 9
             assert len(state["hits"]) == shadow_hits
             agent.queue_heartbeat()
+            assert agent.send_once()
+
+            superseded_sequence = agent.queue_snapshot()
+            snapshot_reply[0] = (409, b'{"error":"snapshot_superseded"}')
+            assert agent.send_once()
+            replacement = agent.current_event()
+            assert replacement["path"] == "/internal/v1/auth/snapshot"
+            assert replacement["sequence"] > superseded_sequence
+            snapshot_reply[0] = (200, json_body(snapshot))
+            assert agent.send_once()
+
+            conflict_sequence = agent.queue_snapshot()
+            snapshot_reply[0] = (409, b'{"error":"sequence conflict"}')
+            try:
+                agent.send_once()
+                raise AssertionError("unrelated snapshot conflict was discarded")
+            except CentralRejected:
+                pass
+            assert agent.current_event()["sequence"] == conflict_sequence
+            snapshot_reply[0] = (200, json_body(snapshot))
+            assert agent.send_once()
+
+            rollback_sequence = agent.queue_snapshot()
+            with closing(db_connect(config["db"])) as db:
+                original_next_sequence = meta_value(db, "next_sequence")
+                set_meta(db, "next_sequence", rollback_sequence)
+            snapshot_reply[0] = (409, b'{"error":"snapshot_superseded"}')
+            try:
+                agent.send_once()
+                raise AssertionError("non-increasing replacement sequence was accepted")
+            except AgentError:
+                pass
+            assert agent.current_event()["sequence"] == rollback_sequence
+            with closing(db_connect(config["db"])) as db:
+                set_meta(db, "next_sequence", original_next_sequence)
+            assert agent.send_once()
+            assert agent.current_event()["sequence"] > rollback_sequence
+            snapshot_reply[0] = (200, json_body(snapshot))
             assert agent.send_once()
 
             state["fail_kick"] = True
