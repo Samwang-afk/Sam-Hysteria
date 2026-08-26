@@ -74,6 +74,7 @@ NODE_SIGNATURE_WINDOW_SECONDS = 60
 NODE_EVENT_RETENTION_SECONDS = 300
 NODE_HEARTBEAT_FRESH_SECONDS = 45
 THIRD_PARTY_PORT = 17744
+MAX_SQLITE_INTEGER = (1 << 63) - 1
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BILLING_TIMEZONE_MIGRATION_KEY = "billing_timezone_utc8_v1"
 LEGACY_STATS_DISCARD_PATH = "/var/lib/sam-node-transition/discard-old-stats"
@@ -108,6 +109,15 @@ CREATE TABLE IF NOT EXISTS nodes (
   priority INTEGER NOT NULL DEFAULT 100 CHECK (priority >= 0),
   active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  selectable INTEGER NOT NULL DEFAULT 0 CHECK (selectable IN (0, 1)),
+  line_description TEXT NOT NULL DEFAULT '',
+  accent_token TEXT NOT NULL DEFAULT 'blue'
+    CHECK (accent_token IN ('gold', 'blue', 'orange')),
+  usage_multiplier_tenths INTEGER NOT NULL DEFAULT 10
+    CHECK (usage_multiplier_tenths BETWEEN 1 AND 1000),
+  usage_multiplier_effective_at INTEGER,
+  usage_multiplier_locked_at INTEGER,
+  drain_started_at INTEGER,
   config_version INTEGER NOT NULL DEFAULT 1 CHECK (config_version > 0),
   key_ref TEXT NOT NULL UNIQUE,
   probe_credential_hash BLOB CHECK (
@@ -119,6 +129,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     CHECK (health_status IN ('unknown', 'ok', 'degraded', 'down')),
   health_json TEXT,
   CHECK (active <= enabled),
+  CHECK (selectable <= enabled),
+  CHECK (active <= selectable),
   CHECK ((probe_credential_hash IS NULL) = (probe_device_id IS NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS nodes_one_active
@@ -158,6 +170,7 @@ CREATE TABLE IF NOT EXISTS usage_monthly (
   period_start INTEGER NOT NULL,
   tx INTEGER NOT NULL DEFAULT 0,
   rx INTEGER NOT NULL DEFAULT 0,
+  charged_decibytes INTEGER NOT NULL DEFAULT 0 CHECK (charged_decibytes >= 0),
   PRIMARY KEY (account_id, period_start)
 );
 CREATE TABLE IF NOT EXISTS meta (
@@ -391,6 +404,66 @@ def apply_current_schema(db):
     for name, statement in device_additions.items():
         if name not in device_columns:
             db.execute(statement)
+    node_columns = table_columns(db, "nodes")
+    node_additions = {
+        "selectable": (
+            "ALTER TABLE nodes ADD COLUMN selectable INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (selectable IN (0, 1))"
+        ),
+        "line_description": (
+            "ALTER TABLE nodes ADD COLUMN line_description TEXT NOT NULL DEFAULT ''"
+        ),
+        "accent_token": (
+            "ALTER TABLE nodes ADD COLUMN accent_token TEXT NOT NULL DEFAULT 'blue' "
+            "CHECK (accent_token IN ('gold', 'blue', 'orange'))"
+        ),
+        "usage_multiplier_tenths": (
+            "ALTER TABLE nodes ADD COLUMN usage_multiplier_tenths INTEGER NOT NULL "
+            "DEFAULT 10 CHECK (usage_multiplier_tenths BETWEEN 1 AND 1000)"
+        ),
+        "usage_multiplier_effective_at": (
+            "ALTER TABLE nodes ADD COLUMN usage_multiplier_effective_at INTEGER"
+        ),
+        "usage_multiplier_locked_at": (
+            "ALTER TABLE nodes ADD COLUMN usage_multiplier_locked_at INTEGER"
+        ),
+        "drain_started_at": "ALTER TABLE nodes ADD COLUMN drain_started_at INTEGER",
+    }
+    for name, statement in node_additions.items():
+        if name not in node_columns:
+            db.execute(statement)
+    db.execute("UPDATE nodes SET selectable = 1 WHERE active = 1")
+    for suffix, operation in (("insert", "INSERT"), ("update", "UPDATE")):
+        db.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS nodes_valid_state_{suffix}
+                BEFORE {operation} ON nodes
+                WHEN NEW.selectable > NEW.enabled OR NEW.active > NEW.selectable
+                BEGIN
+                  SELECT RAISE(ABORT, 'invalid node state');
+                END"""
+        )
+    usage_columns = table_columns(db, "usage_monthly")
+    if "charged_decibytes" not in usage_columns:
+        charges = []
+        for row in db.execute(
+            "SELECT account_id, period_start, tx, rx FROM usage_monthly"
+        ):
+            tx, rx = row["tx"], row["rx"]
+            if type(tx) is not int or type(rx) is not int:
+                raise sqlite3.IntegrityError("invalid historical usage")
+            charged = (tx + rx) * 10
+            if not 0 <= charged <= MAX_SQLITE_INTEGER:
+                raise sqlite3.IntegrityError("historical usage is too large")
+            charges.append((charged, row["account_id"], row["period_start"]))
+        db.execute(
+            "ALTER TABLE usage_monthly ADD COLUMN charged_decibytes INTEGER "
+            "NOT NULL DEFAULT 0 CHECK (charged_decibytes >= 0)"
+        )
+        db.executemany(
+            """UPDATE usage_monthly SET charged_decibytes = ?
+                 WHERE account_id = ? AND period_start = ?""",
+            charges,
+        )
 
 
 def ensure_current_schema(db):
@@ -1051,33 +1124,50 @@ def migrate_billing_timezone_utc8(db_path, timestamp=None):
         db.close()
 
 
-def account_limits(db, account_id, timestamp):
-    row = db.execute(
+def account_billing_state(db, account_id, timestamp):
+    account = db.execute(
         """SELECT name, tag, quota_bytes, enabled, expires_at,
                   bonus_period_start, bonus_bytes
              FROM accounts WHERE id = ?""",
         (account_id,),
     ).fetchone()
-    if (not row or not row["enabled"]
-            or (row["expires_at"] is not None and row["expires_at"] <= timestamp)):
+    if not account:
         raise ActivationError
     period_start, period_end = month_bounds(timestamp)
     usage = db.execute(
-        "SELECT tx, rx FROM usage_monthly WHERE account_id = ? AND period_start = ?",
+        """SELECT tx, rx, charged_decibytes FROM usage_monthly
+             WHERE account_id = ? AND period_start = ?""",
         (account_id, period_start),
     ).fetchone()
-    tx = 0 if not usage else usage["tx"]
-    rx = 0 if not usage else usage["rx"]
-    used = tx + rx
-    bonus = row["bonus_bytes"] if row["bonus_period_start"] == period_start else 0
-    quota = row["quota_bytes"] + bonus
-    if used >= quota:
+    tx, rx, charged = (0, 0, 0) if usage is None else tuple(usage)
+    bonus = (
+        account["bonus_bytes"]
+        if account["bonus_period_start"] == period_start
+        else 0
+    )
+    quota = account["quota_bytes"] + bonus
+    if not account["enabled"]:
+        reason = "disabled"
+    elif account["expires_at"] is not None and account["expires_at"] <= timestamp:
+        reason = "expired"
+    elif charged >= quota * 10:
+        reason = "quota_exhausted"
+    else:
+        reason = None
+    return (
+        account, period_start, period_end, tx, rx, charged, bonus, quota, reason
+    )
+
+
+def account_limits(db, account_id, timestamp):
+    state = account_billing_state(db, account_id, timestamp)
+    if state[-1] is not None:
         raise ActivationError
-    return row, period_start, period_end, tx, rx, bonus, quota
+    return state[:-1]
 
 
 def account_payload(db, account_id, timestamp):
-    row, period_start, period_end, tx, rx, _, quota = account_limits(
+    row, period_start, period_end, _, _, charged, _, quota = account_limits(
         db, account_id, timestamp
     )
     return {
@@ -1087,7 +1177,7 @@ def account_payload(db, account_id, timestamp):
             "display_name": f"{row['name']} #{row['tag']}",
         },
         "subscription": {
-            "used_bytes": tx + rx,
+            "used_bytes": charged // 10,
             "quota_bytes": quota,
             "period_start": datetime.datetime.fromtimestamp(
                 period_start, BEIJING_TZ
@@ -1112,12 +1202,12 @@ def subscription_info(db_path, credential, timestamp=None):
         ).fetchone()
         if not row:
             raise ActivationError
-        account, _, period_end, tx, rx, _, quota = account_limits(
+        account, _, period_end, _, _, charged, _, quota = account_limits(
             db, row["account_id"], timestamp
         )
         return {
-            "upload": tx,
-            "download": rx,
+            "upload": 0,
+            "download": charged // 10,
             "total": quota,
             "expire": account["expires_at"] or period_end,
         }
@@ -1319,40 +1409,15 @@ def active_connection(db):
 
 
 def v2_payload(db, account_id, device_id, timestamp):
-    account = db.execute(
-        """SELECT name, tag, quota_bytes, enabled, expires_at,
-                  bonus_period_start, bonus_bytes
-             FROM accounts WHERE id = ?""",
-        (account_id,),
-    ).fetchone()
     device = db.execute(
         "SELECT platform FROM devices WHERE id = ? AND account_id = ?",
         (device_id, account_id),
     ).fetchone()
-    if not account or not device:
+    if not device:
         raise ActivationError
-    period_start, period_end = month_bounds(timestamp)
-    usage = db.execute(
-        "SELECT tx, rx FROM usage_monthly WHERE account_id = ? AND period_start = ?",
-        (account_id, period_start),
-    ).fetchone()
-    tx = 0 if not usage else usage["tx"]
-    rx = 0 if not usage else usage["rx"]
-    bonus = (
-        account["bonus_bytes"]
-        if account["bonus_period_start"] == period_start
-        else 0
-    )
-    quota = account["quota_bytes"] + bonus
-    used = tx + rx
-    if not account["enabled"]:
-        reason = "disabled"
-    elif account["expires_at"] is not None and account["expires_at"] <= timestamp:
-        reason = "expired"
-    elif used >= quota:
-        reason = "quota_exhausted"
-    else:
-        reason = None
+    (
+        account, period_start, period_end, _, _, charged, _, quota, reason
+    ) = account_billing_state(db, account_id, timestamp)
     node, connection = active_connection(db)
     db.execute(
         """UPDATE devices SET last_profile_at = ?, last_node_id = ?
@@ -1373,7 +1438,7 @@ def v2_payload(db, account_id, device_id, timestamp):
             ),
         },
         "subscription": {
-            "used_bytes": used,
+            "used_bytes": charged // 10,
             "quota_bytes": quota,
             "period_start": datetime.datetime.fromtimestamp(
                 period_start, BEIJING_TZ
@@ -1800,9 +1865,12 @@ def device_revoke(db_path, device_id):
 
 
 def _record_stats(
-    db, traffic, online, timestamp, interval, policy_timestamp=None
+    db, traffic, online, timestamp, interval, policy_timestamp=None,
+    usage_multiplier_tenths=10,
 ):
     policy_timestamp = timestamp if policy_timestamp is None else policy_timestamp
+    if not bounded_int(usage_multiplier_tenths, 1, 1000):
+        raise ValueError("invalid usage multiplier")
     hour = timestamp - timestamp % 3600
     cutoff = hour - 90 * 86400
     period_start, _ = month_bounds(timestamp)
@@ -1812,6 +1880,8 @@ def _record_stats(
         row["id"]: row["account_id"]
         for row in db.execute("SELECT id, account_id FROM devices")
     }
+    entries = []
+    monthly_deltas = {}
     for device_id, values in traffic.items():
         if device_id not in known or not isinstance(values, dict):
             continue
@@ -1819,6 +1889,39 @@ def _record_stats(
         rx = values.get("rx", 0)
         if not isinstance(tx, int) or not isinstance(rx, int) or tx < 0 or rx < 0:
             continue
+        raw = tx + rx
+        charged = raw * usage_multiplier_tenths
+        if raw > MAX_SQLITE_INTEGER or charged > MAX_SQLITE_INTEGER:
+            raise ValueError("traffic usage is too large")
+        current = db.execute(
+            "SELECT tx, rx FROM usage_hourly WHERE device_id = ? AND hour = ?",
+            (device_id, hour),
+        ).fetchone()
+        if current and (
+            current["tx"] > MAX_SQLITE_INTEGER - tx
+            or current["rx"] > MAX_SQLITE_INTEGER - rx
+        ):
+            raise ValueError("traffic usage is too large")
+        account_id = known[device_id]
+        accumulated = monthly_deltas.setdefault(account_id, [0, 0, 0])
+        accumulated[0] += tx
+        accumulated[1] += rx
+        accumulated[2] += charged
+        if any(value > MAX_SQLITE_INTEGER for value in accumulated):
+            raise ValueError("traffic usage is too large")
+        entries.append((device_id, account_id, tx, rx, charged))
+    for account_id, delta in monthly_deltas.items():
+        current = db.execute(
+            """SELECT tx, rx, charged_decibytes FROM usage_monthly
+                 WHERE account_id = ? AND period_start = ?""",
+            (account_id, period_start),
+        ).fetchone()
+        if current and any(
+            current[name] > MAX_SQLITE_INTEGER - value
+            for name, value in zip(("tx", "rx", "charged_decibytes"), delta)
+        ):
+            raise ValueError("traffic usage is too large")
+    for device_id, account_id, tx, rx, charged in entries:
         db.execute(
             """INSERT INTO usage_hourly (device_id, hour, tx, rx)
                  VALUES (?, ?, ?, ?)
@@ -1828,12 +1931,15 @@ def _record_stats(
             (device_id, hour, tx, rx),
         )
         db.execute(
-            """INSERT INTO usage_monthly (account_id, period_start, tx, rx)
-                 VALUES (?, ?, ?, ?)
+            """INSERT INTO usage_monthly
+                       (account_id, period_start, tx, rx, charged_decibytes)
+                 VALUES (?, ?, ?, ?, ?)
                  ON CONFLICT(account_id, period_start) DO UPDATE SET
                    tx = tx + excluded.tx,
-                   rx = rx + excluded.rx""",
-            (known[device_id], period_start, tx, rx),
+                   rx = rx + excluded.rx,
+                   charged_decibytes =
+                     charged_decibytes + excluded.charged_decibytes""",
+            (account_id, period_start, tx, rx, charged),
         )
     for device_id, count in online.items():
         if device_id not in known or not isinstance(count, int) or count <= 0:
@@ -1874,9 +1980,10 @@ def _record_stats(
                    ON u.account_id = a.id AND u.period_start = ?
                 WHERE d.enabled = 0 OR a.enabled = 0
                    OR (a.expires_at IS NOT NULL AND a.expires_at <= ?)
-                   OR COALESCE(u.tx, 0) + COALESCE(u.rx, 0) >=
-                      a.quota_bytes + CASE
-                        WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END""",
+                   OR COALESCE(u.charged_decibytes, 0) >=
+                      (a.quota_bytes + CASE
+                        WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END)
+                      * 10""",
             (policy_period_start, policy_timestamp, policy_period_start),
         )
         if row["id"] in online_devices
@@ -2472,7 +2579,7 @@ def node_auth_snapshot(db, node_id, timestamp):
         """SELECT d.id, d.credential_hash, d.enabled AS device_enabled,
                   a.enabled AS account_enabled, a.expires_at, a.quota_bytes,
                   a.bonus_period_start, a.bonus_bytes,
-                  COALESCE(u.tx, 0) + COALESCE(u.rx, 0) AS used
+                  COALESCE(u.charged_decibytes, 0) AS charged_decibytes
              FROM devices d JOIN accounts a ON a.id = d.account_id
         LEFT JOIN usage_monthly u
                ON u.account_id = a.id AND u.period_start = ?
@@ -2486,7 +2593,7 @@ def node_auth_snapshot(db, node_id, timestamp):
             status = "disabled"
         elif row["expires_at"] is not None and row["expires_at"] <= timestamp:
             status = "expired"
-        elif row["used"] >= quota:
+        elif row["charged_decibytes"] >= quota * 10:
             status = "quota_exhausted"
         else:
             status = "allowed"
@@ -2889,7 +2996,8 @@ def record_probe_status(db_path, node_id, status, checked_at=None):
 
 def node_payload(db, node_id, path, data, timestamp, runtime):
     node = db.execute(
-        """SELECT config_version, probe_device_id, health_json
+        """SELECT config_version, probe_device_id, health_json,
+                  usage_multiplier_tenths, usage_multiplier_effective_at
              FROM nodes WHERE id = ? AND enabled = 1""",
         (node_id,),
     ).fetchone()
@@ -2903,9 +3011,22 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         sampled_at, interval, traffic, online = validate_traffic_event(
             data, timestamp, node["probe_device_id"]
         )
-        blocked = _record_stats(
-            db, traffic, online, sampled_at, interval, timestamp
+        effective = (
+            node["usage_multiplier_effective_at"] is not None
+            and sampled_at >= node["usage_multiplier_effective_at"]
         )
+        multiplier = node["usage_multiplier_tenths"] if effective else 10
+        blocked = _record_stats(
+            db, traffic, online, sampled_at, interval, timestamp, multiplier
+        )
+        if effective:
+            db.execute(
+                """UPDATE nodes
+                      SET usage_multiplier_locked_at =
+                            COALESCE(usage_multiplier_locked_at, ?)
+                    WHERE id = ?""",
+                (timestamp, node_id),
+            )
         return 200, {"ok": True, "blocked_device_ids": sorted(blocked)}, None
     if path == "/internal/v1/domains":
         bucket_start, observations = validate_domain_event(
@@ -3293,19 +3414,22 @@ def format_cn_time(timestamp):
 
 def account_admin_view(row, period_start, timestamp):
     item = dict(row)
-    item["used"] = item.get("tx", 0) + item.get("rx", 0)
+    item["charged_decibytes"] = item.get("charged_decibytes", 0)
+    item["used"] = item["charged_decibytes"] // 10
     item["bonus"] = (
         item.get("bonus_bytes", 0)
         if item.get("bonus_period_start") == period_start
         else 0
     )
     item["total"] = item["quota_bytes"] + item["bonus"]
-    item["remaining"] = max(0, item["total"] - item["used"])
+    item["remaining"] = max(
+        0, (item["total"] * 10 - item["charged_decibytes"]) // 10
+    )
     if not item["enabled"]:
         item["status"] = "已停用"
     elif item["expires_at"] is not None and item["expires_at"] <= timestamp:
         item["status"] = "已到期"
-    elif item["used"] >= item["total"]:
+    elif item["charged_decibytes"] >= item["total"] * 10:
         item["status"] = "额度已用完"
     else:
         item["status"] = "正常"
@@ -3324,6 +3448,7 @@ def admin_overview(db_path, timestamp=None):
         rows = list(
             db.execute(
                 """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx,
+                          COALESCE(u.charged_decibytes, 0) AS charged_decibytes,
                           (SELECT COUNT(*) FROM devices d
                              WHERE d.account_id = a.id AND d.enabled = 1
                               AND d.last_seen_at >= ?) AS recent_devices,
@@ -3397,7 +3522,8 @@ def admin_account_detail(db_path, account_id, timestamp=None):
     first_hour = current_hour - (90 * 24 - 1) * 3600
     with closing(db_connect(db_path)) as db:
         row = db.execute(
-            """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx
+            """SELECT a.*, COALESCE(u.tx, 0) AS tx, COALESCE(u.rx, 0) AS rx,
+                      COALESCE(u.charged_decibytes, 0) AS charged_decibytes
                  FROM accounts a
             LEFT JOIN usage_monthly u
                    ON u.account_id = a.id AND u.period_start = ?
@@ -3576,7 +3702,7 @@ def admin_overview_page(data, csrf, flash=None):
 <section><h2>服务概况</h2><div class="metrics">
 <div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
 <div class="metric"><strong>{online}</strong><span>在线设备</span></div>
-<div class="metric"><strong>{format_bytes(data['recent_traffic'])}</strong><span>最近 24 小时总流量</span></div>
+<div class="metric"><strong>{format_bytes(data['recent_traffic'])}</strong><span>最近 24 小时原始流量</span></div>
 <div class="metric"><strong>{updated}</strong><span>流量统计更新时间</span></div></div>
 {'<p class="notice">统计超过两分钟未更新，在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}</section>
 <section><h2>创建自定义激活码</h2><p class="hint">激活后服务期固定 30 天；激活码明文只在创建成功后显示一次。</p>
@@ -3671,7 +3797,7 @@ def admin_account_page(data, csrf, flash=None):
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
 <div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
 <section><h2>最近 90 天小时流量审计</h2><p class="hint">按北京时间（UTC+8）整点汇总该账号全部设备。</p>
-<div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>小时</th><th>上传</th><th>下载</th><th>设备-线路在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
 <h3>当前连接</h3><p class="hint" id="current-connections-status">正在读取；之后每 5 秒更新。</p>
 <div class="table-wrap"><table><thead><tr><th>当前可识别的完整主机名</th></tr></thead>
@@ -5158,11 +5284,12 @@ def node_register(
             db.execute(
                 """INSERT INTO nodes
                        (id, display_name, server_host, port_start, port_end, sni,
-                        priority, active, enabled, config_version, key_ref)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                        priority, active, enabled, selectable, config_version, key_ref)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
                 (
                     node_id, display_name, server_host, port_start, port_end, sni,
-                    priority, int(active), version, os.path.realpath(key_ref),
+                    priority, int(active), int(active), version,
+                    os.path.realpath(key_ref),
                 ),
             )
             db.commit()
@@ -5202,8 +5329,9 @@ def node_config_set(
             else:
                 sql = """UPDATE nodes SET server_host = ?, port_start = ?, port_end = ?,
                                 sni = ?, priority = ?, active = ?, enabled = 1,
+                                selectable = CASE WHEN ? THEN 1 ELSE selectable END,
                                 config_version = ? WHERE id = ?"""
-                parameters.append(int(active))
+                parameters.extend((int(active), int(active)))
             parameters.extend((version, node_id))
             if db.execute(sql, parameters).rowcount != 1:
                 raise ValueError("node not found")
@@ -5226,7 +5354,8 @@ def node_disable(db_path, node_id):
                 raise ValueError("node not found")
             version = next_node_config_version(db)
             db.execute(
-                """UPDATE nodes SET enabled = 0, active = 0, config_version = ?
+                """UPDATE nodes SET enabled = 0, active = 0, selectable = 0,
+                                      config_version = ?
                      WHERE id = ?""",
                 (version, node_id),
             )
@@ -5430,6 +5559,23 @@ def self_test():
                      code_hash BLOB PRIMARY KEY, account_id INTEGER REFERENCES accounts(id),
                      quota_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                      used_at INTEGER, device_id TEXT REFERENCES devices(id));
+                   CREATE TABLE nodes (
+                     id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                     server_host TEXT NOT NULL, port_start INTEGER NOT NULL,
+                     port_end INTEGER NOT NULL, sni TEXT NOT NULL,
+                     priority INTEGER NOT NULL DEFAULT 100,
+                     active INTEGER NOT NULL DEFAULT 0,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     config_version INTEGER NOT NULL DEFAULT 1,
+                     key_ref TEXT NOT NULL UNIQUE,
+                     probe_credential_hash BLOB,
+                     probe_device_id TEXT, last_seen_at INTEGER,
+                     health_status TEXT NOT NULL DEFAULT 'unknown', health_json TEXT);
+                   CREATE TABLE usage_monthly (
+                     account_id INTEGER NOT NULL REFERENCES accounts(id),
+                     period_start INTEGER NOT NULL, tx INTEGER NOT NULL DEFAULT 0,
+                     rx INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (account_id, period_start));
                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"""
             )
             db.execute(
@@ -5440,12 +5586,38 @@ def self_test():
                 "INSERT INTO devices VALUES ('partial_device_01', 7, 'ios', ?, 1, 1, NULL)",
                 (secret_hash(partial_credential),),
             )
+            db.executemany(
+                """INSERT INTO nodes
+                          (id, display_name, server_host, port_start, port_end,
+                           sni, priority, active, enabled, config_version, key_ref)
+                     VALUES (?, ?, ?, 17729, 17749, ?, ?, ?, 1, 1, ?)""",
+                (
+                    (
+                        "partial-active", "Partial active", "192.0.2.71",
+                        "active.example.test", 10, 1, "/tmp/partial-active.key",
+                    ),
+                    (
+                        "partial-standby", "Partial standby", "192.0.2.72",
+                        "standby.example.test", 20, 0, "/tmp/partial-standby.key",
+                    ),
+                ),
+            )
+            db.execute("INSERT INTO usage_monthly VALUES (7, 0, 10, 20)")
             atomic_failure_path = os.path.join(tmp, "atomic-failure.db")
             atomic_failure = sqlite3.connect(atomic_failure_path)
             db.backup(atomic_failure)
             atomic_failure.execute("CREATE TABLE node_events (invalid INTEGER)")
             atomic_failure.commit()
             atomic_failure.close()
+            overflow_migration_path = os.path.join(tmp, "overflow-migration.db")
+            overflow_migration = sqlite3.connect(overflow_migration_path)
+            db.backup(overflow_migration)
+            overflow_migration.execute(
+                "UPDATE usage_monthly SET tx = ?, rx = 0 WHERE account_id = 7",
+                (MAX_SQLITE_INTEGER // 10 + 1,),
+            )
+            overflow_migration.commit()
+            overflow_migration.close()
             corrupt_modern_path = os.path.join(tmp, "corrupt-modern.db")
             corrupt_modern = sqlite3.connect(corrupt_modern_path)
             db.backup(corrupt_modern)
@@ -5474,6 +5646,33 @@ def self_test():
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             })
+            assert table_columns(db, "nodes") == {
+                "id", "display_name", "server_host", "port_start", "port_end",
+                "sni", "priority", "active", "enabled", "selectable",
+                "line_description", "accent_token", "usage_multiplier_tenths",
+                "usage_multiplier_effective_at", "usage_multiplier_locked_at",
+                "drain_started_at", "config_version", "key_ref",
+                "probe_credential_hash", "probe_device_id", "last_seen_at",
+                "health_status", "health_json",
+            }
+            assert db.execute(
+                "SELECT charged_decibytes FROM usage_monthly WHERE account_id = 7"
+            ).fetchone()[0] == 300
+            assert [tuple(row) for row in db.execute(
+                "SELECT id, selectable FROM nodes ORDER BY id"
+            )] == [("partial-active", 1), ("partial-standby", 0)]
+            assert {
+                row["name"] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                )
+            }.issuperset({"nodes_valid_state_insert", "nodes_valid_state_update"})
+            try:
+                db.execute(
+                    "UPDATE nodes SET selectable = 0 WHERE id = 'partial-active'"
+                )
+                raise AssertionError("active unselectable node state accepted")
+            except sqlite3.IntegrityError:
+                pass
             assert not db.execute("PRAGMA foreign_key_check").fetchone()
         try:
             migrate_db(corrupt_modern_path)
@@ -5497,9 +5696,19 @@ def self_test():
         with closing(db_connect(atomic_failure_path)) as db:
             assert "expires_at" not in table_columns(db, "accounts")
             assert table_columns(db, "node_events") == {"invalid"}
-            assert not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
-            ).fetchone()
+            assert "selectable" not in table_columns(db, "nodes")
+            assert "charged_decibytes" not in table_columns(db, "usage_monthly")
+            assert db.execute(
+                "SELECT tx + rx FROM usage_monthly WHERE account_id = 7"
+            ).fetchone()[0] == 30
+        try:
+            migrate_db(overflow_migration_path)
+            raise AssertionError("overflowing historical usage was migrated")
+        except sqlite3.IntegrityError:
+            pass
+        with closing(db_connect(overflow_migration_path)) as db:
+            assert "selectable" not in table_columns(db, "nodes")
+            assert "charged_decibytes" not in table_columns(db, "usage_monthly")
 
         policy_path = os.path.join(tmp, "policy.db")
         with closing(db_connect(policy_path)) as db:
@@ -5567,8 +5776,13 @@ def self_test():
                 (secret_hash("timezone_used_code"), 4 * 1024 ** 3),
             )
             db.execute(
-                "INSERT INTO usage_monthly VALUES (11, ?, ?, ?)",
-                (old_utc_august, 1024 ** 3, 2 * 1024 ** 3),
+                """INSERT INTO usage_monthly
+                          (account_id, period_start, tx, rx, charged_decibytes)
+                     VALUES (11, ?, ?, ?, ?)""",
+                (
+                    old_utc_august, 1024 ** 3, 2 * 1024 ** 3,
+                    3 * 1024 ** 3 * 10,
+                ),
             )
             db.execute(
                 "INSERT INTO usage_hourly VALUES ('timezone_device_01', ?, 7, 8, 9)",
@@ -5670,7 +5884,9 @@ def self_test():
 
         with closing(db_connect(timezone_conflict_path)) as db:
             db.execute(
-                "INSERT INTO usage_monthly VALUES (11, ?, 5, 6)",
+                """INSERT INTO usage_monthly
+                          (account_id, period_start, tx, rx, charged_decibytes)
+                     VALUES (11, ?, 5, 6, 110)""",
                 (beijing_august,),
             )
         try:
@@ -5839,9 +6055,9 @@ def self_test():
             db.execute(
                 """INSERT INTO nodes
                        (id, display_name, server_host, port_start, port_end, sni,
-                        priority, active, enabled, config_version, key_ref)
+                        priority, active, enabled, selectable, config_version, key_ref)
                      VALUES ('test-node', 'Test node', 'node.example.com',
-                             17729, 17749, 'tls.example.com', 1, 1, 1, 3,
+                             17729, 17749, 'tls.example.com', 1, 1, 1, 1, 3,
                              '/run/self-test-node.key')"""
             )
         code = code_create(db_path, timestamp=1_000)
@@ -6331,6 +6547,32 @@ def self_test():
             ).fetchone()
             assert tuple(usage) == (10, 20, 60)
             assert db.execute("SELECT 1 FROM usage_hourly WHERE hour = 0").fetchone() is None
+            before_overflow = tuple(db.execute(
+                """SELECT tx, rx, charged_decibytes FROM usage_monthly
+                     WHERE account_id = ? AND period_start = ?""",
+                (alice_id, month_bounds(1_800_000_000)[0]),
+            ).fetchone())
+        try:
+            record_stats(
+                db_path,
+                {
+                    request["device_id"]: {
+                        "tx": MAX_SQLITE_INTEGER // 10 + 1,
+                        "rx": 0,
+                    }
+                },
+                {},
+                timestamp=1_800_000_000,
+            )
+            raise AssertionError("overflowing billed traffic was accepted")
+        except ValueError:
+            pass
+        with closing(db_connect(db_path)) as db:
+            assert tuple(db.execute(
+                """SELECT tx, rx, charged_decibytes FROM usage_monthly
+                     WHERE account_id = ? AND period_start = ?""",
+                (alice_id, month_bounds(1_800_000_000)[0]),
+            ).fetchone()) == before_overflow
         refreshed = profile(db_path, credential, 1_800_000_001)
         assert refreshed["subscription"]["used_bytes"] == 30
         account_topup(db_path, alice_id, 1024 ** 3, timestamp=1_800_000_001)
@@ -7792,7 +8034,7 @@ def self_test():
             assert response.headers["Profile-Title"] == "Sam's Hysteria2"
             assert response.headers["Profile-Update-Interval"] == "6"
             userinfo = response.headers["Subscription-Userinfo"]
-            assert "upload=70" in userinfo and "download=30" in userinfo
+            assert "upload=0" in userinfo and "download=100" in userinfo
             assert f"total={DEFAULT_QUOTA_BYTES}" in userinfo
         with urllib.request.urlopen(subscription_url + "?format=base64", timeout=2) as response:
             assert base64.b64decode(response.read()).decode("utf-8") == expected_uri
@@ -8097,37 +8339,43 @@ def self_test():
 
         node_instance = "instance_central_01"
 
-        def node_http(path, payload, sequence, instance=node_instance, request_time=None):
+        def node_http(
+            path, payload, sequence, instance=node_instance, request_time=None,
+            node_id="node-b", node_key=golden_key,
+        ):
             body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
             request_time = now_ts() if request_time is None else request_time
             canonical, _ = node_request_canonical(
-                "node-b", instance, sequence, "POST", path, request_time, body
+                node_id, instance, sequence, "POST", path, request_time, body
             )
             headers = (
-                ("X-Sam-Node", "node-b"),
+                ("X-Sam-Node", node_id),
                 ("X-Sam-Instance", instance),
                 ("X-Sam-Sequence", sequence),
                 ("X-Sam-Timestamp", request_time),
                 (
                     "X-Sam-Signature",
                     node_request_signature(
-                        golden_key, "node-b", instance, sequence, "POST", path,
+                        node_key, node_id, instance, sequence, "POST", path,
                         request_time, body,
                     ),
                 ),
             )
             return central_http("POST", path, body, headers), canonical, body
 
-        def assert_signed(response, canonical, sequence, instance=node_instance):
+        def assert_signed(
+            response, canonical, sequence, instance=node_instance,
+            node_id="node-b", node_key=golden_key,
+        ):
             status, headers, raw = response
-            assert headers["x-sam-node"] == "node-b"
+            assert headers["x-sam-node"] == node_id
             assert headers["x-sam-instance"] == instance
             assert headers["x-sam-sequence"] == str(sequence)
             assert headers["x-sam-body-sha256"] == hashlib.sha256(raw).hexdigest()
             assert hmac.compare_digest(
                 headers["x-sam-signature"],
                 node_response_signature(
-                    golden_key, "node-b", instance, sequence, canonical, status,
+                    node_key, node_id, instance, sequence, canonical, status,
                     int(headers["x-sam-timestamp"]), raw,
                 ),
             )
@@ -8645,6 +8893,204 @@ def self_test():
             assert json.loads(policy_response[2])["blocked_device_ids"] == [
                 central_device_2
             ]
+
+            mixed_request_time = now_ts()
+            multiplier_effective_at = mixed_request_time - 10
+            node_config_set(
+                central_path, "node-a", "192.0.2.10", 17729, 17749,
+                "a.example.test", 20, False,
+            )
+            with closing(db_connect(central_path)) as db:
+                db.execute("UPDATE accounts SET expires_at = NULL WHERE id = 2")
+                db.execute(
+                    """UPDATE nodes
+                          SET usage_multiplier_tenths = 22,
+                              usage_multiplier_effective_at = ?,
+                              usage_multiplier_locked_at = NULL
+                        WHERE id = 'node-b'""",
+                    (multiplier_effective_at,),
+                )
+            node_a_instance = "mixed_node_a_0001"
+            node_a_traffic = {
+                "sampled_at": mixed_request_time - 5,
+                "interval_seconds": 5,
+                "traffic": {central_device_2: {"tx": 120, "rx": 0}},
+                "online": {},
+            }
+            node_a_response, node_a_canonical, _ = node_http(
+                "/internal/v1/traffic", node_a_traffic, 0,
+                instance=node_a_instance, request_time=mixed_request_time,
+                node_id="node-a", node_key=bytes(reversed(range(32))),
+            )
+            assert node_a_response[0] == 200
+            assert_signed(
+                node_a_response, node_a_canonical, 0, node_a_instance,
+                "node-a", bytes(reversed(range(32))),
+            )
+
+            before_effective = {
+                "sampled_at": multiplier_effective_at - 1,
+                "interval_seconds": 5,
+                "traffic": {central_device_2: {"tx": 50, "rx": 0}},
+                "online": {},
+            }
+            before_response, before_canonical, _ = node_http(
+                "/internal/v1/traffic", before_effective, 13,
+                request_time=mixed_request_time,
+            )
+            assert before_response[0] == 200
+            assert_signed(before_response, before_canonical, 13)
+            with closing(db_connect(central_path)) as db:
+                assert db.execute(
+                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0] is None
+
+            at_effective = {
+                "sampled_at": multiplier_effective_at,
+                "interval_seconds": 5,
+                "traffic": {},
+                "online": {},
+            }
+            at_response, at_canonical, _ = node_http(
+                "/internal/v1/traffic", at_effective, 14,
+                request_time=mixed_request_time,
+            )
+            assert at_response[0] == 200
+            assert_signed(at_response, at_canonical, 14)
+            with closing(db_connect(central_path)) as db:
+                locked_at = db.execute(
+                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0]
+                assert locked_at == mixed_request_time
+
+            after_effective = {
+                "sampled_at": multiplier_effective_at + 1,
+                "interval_seconds": 5,
+                "traffic": {central_device_2: {"tx": 50, "rx": 0}},
+                "online": {},
+            }
+            after_response, after_canonical, _ = node_http(
+                "/internal/v1/traffic", after_effective, 15,
+                request_time=mixed_request_time,
+            )
+            assert after_response[0] == 200
+            assert_signed(after_response, after_canonical, 15)
+            retry_after, retry_after_canonical, _ = node_http(
+                "/internal/v1/traffic", after_effective, 15,
+                request_time=mixed_request_time,
+            )
+            assert retry_after == after_response
+            assert_signed(retry_after, retry_after_canonical, 15)
+
+            period_start, next_period_start = month_bounds(mixed_request_time)
+            session_token = "central_session_two_0001"
+            with closing(db_connect(central_path)) as db:
+                assert tuple(db.execute(
+                    """SELECT tx + rx, charged_decibytes FROM usage_monthly
+                         WHERE account_id = 2 AND period_start = ?""",
+                    (period_start,),
+                ).fetchone()) == (220, 2800)
+                assert db.execute(
+                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                ).fetchone()[0] == locked_at
+                assert db.execute(
+                    """SELECT COALESCE(SUM(tx + rx), 0) FROM usage_hourly h
+                         JOIN devices d ON d.id = h.device_id
+                        WHERE d.account_id = 2"""
+                ).fetchone()[0] == 220
+                db.execute(
+                    "INSERT INTO account_sessions VALUES (?, 2, ?, ?, ?)",
+                    (
+                        secret_hash(session_token), central_device_2,
+                        mixed_request_time - 1, next_period_start + 86400,
+                    ),
+                )
+                snapshot = node_auth_snapshot(db, "node-b", mixed_request_time)
+                snapshot_device = next(
+                    item for item in snapshot["devices"]
+                    if item["device_id"] == central_device_2
+                )
+                assert snapshot_device["status"] == "allowed"
+
+            assert profile(
+                central_path, "central-credential-two", mixed_request_time
+            )["subscription"]["used_bytes"] == 280
+            billed_subscription = subscription_info(
+                central_path, "central-credential-two", mixed_request_time
+            )
+            assert billed_subscription["upload"] == 0
+            assert billed_subscription["download"] == 280
+            billed_v2 = v2_profile(
+                central_path, session_token, mixed_request_time
+            )
+            assert billed_v2["subscription"]["used_bytes"] == 280
+            assert billed_v2["access"] == {"allowed": True, "reason": None}
+            overview_account = next(
+                item for item in admin_overview(
+                    central_path, mixed_request_time
+                )["accounts"] if item["id"] == 2
+            )
+            detail_account = admin_account_detail(
+                central_path, 2, mixed_request_time
+            )["account"]
+            assert overview_account["used"] == detail_account["used"] == 280
+            assert overview_account["status"] == detail_account["status"] == "正常"
+            assert v2_profile(
+                central_path, session_token, next_period_start
+            )["subscription"]["used_bytes"] == 0
+
+            with closing(db_connect(central_path)) as db:
+                db.execute("UPDATE accounts SET quota_bytes = 280 WHERE id = 2")
+            quota_check = {
+                "sampled_at": multiplier_effective_at + 2,
+                "interval_seconds": 5,
+                "traffic": {},
+                "online": {central_device_2: 1},
+            }
+            quota_response, quota_canonical, _ = node_http(
+                "/internal/v1/traffic", quota_check, 16,
+                request_time=mixed_request_time,
+            )
+            assert quota_response[0] == 200
+            assert_signed(quota_response, quota_canonical, 16)
+            assert json.loads(quota_response[2])["blocked_device_ids"] == [
+                central_device_2
+            ]
+            exhausted_v2 = v2_profile(
+                central_path, session_token, mixed_request_time
+            )
+            assert exhausted_v2["access"] == {
+                "allowed": False, "reason": "quota_exhausted",
+            }
+            with closing(db_connect(central_path)) as db:
+                exhausted_snapshot = node_auth_snapshot(
+                    db, "node-b", mixed_request_time
+                )
+                assert next(
+                    item for item in exhausted_snapshot["devices"]
+                    if item["device_id"] == central_device_2
+                )["status"] == "quota_exhausted"
+            exhausted_overview = next(
+                item for item in admin_overview(
+                    central_path, mixed_request_time
+                )["accounts"] if item["id"] == 2
+            )
+            exhausted_detail = admin_account_detail(
+                central_path, 2, mixed_request_time
+            )["account"]
+            assert exhausted_overview["status"] == "额度已用完"
+            assert exhausted_detail["status"] == "额度已用完"
+            assert authenticate(
+                central_path, "central-credential-two", mixed_request_time
+            ) is None
+            for billed_consumer in (profile, subscription_info):
+                try:
+                    billed_consumer(
+                        central_path, "central-credential-two", mixed_request_time
+                    )
+                    raise AssertionError("exhausted billed account was accepted")
+                except ActivationError:
+                    pass
         finally:
             central.shutdown()
             central.server_close()

@@ -22,6 +22,20 @@ CORE_TABLES = (
 )
 ADMIN_PRIMARY = {"admin_salt", "admin_hash", "admin_version"}
 ADMIN_STEPUP = {"admin_stepup_salt", "admin_stepup_hash"}
+EXPECTED_USAGE_MONTHLY_COLUMNS = {
+    "account_id", "period_start", "tx", "rx", "charged_decibytes",
+}
+EXPECTED_NODE_COLUMNS = {
+    "id", "display_name", "server_host", "port_start", "port_end", "sni",
+    "priority", "active", "enabled", "selectable", "line_description",
+    "accent_token", "usage_multiplier_tenths", "usage_multiplier_effective_at",
+    "usage_multiplier_locked_at", "drain_started_at", "config_version",
+    "key_ref", "probe_credential_hash", "probe_device_id", "last_seen_at",
+    "health_status", "health_json",
+}
+EXPECTED_NODE_STATE_TRIGGERS = {
+    "nodes_valid_state_insert", "nodes_valid_state_update",
+}
 
 
 class ValidationError(Exception):
@@ -258,6 +272,60 @@ def verify_quota_policy(db):
     return {"owner": owner, "others": others, "unused_codes": unused_codes}
 
 
+def verify_metered_schema(db, backfilled_usage, migrated_selectable):
+    require(
+        set(table_columns(db, "usage_monthly"))
+        == EXPECTED_USAGE_MONTHLY_COLUMNS,
+        "usage_monthly schema is not current",
+    )
+    require(
+        set(table_columns(db, "nodes")) == EXPECTED_NODE_COLUMNS,
+        "nodes schema is not current",
+    )
+    triggers = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'nodes'"
+        )
+    }
+    require(
+        EXPECTED_NODE_STATE_TRIGGERS.issubset(triggers),
+        "node state triggers are missing",
+    )
+    if backfilled_usage:
+        require(
+            not db.execute(
+                """SELECT 1 FROM usage_monthly
+                     WHERE charged_decibytes != (tx + rx) * 10 LIMIT 1"""
+            ).fetchone(),
+            "historical billed usage was not backfilled at 1.0x",
+        )
+    if migrated_selectable:
+        require(
+            not db.execute(
+                "SELECT 1 FROM nodes WHERE selectable != active LIMIT 1"
+            ).fetchone(),
+            "legacy node selection state was not migrated",
+        )
+    require(
+        not db.execute(
+            """SELECT 1 FROM nodes
+                 WHERE selectable > enabled OR active > selectable LIMIT 1"""
+        ).fetchone(),
+        "invalid node state exists",
+    )
+    return {
+        "charged_rows": count_rows(db, "usage_monthly"),
+        "active_selectable": db.execute(
+            "SELECT count(*) FROM nodes WHERE active = 1 AND selectable = 1"
+        ).fetchone()[0],
+        "inactive_unselectable": db.execute(
+            "SELECT count(*) FROM nodes WHERE active = 0 AND selectable = 0"
+        ).fetchone()[0],
+        "triggers": sorted(EXPECTED_NODE_STATE_TRIGGERS),
+    }
+
+
 def validate(source_path):
     source_path = os.path.abspath(source_path)
     require(os.path.isfile(source_path), "source database does not exist")
@@ -285,6 +353,14 @@ def validate(source_path):
             }
             before_activation = activation_state(before)
             before_usage = usage_totals(before)
+            backfilled_usage = (
+                "usage_monthly" not in tables
+                or "charged_decibytes" not in table_columns(before, "usage_monthly")
+            )
+            migrated_selectable = (
+                "nodes" not in tables
+                or "selectable" not in table_columns(before, "nodes")
+            )
             used_code_quota_digest = None
             if not policy_existed and "quota_bytes" in table_columns(before, "activation_codes"):
                 used_code_quota_digest = row_digest(
@@ -317,6 +393,9 @@ def validate(source_path):
                 ) == used_code_quota_digest, "a used activation code quota changed")
             validate_admin_meta(meta_rows(after), True)
             quota = verify_quota_policy(after)
+            metered_schema = verify_metered_schema(
+                after, backfilled_usage, migrated_selectable
+            )
             first_digest = database_digest(after)
 
         require(control.init_db(migrated_path) is None,
@@ -325,6 +404,12 @@ def validate(source_path):
             check_integrity(second, "second initialization")
             require(database_digest(second) == first_digest,
                     "second initialization was not idempotent")
+            require(
+                verify_metered_schema(
+                    second, backfilled_usage, migrated_selectable
+                ) == metered_schema,
+                "metered schema changed on second initialization",
+            )
 
         return {
             "activation_codes": before_activation,
@@ -332,6 +417,7 @@ def validate(source_path):
             "counts": counts,
             "digests": {"preserved": before_digest, "post_init": first_digest},
             "integrity": "ok",
+            "metered_schema": metered_schema,
             "quota_policy": quota,
             "usage_totals": before_usage,
             "idempotent": True,
@@ -356,6 +442,18 @@ def self_test():
                   code_hash BLOB PRIMARY KEY, account_id INTEGER REFERENCES accounts(id),
                   quota_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                   used_at INTEGER, device_id TEXT REFERENCES devices(id));
+                CREATE TABLE nodes (
+                  id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                  server_host TEXT NOT NULL, port_start INTEGER NOT NULL,
+                  port_end INTEGER NOT NULL, sni TEXT NOT NULL,
+                  priority INTEGER NOT NULL DEFAULT 100,
+                  active INTEGER NOT NULL DEFAULT 0,
+                  enabled INTEGER NOT NULL DEFAULT 1,
+                  config_version INTEGER NOT NULL DEFAULT 1,
+                  key_ref TEXT NOT NULL UNIQUE,
+                  probe_credential_hash BLOB, probe_device_id TEXT,
+                  last_seen_at INTEGER,
+                  health_status TEXT NOT NULL DEFAULT 'unknown', health_json TEXT);
                 CREATE TABLE usage_hourly (
                   device_id TEXT NOT NULL REFERENCES devices(id), hour INTEGER NOT NULL,
                   tx INTEGER NOT NULL, rx INTEGER NOT NULL, online_seconds INTEGER NOT NULL,
@@ -379,6 +477,22 @@ def self_test():
             db.execute("INSERT INTO usage_hourly VALUES ('device-1', 0, 10, 20, 30)")
             db.execute("INSERT INTO usage_monthly VALUES (2, 0, 10, 20)")
             db.executemany(
+                """INSERT INTO nodes
+                          (id, display_name, server_host, port_start, port_end,
+                           sni, priority, active, enabled, config_version, key_ref)
+                     VALUES (?, ?, ?, 17729, 17749, ?, ?, ?, 1, 1, ?)""",
+                (
+                    (
+                        "node-active", "Node active", "192.0.2.1",
+                        "active.example.test", 10, 1, "/tmp/node-active.key",
+                    ),
+                    (
+                        "node-standby", "Node standby", "192.0.2.2",
+                        "standby.example.test", 20, 0, "/tmp/node-standby.key",
+                    ),
+                ),
+            )
+            db.executemany(
                 "INSERT INTO meta VALUES (?, ?)",
                 (("admin_salt", base64.urlsafe_b64encode(bytes(16)).decode()),
                  ("admin_hash", base64.urlsafe_b64encode(bytes(32)).decode()),
@@ -397,6 +511,12 @@ def self_test():
             "linked_account": 2, "linked_device": 1,
         }
         assert result["quota_policy"] == {"owner": 1, "others": 1, "unused_codes": 1}
+        assert result["metered_schema"] == {
+            "charged_rows": 1,
+            "active_selectable": 1,
+            "inactive_unselectable": 1,
+            "triggers": ["nodes_valid_state_insert", "nodes_valid_state_update"],
+        }
         assert result["idempotent"] is True
     print("self-test: OK")
 
