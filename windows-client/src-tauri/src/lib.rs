@@ -8,13 +8,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "windows")]
 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-#[cfg(target_os = "windows")]
 use std::{
-    collections::VecDeque,
-    io::{Read, Write},
-    sync::Arc,
-};
-use std::{
+    collections::BTreeMap,
     fs,
     net::{IpAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
@@ -23,14 +18,19 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "windows")]
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    sync::Arc,
+};
 #[cfg(target_os = "macos")]
 use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
 };
 use tauri::{
-    menu::MenuBuilder, tray::TrayIconBuilder, AppHandle, Emitter, Manager, RunEvent, State,
-    WindowEvent,
+    menu::MenuBuilder, tray::TrayIconBuilder, AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
 #[cfg(target_os = "windows")]
 use windows::{
@@ -152,12 +152,45 @@ impl Default for Access {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RemoteConnection {
     server: String,
     tls: Tls,
     node_id: String,
     config_version: u64,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct KnownNodeConfig {
+    config_version: u64,
+    server: String,
+    sni: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+struct NodeEntry {
+    node_id: String,
+    display_name: String,
+    line_description: String,
+    accent_token: String,
+    usage_multiplier_tenths: u16,
+    #[serde(rename = "default")]
+    is_default: bool,
+    selectable: bool,
+    available: bool,
+    status: String,
+    unavailable_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NodeDirectoryPayload {
+    nodes: Vec<NodeEntry>,
+}
+
+#[derive(Deserialize)]
+struct NodeConfigPayload {
+    connection: RemoteConnection,
 }
 
 #[derive(Deserialize)]
@@ -172,17 +205,15 @@ struct V2Payload {
     access: Access,
 }
 
-#[derive(Deserialize)]
-struct Profile {
-    account: Account,
-    subscription: Subscription,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     device_id: String,
     mode: String,
     tip_seen: bool,
+    #[serde(default)]
+    selected_node_id: String,
+    #[serde(default)]
+    known_node_configs: BTreeMap<String, KnownNodeConfig>,
 }
 
 #[derive(Clone, Serialize)]
@@ -204,6 +235,15 @@ struct ClientState {
     can_auto_claim: bool,
     migration_error: String,
     node_id: String,
+    selected_node_id: String,
+}
+
+struct LifecycleGate(Mutex<()>);
+
+struct ReadyCore {
+    core: CoreProcess,
+    api_port: u16,
+    api_secret: String,
 }
 
 struct CoreProcess {
@@ -307,6 +347,8 @@ impl Runtime {
                 device_id: random_hex(16)?,
                 mode: "rule".into(),
                 tip_seen: false,
+                selected_node_id: String::new(),
+                known_node_configs: BTreeMap::new(),
             });
         let tip = if settings.tip_seen {
             let index = SystemTime::now()
@@ -319,9 +361,11 @@ impl Runtime {
             settings.tip_seen = true;
             FIRST_TIP.to_string()
         };
-        fs::write(&settings_path, serde_json::to_vec(&settings).unwrap())
-            .map_err(|error| error.to_string())?;
         let session = load_session(&data_dir);
+        if let Some(session) = session.as_ref() {
+            remember_node(&mut settings, &session.connection);
+        }
+        atomic_private_write(&settings_path, &serde_json::to_vec(&settings).unwrap())?;
         let runtime_dir = data_dir.join("runtime");
         if runtime_dir.exists() && stale_error.is_none() {
             let _ = fs::remove_file(runtime_dir.join("config.json"));
@@ -347,14 +391,6 @@ impl Runtime {
             last_traffic: Instant::now(),
             migration_error: String::new(),
         })
-    }
-
-    fn save_settings(&self) -> Result<(), String> {
-        fs::write(
-            self.data_dir.join("settings.json"),
-            serde_json::to_vec(&self.settings).unwrap(),
-        )
-        .map_err(|error| error.to_string())
     }
 
     fn state(&self) -> ClientState {
@@ -410,6 +446,14 @@ impl Runtime {
                 .filter(|node_id| !node_id.is_empty())
                 .unwrap_or("当前节点")
                 .to_string(),
+            selected_node_id: if self.settings.selected_node_id.is_empty() {
+                self.session
+                    .as_ref()
+                    .map(|session| session.connection.node_id.clone())
+                    .unwrap_or_default()
+            } else {
+                self.settings.selected_node_id.clone()
+            },
         }
     }
 }
@@ -584,18 +628,22 @@ fn clear_pending_auth(_data_dir: &Path) {
     let _ = delete_generic_password(KEYCHAIN_SERVICE, "pending-device-auth");
 }
 
-fn pending_credentials(runtime: &mut Runtime) -> Result<(String, String), String> {
-    if let Some(auth) = load_pending_auth(&runtime.data_dir) {
-        return Ok((runtime.settings.device_id.clone(), auth));
+fn pending_credentials(
+    data_dir: &Path,
+    settings: &mut Settings,
+) -> Result<(String, String), String> {
+    if let Some(auth) = load_pending_auth(data_dir) {
+        return Ok((settings.device_id.clone(), auth));
     }
     let device_id = random_hex(16)?;
     let auth = random_device_auth()?;
-    runtime.settings.device_id = device_id.clone();
-    runtime.save_settings()?;
-    store_pending_auth(&runtime.data_dir, &auth)?;
+    settings.device_id = device_id.clone();
+    store_settings(data_dir, settings)?;
+    store_pending_auth(data_dir, &auth)?;
     Ok((device_id, auth))
 }
 
+#[cfg(test)]
 fn persist_session(
     data_dir: &Path,
     current: &mut Option<Session>,
@@ -603,6 +651,50 @@ fn persist_session(
 ) -> Result<(), String> {
     store_session(data_dir, &candidate)?;
     *current = Some(candidate);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn clear_stored_session(data_dir: &Path) -> Result<(), String> {
+    match fs::remove_file(data_dir.join("session.bin")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_stored_session(_data_dir: &Path) -> Result<(), String> {
+    delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+        .map_err(|error| format!("无法回滚登录凭据：{error}"))
+}
+
+fn store_settings(data_dir: &Path, settings: &Settings) -> Result<(), String> {
+    atomic_private_write(
+        &data_dir.join("settings.json"),
+        &serde_json::to_vec(settings).map_err(|error| error.to_string())?,
+    )
+}
+
+fn persist_session_settings(
+    data_dir: &Path,
+    old_session: Option<&Session>,
+    candidate: &Session,
+    settings: &Settings,
+) -> Result<(), String> {
+    store_session(data_dir, candidate).map_err(|_| "无法保存账号资料，旧连接已保留".to_string())?;
+    if let Err(error) = store_settings(data_dir, settings) {
+        let rollback = match old_session {
+            Some(old) => store_session(data_dir, old),
+            None => clear_stored_session(data_dir),
+        };
+        return Err(match rollback {
+            Ok(()) => format!("无法保存线路选择，旧连接已保留：{error}"),
+            Err(rollback_error) => {
+                format!("无法保存线路选择，且登录凭据回滚失败：{error}；{rollback_error}")
+            }
+        });
+    }
     Ok(())
 }
 
@@ -618,17 +710,6 @@ fn activate_request(code: &str, account_name: &str, device_id: &str) -> Result<S
         .json(&json!({"code": code, "account_name": account_name, "device_id": device_id, "platform": PLATFORM}))
         .send().and_then(|response| response.error_for_status()).map_err(|_| "激活失败".to_string())?
         .json().map_err(|_| "激活失败".to_string())
-}
-
-fn profile_request(auth: &str) -> Result<Profile, String> {
-    api_client()?
-        .get(format!("{ACCOUNT_API}/v1/profile"))
-        .bearer_auth(auth)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|_| "账号资料刷新失败".to_string())?
-        .json()
-        .map_err(|error| error.to_string())
 }
 
 fn v2_response(request: reqwest::blocking::RequestBuilder) -> Result<V2Payload, String> {
@@ -668,6 +749,48 @@ fn v2_profile_request(token: &str) -> Result<V2Payload, String> {
             .get(format!("{ACCOUNT_API}/api/v2/profile"))
             .bearer_auth(token),
     )
+}
+
+fn nodes_request(token: &str) -> Result<Vec<NodeEntry>, String> {
+    Ok(api_client()?
+        .get(format!("{ACCOUNT_API}/api/v2/nodes"))
+        .bearer_auth(token)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|_| "线路目录暂时不可用".to_string())?
+        .json::<NodeDirectoryPayload>()
+        .map_err(|_| "线路目录响应无效".to_string())?
+        .nodes)
+}
+
+fn node_config_request(token: &str, requested: &str) -> Result<RemoteConnection, String> {
+    let response = api_client()?
+        .post(format!("{ACCOUNT_API}/api/v2/nodes/config"))
+        .bearer_auth(token)
+        .json(&json!({"node_id": requested}))
+        .send()
+        .map_err(|error| {
+            if error.is_timeout() {
+                "线路配置请求超时，旧线路已保留".to_string()
+            } else {
+                "线路配置暂时不可用，旧线路已保留".to_string()
+            }
+        })?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ACCOUNT_AUTH_ERROR.into());
+    }
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Err("该线路当前不可用，旧线路已保留".into());
+    }
+    let payload = response
+        .error_for_status()
+        .map_err(|_| "线路配置暂时不可用，旧线路已保留".to_string())?
+        .json::<NodeConfigPayload>()
+        .map_err(|_| "线路配置响应无效，旧线路已保留".to_string())?;
+    if payload.connection.node_id != requested {
+        return Err("线路配置与请求不匹配，旧线路已保留".into());
+    }
+    Ok(payload.connection)
 }
 
 fn login_request(
@@ -776,43 +899,117 @@ fn resolve_server_ip(server: &str) -> Result<IpAddr, String> {
     fallback.ok_or_else(|| "无法解析节点地址，请检查 DNS".into())
 }
 
+fn validate_known_node(
+    known: &BTreeMap<String, KnownNodeConfig>,
+    node_id: &str,
+    config_version: u64,
+    server: &str,
+    sni: &str,
+) -> Result<(), String> {
+    if node_id.is_empty() || config_version == 0 || sni.trim().is_empty() {
+        return Err("线路配置响应无效，旧线路已保留".into());
+    }
+    parse_server_endpoint(server)?;
+    if let Some(previous) = known.get(node_id) {
+        if config_version < previous.config_version {
+            return Err("线路配置版本回退，旧线路已保留".into());
+        }
+        if config_version == previous.config_version
+            && (server != previous.server || sni != previous.sni)
+        {
+            return Err("线路配置版本冲突，旧线路已保留".into());
+        }
+    }
+    Ok(())
+}
+
+fn remember_node(settings: &mut Settings, connection: &Connection) {
+    if connection.node_id.is_empty() || connection.config_version == 0 {
+        return;
+    }
+    let should_update = settings
+        .known_node_configs
+        .get(&connection.node_id)
+        .is_none_or(|known| connection.config_version > known.config_version);
+    if should_update {
+        settings.known_node_configs.insert(
+            connection.node_id.clone(),
+            KnownNodeConfig {
+                config_version: connection.config_version,
+                server: connection.server.clone(),
+                sni: connection.tls.sni.clone(),
+            },
+        );
+    }
+    if settings.selected_node_id.is_empty() {
+        settings.selected_node_id = connection.node_id.clone();
+    }
+}
+
+fn merge_node_connection(
+    current: &Session,
+    requested: &str,
+    remote: RemoteConnection,
+    known: &BTreeMap<String, KnownNodeConfig>,
+) -> Result<Session, String> {
+    if remote.node_id != requested {
+        return Err("线路配置与请求不匹配，旧线路已保留".into());
+    }
+    validate_known_node(
+        known,
+        &remote.node_id,
+        remote.config_version,
+        &remote.server,
+        &remote.tls.sni,
+    )?;
+    let mut candidate = current.clone();
+    candidate.connection = Connection {
+        server: remote.server,
+        auth: current.connection.auth.clone(),
+        tls: remote.tls,
+        node_id: remote.node_id,
+        config_version: remote.config_version,
+    };
+    Ok(candidate)
+}
+
 fn merge_v2(
     current: Option<&Session>,
     local_auth: &str,
     response: V2Payload,
+    selected_node_id: &str,
+    known: &BTreeMap<String, KnownNodeConfig>,
 ) -> Result<Session, String> {
-    if local_auth.is_empty() || response.connection.config_version == 0 {
+    if local_auth.is_empty() {
         return Err("账号服务响应无效，旧连接已保留".into());
     }
-    parse_server_endpoint(&response.connection.server)?;
-    if let Some(old) = current {
-        let versioned = old.account_session.is_some() && !old.connection.node_id.is_empty();
-        if versioned && response.connection.config_version < old.connection.config_version {
-            return Err("节点配置版本回退，旧连接已保留".into());
-        }
-        if versioned
-            && response.connection.config_version == old.connection.config_version
-            && (response.connection.server != old.connection.server
-                || response.connection.tls.sni != old.connection.tls.sni
-                || response.connection.node_id != old.connection.node_id)
-        {
-            return Err("节点配置版本冲突，旧连接已保留".into());
-        }
+    let preserved_connection = (!selected_node_id.is_empty())
+        .then(|| current.map(|session| session.connection.clone()))
+        .flatten();
+    if preserved_connection.is_none() {
+        validate_known_node(
+            known,
+            &response.connection.node_id,
+            response.connection.config_version,
+            &response.connection.server,
+            &response.connection.tls.sni,
+        )?;
     }
     let account_session = response
         .session
         .or_else(|| current.and_then(|session| session.account_session.clone()))
         .ok_or("账号会话缺失，旧连接已保留")?;
+    let connection = preserved_connection.unwrap_or(Connection {
+        server: response.connection.server,
+        auth: local_auth.to_string(),
+        tls: response.connection.tls,
+        node_id: response.connection.node_id,
+        config_version: response.connection.config_version,
+    });
     Ok(Session {
         account: response.account,
         subscription: response.subscription,
-        connection: Connection {
-            server: response.connection.server,
-            auth: local_auth.to_string(),
-            tls: response.connection.tls,
-            node_id: response.connection.node_id,
-            config_version: response.connection.config_version,
-        },
+        connection,
         account_session: Some(account_session),
         migration: response
             .migration
@@ -822,7 +1019,12 @@ fn merge_v2(
     })
 }
 
-fn refresh_candidate(session: &Session, device_id: &str) -> Result<Session, String> {
+fn refresh_candidate(
+    session: &Session,
+    device_id: &str,
+    selected_node_id: &str,
+    known: &BTreeMap<String, KnownNodeConfig>,
+) -> Result<Session, String> {
     let response = match session.account_session.as_ref() {
         Some(account_session) => match v2_profile_request(&account_session.token) {
             Err(error) if should_retry_upgrade(session, &error) => {
@@ -832,7 +1034,42 @@ fn refresh_candidate(session: &Session, device_id: &str) -> Result<Session, Stri
         },
         None => upgrade_request(&session.connection.auth, device_id),
     }?;
-    merge_v2(Some(session), &session.connection.auth, response)
+    let candidate = merge_v2(
+        Some(session),
+        &session.connection.auth,
+        response,
+        selected_node_id,
+        known,
+    )?;
+    if session_error(&candidate).is_some() || selected_node_id.is_empty() {
+        return Ok(candidate);
+    }
+    let token = candidate
+        .account_session
+        .as_ref()
+        .ok_or("账号会话缺失，旧连接已保留")?
+        .token
+        .clone();
+    let remote = node_config_request(&token, selected_node_id)?;
+    merge_node_connection(&candidate, selected_node_id, remote, known)
+}
+
+fn resolve_selected_connection(
+    candidate: Session,
+    selected_node_id: &str,
+    known: &BTreeMap<String, KnownNodeConfig>,
+) -> Result<Session, String> {
+    if selected_node_id.is_empty() || session_error(&candidate).is_some() {
+        return Ok(candidate);
+    }
+    let token = candidate
+        .account_session
+        .as_ref()
+        .ok_or("账号会话缺失，旧连接已保留")?
+        .token
+        .clone();
+    let remote = node_config_request(&token, selected_node_id)?;
+    merge_node_connection(&candidate, selected_node_id, remote, known)
 }
 
 fn should_retry_upgrade(session: &Session, error: &str) -> bool {
@@ -901,6 +1138,30 @@ fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .ok_or("私密文件路径缺少文件名")?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", random_hex(16)?));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        fs::rename(&temporary, path).map_err(|error| error.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -1721,151 +1982,38 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     }
 }
 
-trait CommandFlags {
-    fn creation_flags(&mut self, flags: u32) -> &mut Self;
+fn local_api_ready(client: &Client, api_port: u16, api_secret: &str) -> bool {
+    client
+        .get(format!("http://127.0.0.1:{api_port}/connections"))
+        .bearer_auth(api_secret)
+        .send()
+        .is_ok_and(|response| response.status().is_success())
 }
+
 #[cfg(target_os = "windows")]
-impl CommandFlags for Command {
-    fn creation_flags(&mut self, flags: u32) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        CommandExt::creation_flags(self, flags)
-    }
+fn early_core_error(core: &mut CoreProcess, data_dir: &Path, exit_status: &str) -> String {
+    let stderr = core.finish_stderr();
+    let report = format!("{exit_status}\n{stderr}");
+    let _ = fs::write(data_dir.join("runtime/core-last-error.log"), report);
+    stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| format!("VPN Core 启动失败：{}", line.trim()))
+        .unwrap_or_else(|| format!("VPN Core 启动失败（{exit_status}）"))
 }
 
 #[cfg(target_os = "macos")]
-impl CommandFlags for Command {
-    fn creation_flags(&mut self, _flags: u32) -> &mut Self {
-        self
-    }
+fn early_core_error(_core: &mut CoreProcess, _data_dir: &Path, exit_status: &str) -> String {
+    format!("VPN Core 启动失败（{exit_status}）")
 }
 
-fn set_status(app: &AppHandle, status: &str) {
-    if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-        runtime.status = status.into();
-        runtime.error.clear();
-    }
-    let _ = app.emit("runtime-updated", status);
-}
-
-fn same_session(current: Option<&Session>, expected: Option<&Session>) -> bool {
-    match (current, expected) {
-        (None, None) => true,
-        (Some(current), Some(expected)) => current == expected,
-        _ => false,
-    }
-}
-
-fn persist_if_current(
-    runtime: &mut Runtime,
-    expected: Option<&Session>,
-    candidate: Session,
-) -> Result<(), String> {
-    if !same_session(runtime.session.as_ref(), expected) {
-        return Err("账号状态已变化，请重试".into());
-    }
-    let data_dir = runtime.data_dir.clone();
-    persist_session(&data_dir, &mut runtime.session, candidate)
-        .map_err(|_| "无法保存账号资料，旧连接已保留".to_string())?;
-    runtime.migration_error.clear();
-    Ok(())
-}
-
-fn refresh_account_worker(app: AppHandle) {
-    let (session, device_id) = {
-        let state = app.state::<Mutex<Runtime>>();
-        let Ok(runtime) = state.lock() else {
-            return;
-        };
-        let Some(session) = runtime.session.clone() else {
-            return;
-        };
-        (session, runtime.settings.device_id.clone())
-    };
-    let result = refresh_candidate(&session, &device_id);
-    if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-        if !same_session(runtime.session.as_ref(), Some(&session)) {
-            return;
-        }
-        match result {
-            Ok(candidate) => {
-                let denial = session_error(&candidate).map(str::to_string);
-                if let Err(error) = persist_if_current(&mut runtime, Some(&session), candidate) {
-                    runtime.migration_error = error;
-                }
-                if let Some(error) = denial {
-                    if runtime.core.is_some() {
-                        let _ = stop(&mut runtime);
-                    }
-                    runtime.status = "error".into();
-                    runtime.error = error.clone();
-                    runtime.migration_error = error;
-                }
-            }
-            Err(error) => runtime.migration_error = error,
-        }
-    }
-    let _ = app.emit("runtime-updated", "account");
-}
-
-fn connect_worker(app: AppHandle) -> Result<(), String> {
-    set_status(&app, "authenticating");
-    let (mut session, mode, data_dir, device_id) = {
-        let runtime = app.state::<Mutex<Runtime>>();
-        let runtime = runtime.lock().map_err(|_| "state lock failed")?;
-        (
-            runtime.session.clone().ok_or("请先激活")?,
-            runtime.settings.mode.clone(),
-            runtime.data_dir.clone(),
-            runtime.settings.device_id.clone(),
-        )
-    };
-    let mut refresh_denial = None;
-    match refresh_candidate(&session, &device_id) {
-        Ok(candidate) => {
-            let candidate_denial = session_error(&candidate).map(str::to_string);
-            let state = app.state::<Mutex<Runtime>>();
-            let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-            if same_session(runtime.session.as_ref(), Some(&session)) {
-                match persist_if_current(&mut runtime, Some(&session), candidate.clone()) {
-                    Ok(()) => session = candidate,
-                    Err(error) => {
-                        runtime.migration_error = error;
-                        refresh_denial = candidate_denial;
-                    }
-                }
-            } else if let Some(latest) = runtime.session.clone() {
-                session = latest;
-            }
-        }
-        Err(error) => {
-            if let Ok(profile) = profile_request(&session.connection.auth) {
-                let mut candidate = session.clone();
-                candidate.account = profile.account;
-                candidate.subscription = profile.subscription;
-                let candidate_denial = session_error(&candidate).map(str::to_string);
-                if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-                    if persist_if_current(&mut runtime, Some(&session), candidate.clone()).is_ok() {
-                        session = candidate;
-                    } else {
-                        if let Some(latest) = runtime.session.clone() {
-                            session = latest;
-                        }
-                        refresh_denial = candidate_denial;
-                    }
-                    runtime.migration_error = error;
-                }
-            } else if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-                runtime.migration_error = error;
-                if let Some(latest) = runtime.session.clone() {
-                    session = latest;
-                }
-            }
-        }
-    }
-    if let Some(error) = refresh_denial.or_else(|| session_error(&session).map(str::to_string)) {
-        return Err(error);
-    }
-    set_status(&app, "tunneling");
+fn start_core_ready(
+    app: &AppHandle,
+    session: &Session,
+    mode: &str,
+    data_dir: &Path,
+) -> Result<ReadyCore, String> {
     let resources = app
         .path()
         .resource_dir()
@@ -1901,8 +2049,8 @@ fn connect_worker(app: AppHandle) -> Result<(), String> {
     fs::create_dir_all(&runtime_dir).map_err(|error| error.to_string())?;
     let config_path = runtime_dir.join("config.json");
     let config = make_config(
-        &session,
-        &mode,
+        session,
+        mode,
         api_port,
         proxy_port,
         &api_secret,
@@ -1910,16 +2058,24 @@ fn connect_worker(app: AppHandle) -> Result<(), String> {
         &geoip,
     )?;
     write_private_file(&config_path, &serde_json::to_vec(&config).unwrap())?;
-    set_status(&app, "routing");
+    set_status(app, "routing");
     let mut core = spawn_core(&binary, &config_path)?;
-    thread::sleep(Duration::from_millis(700));
-    if core
-        .child
-        .try_wait()
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
-        return Err("VPN Core 启动失败，请重试".into());
+    let client = Client::builder()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = core.child.try_wait().map_err(|error| error.to_string())? {
+            return Err(early_core_error(&mut core, data_dir, &status.to_string()));
+        }
+        if local_api_ready(&client, api_port, &api_secret) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("VPN Core 启动超时，请重试".into());
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     #[cfg(target_os = "macos")]
     {
@@ -1935,65 +2091,279 @@ fn connect_worker(app: AppHandle) -> Result<(), String> {
             });
         }
     }
-    {
-        let state = app.state::<Mutex<Runtime>>();
-        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-        if !same_session(runtime.session.as_ref(), Some(&session)) {
-            return Err("账号状态已变化，请重试连接".into());
-        }
-        runtime.session = Some(session);
-        runtime.api_port = api_port;
-        runtime.api_secret = api_secret;
-        runtime.core = Some(core);
-        runtime.traffic_download_total = 0;
-        runtime.traffic_upload_total = 0;
-        runtime.download_bps = 0;
-        runtime.upload_bps = 0;
-        runtime.last_traffic = Instant::now();
-        runtime.status = "connected".into();
-    }
-    let _ = app.emit("runtime-updated", "connected");
-    Ok(())
+    Ok(ReadyCore {
+        core,
+        api_port,
+        api_secret,
+    })
 }
 
-fn start_connect(app: AppHandle) -> Result<ClientState, String> {
-    {
-        let state = app.state::<Mutex<Runtime>>();
-        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-        if runtime.status == "error" {
-            stop(&mut runtime)?;
-        }
-        if runtime.core.is_some() || !matches!(runtime.status.as_str(), "stopped" | "error") {
-            return Ok(runtime.state());
-        }
-        runtime.status = "connecting".into();
+trait CommandFlags {
+    fn creation_flags(&mut self, flags: u32) -> &mut Self;
+}
+#[cfg(target_os = "windows")]
+impl CommandFlags for Command {
+    fn creation_flags(&mut self, flags: u32) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        CommandExt::creation_flags(self, flags)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CommandFlags for Command {
+    fn creation_flags(&mut self, _flags: u32) -> &mut Self {
+        self
+    }
+}
+
+fn set_status(app: &AppHandle, status: &str) {
+    if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+        runtime.status = status.into();
         runtime.error.clear();
     }
-    let worker_app = app.clone();
-    thread::spawn(move || {
-        if let Err(error) = connect_worker(worker_app.clone()) {
-            if let Ok(mut runtime) = worker_app.state::<Mutex<Runtime>>().lock() {
-                runtime.status = "error".into();
-                runtime.error = error.clone();
-                match stop(&mut runtime) {
-                    Ok(()) => {
-                        runtime.status = "error".into();
-                        runtime.error = error;
-                    }
-                    Err(cleanup_error) => {
-                        runtime.status = "error".into();
-                        runtime.error = format!("{error}；{cleanup_error}");
-                    }
-                }
-            }
-            let _ = worker_app.emit("runtime-updated", "error");
+    let _ = app.emit("runtime-updated", status);
+}
+
+fn same_session(current: Option<&Session>, expected: Option<&Session>) -> bool {
+    match (current, expected) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => current == expected,
+        _ => false,
+    }
+}
+
+fn refresh_account_worker(app: AppHandle) {
+    let gate = app.state::<LifecycleGate>();
+    let Ok(_guard) = gate.0.lock() else {
+        return;
+    };
+    let _ = refresh_account_serialized(&app);
+    let _ = app.emit("runtime-updated", "account");
+}
+
+fn reset_runtime_connection(runtime: &mut Runtime) {
+    runtime.api_port = 0;
+    runtime.api_secret.clear();
+    runtime.traffic_download_total = 0;
+    runtime.traffic_upload_total = 0;
+    runtime.download_bps = 0;
+    runtime.upload_bps = 0;
+}
+
+fn install_ready_core(runtime: &mut Runtime, ready: ReadyCore) {
+    runtime.api_port = ready.api_port;
+    runtime.api_secret = ready.api_secret;
+    runtime.core = Some(ready.core);
+    runtime.traffic_download_total = 0;
+    runtime.traffic_upload_total = 0;
+    runtime.download_bps = 0;
+    runtime.upload_bps = 0;
+    runtime.last_traffic = Instant::now();
+    runtime.status = "connected".into();
+}
+
+fn stop_running_core(app: &AppHandle) -> Result<bool, String> {
+    let mut core = {
+        let state = app.state::<Mutex<Runtime>>();
+        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+        runtime.core.take()
+    };
+    let Some(mut process) = core.take() else {
+        return Ok(false);
+    };
+    if let Err(error) = process.prepare_stop() {
+        if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+            runtime.core = Some(process);
+            runtime.error = error.clone();
         }
-    });
-    Ok(app
+        return Err(error);
+    }
+    drop(process);
+    if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+        reset_runtime_connection(&mut runtime);
+    }
+    Ok(true)
+}
+
+fn restored_switch_error(target_error: &str) -> String {
+    format!("切换失败，已恢复原线路：{target_error}")
+}
+
+fn unrecoverable_switch_error(target_error: &str, restore_error: &str) -> String {
+    format!("切换线路失败：{target_error}；恢复原线路也失败：{restore_error}")
+}
+
+fn restore_previous_core(
+    app: &AppHandle,
+    old_session: &Session,
+    old_settings: &Settings,
+    target_error: &str,
+) -> Result<ClientState, String> {
+    set_status(app, "reconnecting");
+    let data_dir = app
         .state::<Mutex<Runtime>>()
         .lock()
         .map_err(|_| "state lock failed")?
-        .state())
+        .data_dir
+        .clone();
+    match start_core_ready(app, old_session, &old_settings.mode, &data_dir) {
+        Ok(ready) => {
+            let runtime_state = app.state::<Mutex<Runtime>>();
+            let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+            runtime.session = Some(old_session.clone());
+            runtime.settings = old_settings.clone();
+            install_ready_core(&mut runtime, ready);
+            runtime.error = restored_switch_error(target_error);
+            Ok(runtime.state())
+        }
+        Err(restore_error) => {
+            let message = unrecoverable_switch_error(target_error, &restore_error);
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                reset_runtime_connection(&mut runtime);
+                runtime.status = "error".into();
+                runtime.error = message.clone();
+            }
+            Err(message)
+        }
+    }
+}
+
+fn apply_candidate_serialized(
+    app: &AppHandle,
+    old_session: &Session,
+    old_settings: &Settings,
+    candidate: Session,
+    new_settings: Settings,
+) -> Result<ClientState, String> {
+    let (connected, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (runtime.core.is_some(), runtime.data_dir.clone())
+    };
+    let connection_changed = candidate.connection != old_session.connection;
+    if !connected || !connection_changed {
+        persist_session_settings(&data_dir, Some(old_session), &candidate, &new_settings)?;
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        if !same_session(runtime.session.as_ref(), Some(old_session)) {
+            return Err("账号状态已变化，请重试".into());
+        }
+        runtime.session = Some(candidate);
+        runtime.settings = new_settings;
+        runtime.migration_error.clear();
+        return Ok(runtime.state());
+    }
+
+    set_status(app, "reconnecting");
+    if let Err(error) = stop_running_core(app) {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        runtime.status = "connected".into();
+        runtime.error = restored_switch_error(&error);
+        return Ok(runtime.state());
+    }
+    set_status(app, "tunneling");
+    let ready = match start_core_ready(app, &candidate, &new_settings.mode, &data_dir) {
+        Ok(ready) => ready,
+        Err(error) => return restore_previous_core(app, old_session, old_settings, &error),
+    };
+    if let Err(error) =
+        persist_session_settings(&data_dir, Some(old_session), &candidate, &new_settings)
+    {
+        drop(ready);
+        return restore_previous_core(app, old_session, old_settings, &error);
+    }
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    runtime.session = Some(candidate);
+    runtime.settings = new_settings;
+    runtime.migration_error.clear();
+    install_ready_core(&mut runtime, ready);
+    runtime.error.clear();
+    Ok(runtime.state())
+}
+
+fn connect_serialized(app: &AppHandle) -> Result<ClientState, String> {
+    let (old_session, old_settings, data_dir) = {
+        let state = app.state::<Mutex<Runtime>>();
+        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+        if runtime.core.is_some() {
+            return Ok(runtime.state());
+        }
+        if connection_is_pending(&runtime.status) {
+            return Err("连接操作正在进行".into());
+        }
+        let session = runtime.session.clone().ok_or("请先激活")?;
+        runtime.status = "authenticating".into();
+        runtime.error.clear();
+        (session, runtime.settings.clone(), runtime.data_dir.clone())
+    };
+    let _ = app.emit("runtime-updated", "authenticating");
+
+    let candidate = match refresh_candidate(
+        &old_session,
+        &old_settings.device_id,
+        &old_settings.selected_node_id,
+        &old_settings.known_node_configs,
+    ) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                runtime.migration_error = error;
+            }
+            old_session.clone()
+        }
+    };
+    if let Some(error) = session_error(&candidate).map(str::to_string) {
+        if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+            runtime.status = "error".into();
+            runtime.error = error.clone();
+        }
+        return Err(error);
+    }
+    set_status(app, "tunneling");
+    let ready = match start_core_ready(app, &candidate, &old_settings.mode, &data_dir) {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                runtime.status = "error".into();
+                runtime.error = error.clone();
+            }
+            return Err(error);
+        }
+    };
+    let mut new_settings = old_settings.clone();
+    remember_node(&mut new_settings, &candidate.connection);
+    if let Err(error) =
+        persist_session_settings(&data_dir, Some(&old_session), &candidate, &new_settings)
+    {
+        drop(ready);
+        if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+            runtime.status = "error".into();
+            runtime.error = error.clone();
+        }
+        return Err(error);
+    }
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    if !same_session(runtime.session.as_ref(), Some(&old_session)) {
+        drop(ready);
+        return Err("账号状态已变化，请重试连接".into());
+    }
+    runtime.session = Some(candidate);
+    runtime.settings = new_settings;
+    install_ready_core(&mut runtime, ready);
+    runtime.error.clear();
+    let state = runtime.state();
+    drop(runtime);
+    let _ = app.emit("runtime-updated", "connected");
+    Ok(state)
+}
+
+fn start_connect(app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    connect_serialized(&app)
 }
 
 fn connection_is_pending(status: &str) -> bool {
@@ -2003,193 +2373,352 @@ fn connection_is_pending(status: &str) -> bool {
     )
 }
 
-fn stop(runtime: &mut Runtime) -> Result<(), String> {
-    if runtime.core.is_none() && connection_is_pending(&runtime.status) {
+fn disconnect_serialized(app: &AppHandle) -> Result<ClientState, String> {
+    let (status, has_core, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.status.clone(),
+            runtime.core.is_some(),
+            runtime.data_dir.clone(),
+        )
+    };
+    if !has_core && connection_is_pending(&status) {
         return Err("连接尚未完成，请稍候再断开".into());
     }
     #[cfg(target_os = "macos")]
-    if runtime.core.is_none() {
-        if let Err(error) = cleanup_stale_proxy(&runtime.data_dir) {
-            runtime.status = "error".into();
-            runtime.error = error.clone();
-            return Err(error);
-        }
+    if !has_core {
+        cleanup_stale_proxy(&data_dir)?;
     }
-    if let Some(core) = runtime.core.as_mut() {
-        if let Err(error) = core.prepare_stop() {
-            runtime.error = error.clone();
-            return Err(error);
-        }
-    }
-    runtime.core = None;
+    #[cfg(target_os = "windows")]
+    let _ = data_dir;
+    stop_running_core(app)?;
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    reset_runtime_connection(&mut runtime);
     runtime.status = "stopped".into();
     runtime.error.clear();
-    runtime.api_port = 0;
-    runtime.api_secret.clear();
-    runtime.traffic_download_total = 0;
-    runtime.traffic_upload_total = 0;
-    runtime.download_bps = 0;
-    runtime.upload_bps = 0;
-    Ok(())
+    Ok(runtime.state())
 }
 
-fn stop_for_exit(runtime: &mut Runtime) -> bool {
+fn stop_for_exit_serialized(app: &AppHandle) -> bool {
     #[cfg(target_os = "macos")]
-    if runtime.core.is_none() && runtime.error == OTHER_INSTANCE_ERROR {
+    if app
+        .state::<Mutex<Runtime>>()
+        .lock()
+        .is_ok_and(|runtime| runtime.core.is_none() && runtime.error == OTHER_INSTANCE_ERROR)
+    {
         return true;
     }
-    stop(runtime).is_ok()
+    disconnect_serialized(app).is_ok()
 }
 
-fn refresh_traffic(runtime: &mut Runtime) {
-    if runtime.status == "error" && runtime.core.is_some() {
-        return;
-    }
-    let exit_status = runtime
-        .core
-        .as_mut()
-        .and_then(|core| core.child.try_wait().ok())
-        .flatten();
-    if let Some(exit_status) = exit_status {
-        let mut exit_message = format!("VPN Core 已退出（{exit_status}），请重连");
-        #[cfg(target_os = "windows")]
-        if let Some(core) = runtime.core.as_mut() {
-            let stderr = core.finish_stderr();
-            let report = format!("{exit_status}\n{stderr}");
-            let _ = fs::write(runtime.data_dir.join("runtime/core-last-error.log"), report);
-            if let Some(last_line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) {
-                exit_message = format!("VPN Core 已退出（{exit_status}）：{}", last_line.trim());
+fn refresh_runtime(app: &AppHandle) {
+    let (mut core, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let Ok(mut runtime) = runtime_state.lock() else {
+            return;
+        };
+        (runtime.core.take(), runtime.data_dir.clone())
+    };
+    if let Some(mut process) = core.take() {
+        let exit_status = process.child.try_wait().ok().flatten();
+        if let Some(exit_status) = exit_status {
+            let exit_status = exit_status.to_string();
+            let mut message = format!("VPN Core 已退出（{exit_status}），请重连");
+            #[cfg(target_os = "windows")]
+            {
+                let stderr = process.finish_stderr();
+                let report = format!("{exit_status}\n{stderr}");
+                let _ = fs::write(data_dir.join("runtime/core-last-error.log"), report);
+                if let Some(last_line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+                    message = format!("VPN Core 已退出（{exit_status}）：{}", last_line.trim());
+                }
             }
-        }
-        if let Some(core) = runtime.core.as_mut() {
-            if let Err(error) = core.prepare_stop() {
+            #[cfg(target_os = "macos")]
+            let _ = data_dir;
+            let _ = process.prepare_stop();
+            drop(process);
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                reset_runtime_connection(&mut runtime);
                 runtime.status = "error".into();
-                runtime.error = error;
-                return;
+                runtime.error = message;
             }
+            return;
         }
-        runtime.core = None;
-        runtime.status = "error".into();
-        runtime.error = exit_message;
-        return;
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        if let Ok(mut runtime) = runtime_state.lock() {
+            runtime.core = Some(process);
+        };
     }
-    if runtime.status != "connected" || runtime.api_port == 0 {
-        return;
-    }
-    let url = format!("http://127.0.0.1:{}/connections", runtime.api_port);
+
+    let snapshot = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let Ok(runtime) = runtime_state.lock() else {
+            return;
+        };
+        if runtime.status != "connected" || runtime.api_port == 0 {
+            return;
+        }
+        (
+            runtime.api_port,
+            runtime.api_secret.clone(),
+            runtime.traffic_download_total,
+            runtime.traffic_upload_total,
+            runtime.last_traffic,
+        )
+    };
     let response = Client::builder()
         .timeout(Duration::from_millis(450))
         .build()
         .ok()
-        .and_then(|client| client.get(url).bearer_auth(&runtime.api_secret).send().ok())
+        .and_then(|client| {
+            client
+                .get(format!("http://127.0.0.1:{}/connections", snapshot.0))
+                .bearer_auth(&snapshot.1)
+                .send()
+                .ok()
+        })
+        .filter(|response| response.status().is_success())
         .and_then(|response| response.json::<Value>().ok());
     if let Some(response) = response {
         let download = response
             .get("downloadTotal")
             .and_then(Value::as_u64)
-            .unwrap_or(runtime.traffic_download_total);
+            .unwrap_or(snapshot.2);
         let upload = response
             .get("uploadTotal")
             .and_then(Value::as_u64)
-            .unwrap_or(runtime.traffic_upload_total);
-        let elapsed = runtime.last_traffic.elapsed().as_secs_f64().max(0.25);
-        runtime.download_bps =
-            ((download.saturating_sub(runtime.traffic_download_total)) as f64 / elapsed) as u64;
-        runtime.upload_bps =
-            ((upload.saturating_sub(runtime.traffic_upload_total)) as f64 / elapsed) as u64;
-        runtime.traffic_download_total = download;
-        runtime.traffic_upload_total = upload;
-        runtime.last_traffic = Instant::now();
+            .unwrap_or(snapshot.3);
+        let elapsed = snapshot.4.elapsed().as_secs_f64().max(0.25);
+        if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+            if runtime.api_port != snapshot.0 || runtime.api_secret != snapshot.1 {
+                return;
+            }
+            runtime.download_bps = ((download.saturating_sub(snapshot.2)) as f64 / elapsed) as u64;
+            runtime.upload_bps = ((upload.saturating_sub(snapshot.3)) as f64 / elapsed) as u64;
+            runtime.traffic_download_total = download;
+            runtime.traffic_upload_total = upload;
+            runtime.last_traffic = Instant::now();
+        }
     }
 }
 
-#[tauri::command]
-fn get_state(state: State<'_, Mutex<Runtime>>) -> Result<ClientState, String> {
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    refresh_traffic(&mut runtime);
+fn commit_candidate_serialized(
+    app: &AppHandle,
+    current: Option<&Session>,
+    old_settings: &Settings,
+    candidate: Session,
+    settings: Settings,
+) -> Result<ClientState, String> {
+    if let Some(old) = current {
+        return apply_candidate_serialized(app, old, old_settings, candidate, settings);
+    }
+    let data_dir = app
+        .state::<Mutex<Runtime>>()
+        .lock()
+        .map_err(|_| "state lock failed")?
+        .data_dir
+        .clone();
+    persist_session_settings(&data_dir, None, &candidate, &settings)?;
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    if runtime.session.is_some() {
+        return Err("账号状态已变化，请重试".into());
+    }
+    runtime.session = Some(candidate);
+    runtime.settings = settings;
+    runtime.migration_error.clear();
     Ok(runtime.state())
 }
 
+fn refresh_account_serialized(app: &AppHandle) -> Result<ClientState, String> {
+    let (current, settings, data_dir, connected) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone().ok_or("请先激活或登录")?,
+            runtime.settings.clone(),
+            runtime.data_dir.clone(),
+            runtime.core.is_some(),
+        )
+    };
+    let candidate = match refresh_candidate(
+        &current,
+        &settings.device_id,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    ) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                runtime.migration_error = error.clone();
+            }
+            return Err(error);
+        }
+    };
+    let mut new_settings = settings.clone();
+    remember_node(&mut new_settings, &candidate.connection);
+    if let Some(error) = session_error(&candidate).map(str::to_string) {
+        persist_session_settings(&data_dir, Some(&current), &candidate, &new_settings)?;
+        if connected {
+            stop_running_core(app)?;
+        }
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        runtime.session = Some(candidate);
+        runtime.settings = new_settings;
+        reset_runtime_connection(&mut runtime);
+        runtime.status = "error".into();
+        runtime.error = error.clone();
+        runtime.migration_error = error.clone();
+        return Err(error);
+    }
+    apply_candidate_serialized(app, &current, &settings, candidate, new_settings)
+}
+
+fn select_node_serialized(app: &AppHandle, requested: &str) -> Result<ClientState, String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Err("请选择线路".into());
+    }
+    let (current, settings) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone().ok_or("请先登录")?,
+            runtime.settings.clone(),
+        )
+    };
+    let token = current
+        .account_session
+        .as_ref()
+        .ok_or("请先完成账号升级")?
+        .token
+        .clone();
+    let remote = node_config_request(&token, requested)?;
+    let candidate =
+        merge_node_connection(&current, requested, remote, &settings.known_node_configs)?;
+    let mut new_settings = settings.clone();
+    new_settings.selected_node_id = requested.to_string();
+    remember_node(&mut new_settings, &candidate.connection);
+    apply_candidate_serialized(app, &current, &settings, candidate, new_settings)
+}
+
 #[tauri::command]
-fn activate(
-    code: String,
-    account_name: String,
-    state: State<'_, Mutex<Runtime>>,
-) -> Result<ClientState, String> {
-    let device_id = {
-        let runtime = state.lock().map_err(|_| "state lock failed")?;
+fn get_state(app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    if let Ok(_guard) = gate.0.try_lock() {
+        refresh_runtime(&app);
+    }
+    Ok(app
+        .state::<Mutex<Runtime>>()
+        .lock()
+        .map_err(|_| "state lock failed")?
+        .state())
+}
+
+#[tauri::command]
+fn activate(code: String, account_name: String, app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    let (device_id, settings, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
         if runtime.session.is_some() {
             return Err("客户端已经激活".into());
         }
-        runtime.settings.device_id.clone()
+        (
+            runtime.settings.device_id.clone(),
+            runtime.settings.clone(),
+            runtime.data_dir.clone(),
+        )
     };
     let session = activate_request(code.trim(), account_name.trim(), &device_id)?;
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    persist_if_current(&mut runtime, None, session)?;
-    clear_pending_auth(&runtime.data_dir);
+    persist_session_settings(&data_dir, None, &session, &settings)?;
+    clear_pending_auth(&data_dir);
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    if runtime.session.is_some() {
+        return Err("账号状态已变化，请重试".into());
+    }
+    runtime.session = Some(session);
+    runtime.settings = settings;
     Ok(runtime.state())
 }
 
 #[tauri::command]
-fn refresh_account(state: State<'_, Mutex<Runtime>>) -> Result<ClientState, String> {
-    let (current, device_id) = {
-        let runtime = state.lock().map_err(|_| "state lock failed")?;
-        (
-            runtime.session.clone().ok_or("请先激活或登录")?,
-            runtime.settings.device_id.clone(),
-        )
-    };
-    let candidate = refresh_candidate(&current, &device_id)?;
-    let denial = session_error(&candidate).map(str::to_string);
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    let persisted = persist_if_current(&mut runtime, Some(&current), candidate);
-    if let Some(error) = denial {
-        if runtime.core.is_some() {
-            stop(&mut runtime)?;
-        }
-        return Err(error);
-    }
-    persisted?;
-    Ok(runtime.state())
+fn refresh_account(app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    refresh_account_serialized(&app)
 }
 
 #[tauri::command]
 fn login_account(
     identity: String,
     password: String,
-    state: State<'_, Mutex<Runtime>>,
+    app: AppHandle,
 ) -> Result<ClientState, String> {
-    let (current, device_id, data_dir, auth) = {
-        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-        let current = runtime.session.clone();
-        let (device_id, auth) = match current.as_ref() {
-            Some(session) => (
-                runtime.settings.device_id.clone(),
-                session.connection.auth.clone(),
-            ),
-            None => pending_credentials(&mut runtime)?,
-        };
-        (current, device_id, runtime.data_dir.clone(), auth)
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    let (current, mut settings, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone(),
+            runtime.settings.clone(),
+            runtime.data_dir.clone(),
+        )
+    };
+    let (device_id, auth) = match current.as_ref() {
+        Some(session) => (settings.device_id.clone(), session.connection.auth.clone()),
+        None => {
+            let credentials = pending_credentials(&data_dir, &mut settings)?;
+            let runtime_state = app.state::<Mutex<Runtime>>();
+            runtime_state
+                .lock()
+                .map_err(|_| "state lock failed")?
+                .settings = settings.clone();
+            credentials
+        }
     };
     let response = login_request(&identity, &password, &device_id, &auth)?;
-    let candidate = merge_v2(current.as_ref(), &auth, response)?;
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    persist_if_current(&mut runtime, current.as_ref(), candidate)?;
+    let candidate = merge_v2(
+        current.as_ref(),
+        &auth,
+        response,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    let candidate = resolve_selected_connection(
+        candidate,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    if let Some(error) = session_error(&candidate) {
+        return Err(error.into());
+    }
+    let mut new_settings = settings.clone();
+    remember_node(&mut new_settings, &candidate.connection);
+    let result =
+        commit_candidate_serialized(&app, current.as_ref(), &settings, candidate, new_settings)?;
     clear_pending_auth(&data_dir);
-    Ok(runtime.state())
+    Ok(result)
 }
 
 #[tauri::command]
-fn claim_account(
-    password: String,
-    state: State<'_, Mutex<Runtime>>,
-) -> Result<ClientState, String> {
-    let current = state
-        .lock()
-        .map_err(|_| "state lock failed")?
-        .session
-        .clone()
-        .ok_or("请先升级旧连接")?;
+fn claim_account(password: String, app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    let (current, settings) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone().ok_or("请先升级旧连接")?,
+            runtime.settings.clone(),
+        )
+    };
     let token = current
         .account_session
         .as_ref()
@@ -2197,10 +2726,21 @@ fn claim_account(
         .token
         .clone();
     let response = claim_request(&token, &password)?;
-    let candidate = merge_v2(Some(&current), &current.connection.auth, response)?;
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    persist_if_current(&mut runtime, Some(&current), candidate)?;
-    Ok(runtime.state())
+    let candidate = merge_v2(
+        Some(&current),
+        &current.connection.auth,
+        response,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    let candidate = resolve_selected_connection(
+        candidate,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    let mut new_settings = settings.clone();
+    remember_node(&mut new_settings, &candidate.connection);
+    apply_candidate_serialized(&app, &current, &settings, candidate, new_settings)
 }
 
 #[tauri::command]
@@ -2208,19 +2748,30 @@ fn claim_migration(
     identity: String,
     migration_code: String,
     password: String,
-    state: State<'_, Mutex<Runtime>>,
+    app: AppHandle,
 ) -> Result<ClientState, String> {
-    let (current, device_id, data_dir, auth) = {
-        let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-        let current = runtime.session.clone();
-        let (device_id, auth) = match current.as_ref() {
-            Some(session) => (
-                runtime.settings.device_id.clone(),
-                session.connection.auth.clone(),
-            ),
-            None => pending_credentials(&mut runtime)?,
-        };
-        (current, device_id, runtime.data_dir.clone(), auth)
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    let (current, mut settings, data_dir) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.session.clone(),
+            runtime.settings.clone(),
+            runtime.data_dir.clone(),
+        )
+    };
+    let (device_id, auth) = match current.as_ref() {
+        Some(session) => (settings.device_id.clone(), session.connection.auth.clone()),
+        None => {
+            let credentials = pending_credentials(&data_dir, &mut settings)?;
+            let runtime_state = app.state::<Mutex<Runtime>>();
+            runtime_state
+                .lock()
+                .map_err(|_| "state lock failed")?
+                .settings = settings.clone();
+            credentials
+        }
     };
     let response = migration_request(
         &identity,
@@ -2229,32 +2780,92 @@ fn claim_migration(
         &device_id,
         &auth,
     )?;
-    let candidate = merge_v2(current.as_ref(), &auth, response)?;
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    persist_if_current(&mut runtime, current.as_ref(), candidate)?;
+    let candidate = merge_v2(
+        current.as_ref(),
+        &auth,
+        response,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    let candidate = resolve_selected_connection(
+        candidate,
+        &settings.selected_node_id,
+        &settings.known_node_configs,
+    )?;
+    let mut new_settings = settings.clone();
+    remember_node(&mut new_settings, &candidate.connection);
+    let result =
+        commit_candidate_serialized(&app, current.as_ref(), &settings, candidate, new_settings)?;
     clear_pending_auth(&data_dir);
-    Ok(runtime.state())
+    Ok(result)
 }
 
 #[tauri::command]
-fn connect(app: AppHandle) -> Result<ClientState, String> {
-    start_connect(app)
+async fn list_nodes(app: AppHandle) -> Result<Vec<NodeEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = app
+            .state::<Mutex<Runtime>>()
+            .lock()
+            .map_err(|_| "state lock failed")?
+            .session
+            .as_ref()
+            .and_then(|session| session.account_session.as_ref())
+            .map(|session| session.token.clone())
+            .ok_or("请先完成账号升级")?;
+        nodes_request(&token)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn disconnect(state: State<'_, Mutex<Runtime>>) -> Result<ClientState, String> {
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    stop(&mut runtime)?;
-    Ok(runtime.state())
+async fn connect(app: AppHandle) -> Result<ClientState, String> {
+    tauri::async_runtime::spawn_blocking(move || start_connect(app))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle) -> Result<ClientState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<LifecycleGate>();
+        let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+        disconnect_serialized(&app)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn select_node(node_id: String, app: AppHandle) -> Result<ClientState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<LifecycleGate>();
+        let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+        select_node_serialized(&app, &node_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
     if mode != "rule" && mode != "global" {
         return Err("无效的代理模式".into());
     }
-    let state = app.state::<Mutex<Runtime>>();
-    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
-    if connection_is_pending(&runtime.status) {
+    let (old_settings, data_dir, connected, api_port, api_secret, status) = {
+        let runtime_state = app.state::<Mutex<Runtime>>();
+        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+        (
+            runtime.settings.clone(),
+            runtime.data_dir.clone(),
+            runtime.status == "connected",
+            runtime.api_port,
+            runtime.api_secret.clone(),
+            runtime.status.clone(),
+        )
+    };
+    if connection_is_pending(&status) {
         return Err("连接完成后再切换模式".into());
     }
     if mode == "rule" {
@@ -2267,21 +2878,33 @@ fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
             &resources.join("rules/geoip-cn.srs"),
         )?;
     }
-    if runtime.status == "connected" {
-        let client = Client::builder()
+    let patch_mode = |value: &str| -> Result<(), String> {
+        Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
-            .map_err(|error| error.to_string())?;
-        client
-            .patch(format!("http://127.0.0.1:{}/configs", runtime.api_port))
-            .bearer_auth(&runtime.api_secret)
-            .json(&json!({"mode": if mode == "global" {"Global"} else {"Rule"}}))
+            .map_err(|error| error.to_string())?
+            .patch(format!("http://127.0.0.1:{api_port}/configs"))
+            .bearer_auth(&api_secret)
+            .json(&json!({"mode": if value == "global" {"Global"} else {"Rule"}}))
             .send()
             .and_then(|response| response.error_for_status())
-            .map_err(|_| "模式切换失败".to_string())?;
+            .map(|_| ())
+            .map_err(|_| "模式切换失败".to_string())
+    };
+    if connected {
+        patch_mode(&mode)?;
     }
-    runtime.settings.mode = mode;
-    runtime.save_settings()?;
+    let mut new_settings = old_settings.clone();
+    new_settings.mode = mode;
+    if let Err(error) = store_settings(&data_dir, &new_settings) {
+        if connected {
+            let _ = patch_mode(&old_settings.mode);
+        }
+        return Err(error);
+    }
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    runtime.settings = new_settings;
     Ok(runtime.state())
 }
 
@@ -2299,23 +2922,36 @@ fn tray_action(app: &AppHandle, id: &str) {
             }
         }
         "connect" => {
-            let _ = start_connect(app.clone());
+            let app = app.clone();
+            thread::spawn(move || {
+                let _ = start_connect(app.clone());
+                let _ = app.emit("runtime-updated", "connect");
+            });
         }
         "disconnect" => {
-            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-                if stop(&mut runtime).is_err() {
-                    let _ = app.emit("runtime-updated", "error");
+            let app = app.clone();
+            thread::spawn(move || {
+                let gate = app.state::<LifecycleGate>();
+                if let Ok(_guard) = gate.0.lock() {
+                    let _ = disconnect_serialized(&app);
                 }
-            }
+                let _ = app.emit("runtime-updated", "disconnect");
+            });
         }
         "rule" | "global" => {
-            let _ = set_mode_impl(app, id.to_string());
+            let app = app.clone();
+            let mode = id.to_string();
+            thread::spawn(move || {
+                let _ = set_mode_impl(&app, mode);
+                let _ = app.emit("runtime-updated", "mode");
+            });
         }
         "quit" => {
-            let stopped = app
-                .state::<Mutex<Runtime>>()
+            let gate = app.state::<LifecycleGate>();
+            let stopped = gate
+                .0
                 .lock()
-                .map(|mut runtime| stop_for_exit(&mut runtime))
+                .map(|_guard| stop_for_exit_serialized(app))
                 .unwrap_or(false);
             if stopped {
                 app.exit(0);
@@ -2345,6 +2981,7 @@ pub fn run() {
             app.manage(Mutex::new(
                 Runtime::load(data_dir).map_err(std::io::Error::other)?,
             ));
+            app.manage(LifecycleGate(Mutex::new(())));
             let account_app = app.handle().clone();
             thread::spawn(move || refresh_account_worker(account_app));
             let menu = MenuBuilder::new(app)
@@ -2379,18 +3016,21 @@ pub fn run() {
             login_account,
             claim_account,
             claim_migration,
+            list_nodes,
             connect,
             disconnect,
+            select_node,
             set_mode
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application");
     app.run(|app, event| {
         if let RunEvent::ExitRequested { api, .. } = event {
-            let stopped = app
-                .state::<Mutex<Runtime>>()
+            let gate = app.state::<LifecycleGate>();
+            let stopped = gate
+                .0
                 .lock()
-                .map(|mut runtime| stop_for_exit(&mut runtime))
+                .map(|_guard| stop_for_exit_serialized(app))
                 .unwrap_or(false);
             if !stopped {
                 api.prevent_exit();
@@ -2432,6 +3072,183 @@ mod tests {
             migration: Migration::default(),
             access: Access::default(),
         }
+    }
+
+    fn versioned_session(auth: &str, node_id: &str, version: u64) -> Session {
+        let mut session = test_session(auth);
+        session.connection.node_id = node_id.into();
+        session.connection.config_version = version;
+        session.account_session = Some(AccountSession {
+            token: "account-token".into(),
+            expires_at: "future".into(),
+        });
+        session
+    }
+
+    fn known_config(version: u64, server: &str, sni: &str) -> KnownNodeConfig {
+        KnownNodeConfig {
+            config_version: version,
+            server: server.into(),
+            sni: sni.into(),
+        }
+    }
+
+    #[test]
+    fn legacy_settings_keep_device_id_and_default_node_fields() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"device_id":"legacy-device","mode":"rule","tip_seen":true}"#)
+                .unwrap();
+        assert_eq!(settings.device_id, "legacy-device");
+        assert!(settings.selected_node_id.is_empty());
+        assert!(settings.known_node_configs.is_empty());
+    }
+
+    #[test]
+    fn selected_node_survives_settings_serialization() {
+        let mut known = BTreeMap::new();
+        known.insert(
+            "my-prem".into(),
+            known_config(10, "my.example:17744", "my.example"),
+        );
+        let settings = Settings {
+            device_id: "device".into(),
+            mode: "rule".into(),
+            tip_seen: true,
+            selected_node_id: "my-prem".into(),
+            known_node_configs: known,
+        };
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.selected_node_id, "my-prem");
+        assert_eq!(restored.known_node_configs["my-prem"].config_version, 10);
+    }
+
+    #[test]
+    fn node_versions_are_scoped_by_node() {
+        let mut known = BTreeMap::new();
+        known.insert(
+            "my-prem".into(),
+            known_config(10, "my.example:17744", "my.example"),
+        );
+        assert!(
+            validate_known_node(&known, "hk-prem", 2, "hk.example:17744", "hk.example").is_ok()
+        );
+        assert!(
+            validate_known_node(&known, "my-prem", 9, "my.example:17744", "my.example").is_err()
+        );
+        assert!(
+            validate_known_node(&known, "my-prem", 10, "changed.example:17744", "my.example")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_default_cannot_replace_selected_node() {
+        let mut old = versioned_session("local-auth", "my-prem", 10);
+        old.connection.server = "my.example:17744".into();
+        old.connection.tls.sni = "my.example".into();
+        let response: V2Payload = serde_json::from_value(json!({
+            "account": {"display_name": "sam #0001"},
+            "subscription": {"used_bytes": 3, "quota_bytes": 9, "period_start": "a", "period_end": "b"},
+            "access": {"allowed": true, "reason": null},
+            "connection": {"server": "hk.example:17744", "tls": {"sni": "hk.example"}, "node_id": "hk-prem", "config_version": 2},
+            "session": {"token": "new-token", "expires_at": "future"},
+            "migration": {"claimed": true, "can_auto_claim": false}
+        }))
+        .unwrap();
+        let mut known = BTreeMap::new();
+        known.insert(
+            "my-prem".into(),
+            known_config(10, "my.example:17744", "my.example"),
+        );
+        let merged = merge_v2(Some(&old), "local-auth", response, "my-prem", &known).unwrap();
+        assert_eq!(merged.connection.node_id, "my-prem");
+        assert_eq!(merged.connection.server, "my.example:17744");
+        assert_eq!(merged.connection.auth, "local-auth");
+        assert_eq!(merged.account.display_name, "sam #0001");
+    }
+
+    #[test]
+    fn node_config_must_match_request_and_keeps_local_auth() {
+        let old = versioned_session("device-only-secret", "my-prem", 10);
+        let mismatched = RemoteConnection {
+            server: "hk.example:17744".into(),
+            tls: Tls {
+                sni: "hk.example".into(),
+            },
+            node_id: "jp-prem".into(),
+            config_version: 2,
+        };
+        assert!(merge_node_connection(&old, "hk-prem", mismatched, &BTreeMap::new()).is_err());
+        let matched = RemoteConnection {
+            server: "hk.example:17744".into(),
+            tls: Tls {
+                sni: "hk.example".into(),
+            },
+            node_id: "hk-prem".into(),
+            config_version: 2,
+        };
+        let merged = merge_node_connection(&old, "hk-prem", matched, &BTreeMap::new()).unwrap();
+        assert_eq!(merged.connection.auth, "device-only-secret");
+        assert_eq!(merged.connection.node_id, "hk-prem");
+    }
+
+    #[test]
+    fn local_ready_probe_requires_authenticated_success() {
+        fn serve(secret: &str, delay: Duration) -> (u16, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let secret = secret.to_lowercase();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 2048];
+                let count = stream.read(&mut request).unwrap_or(0);
+                thread::sleep(delay);
+                let request = String::from_utf8_lossy(&request[..count]).to_lowercase();
+                let status = if request.contains(&format!("authorization: bearer {secret}")) {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            });
+            (port, server)
+        }
+
+        let client = Client::builder()
+            .timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let (port, server) = serve("ready-secret", Duration::ZERO);
+        assert!(local_api_ready(&client, port, "ready-secret"));
+        server.join().unwrap();
+
+        let (port, server) = serve("expected-secret", Duration::ZERO);
+        assert!(!local_api_ready(&client, port, "wrong-secret"));
+        server.join().unwrap();
+
+        let short_client = Client::builder()
+            .timeout(Duration::from_millis(20))
+            .build()
+            .unwrap();
+        let (port, server) = serve("ready-secret", Duration::from_millis(80));
+        assert!(!local_api_ready(&short_client, port, "ready-secret"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn switch_failure_messages_have_one_restore_attempt() {
+        assert_eq!(
+            restored_switch_error("target failed"),
+            "切换失败，已恢复原线路：target failed"
+        );
+        let failed = unrecoverable_switch_error("target failed", "old failed");
+        assert!(failed.contains("target failed"));
+        assert!(failed.contains("old failed"));
+        assert!(!failed.contains("第三"));
     }
 
     #[cfg(target_os = "windows")]
@@ -2483,7 +3300,14 @@ mod tests {
             "migration": {"claimed": false, "can_auto_claim": true}
         }))
         .unwrap();
-        let merged = merge_v2(Some(&old), &old.connection.auth, response).unwrap();
+        let merged = merge_v2(
+            Some(&old),
+            &old.connection.auth,
+            response,
+            "",
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(merged.connection.auth, "local-only-secret");
         assert_eq!(merged.connection.server, "108.165.155.107:17744");
         assert_eq!(merged.connection.config_version, 9);
@@ -2621,8 +3445,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sam-device-test-{}", random_hex(8).unwrap()));
         let mut runtime = Runtime::load(root.clone()).unwrap();
         let original_id = runtime.settings.device_id.clone();
-        let first = pending_credentials(&mut runtime).unwrap();
-        let retry = pending_credentials(&mut runtime).unwrap();
+        let first = pending_credentials(&runtime.data_dir, &mut runtime.settings).unwrap();
+        let retry = pending_credentials(&runtime.data_dir, &mut runtime.settings).unwrap();
         assert_ne!(first.0, original_id);
         assert_eq!(first, retry);
         assert_eq!(load_pending_auth(&root), Some(first.1));

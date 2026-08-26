@@ -22,6 +22,20 @@ interface ClientState {
   canAutoClaim: boolean;
   migrationError: string;
   nodeId: string;
+  selectedNodeId: string;
+}
+
+interface NodeEntry {
+  nodeId: string;
+  displayName: string;
+  lineDescription: string;
+  accentToken: string;
+  usageMultiplierTenths: number;
+  default: boolean;
+  selectable: boolean;
+  available: boolean;
+  status: string;
+  unavailableReason: string | null;
 }
 
 const app = document.querySelector<HTMLElement>("#app")!;
@@ -29,8 +43,18 @@ let state: ClientState | null = null;
 let busy = false;
 let accountError = "";
 let activationError = "";
+let nodes: NodeEntry[] = [];
+let nodesOpen = false;
+let nodesError = "";
+let nodesBusy = false;
+let nodesLoaded = false;
 const previewMode = import.meta.env.DEV ? new URLSearchParams(location.search).get("preview") : null;
 const preview = previewMode === "main";
+const previewNodes: NodeEntry[] = [
+  { nodeId: "my-prem", displayName: "Kumpur,Malaysia", lineDescription: "CN2 GIA 高速跨国专线 · 2.2× 用量", accentToken: "gold", usageMultiplierTenths: 22, default: true, selectable: true, available: true, status: "healthy", unavailableReason: null },
+  { nodeId: "hk-prem", displayName: "Kowloon,HongKong", lineDescription: "HKB 香港宽频", accentToken: "blue", usageMultiplierTenths: 10, default: false, selectable: true, available: true, status: "healthy", unavailableReason: null },
+  { nodeId: "jp-prem", displayName: "Osaka,Japan", lineDescription: "SoftBank 普通线路", accentToken: "orange", usageMultiplierTenths: 10, default: false, selectable: true, available: true, status: "healthy", unavailableReason: null },
+];
 
 const statusText: Record<Status, string> = {
   stopped: "未连接",
@@ -45,14 +69,25 @@ const statusText: Record<Status, string> = {
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!preview) return invoke<T>(command, args);
+  if (command === "list_nodes") return previewNodes as T;
   const current = state ?? {
     activated: true, account: "sammod #6738", usedBytes: 38.4 * 1024 ** 3, quotaBytes: 2 * 1024 ** 4,
     resetAt: 0, mode: "rule", status: "connected", error: "", downloadBps: 2.7 * 1024 ** 2,
     uploadBps: 184 * 1024, tip: "CN2 GIA 线路价格不菲，好用记得去 GitHub/Samwang-afk 支持下作者！",
-    accountMode: true, migrationClaimed: true, canAutoClaim: false, migrationError: "", nodeId: "my-prem",
+    accountMode: true, migrationClaimed: true, canAutoClaim: false, migrationError: "", nodeId: "my-prem", selectedNodeId: "my-prem",
   } satisfies ClientState;
   if (command === "set_mode" && args?.mode) current.mode = args.mode as Mode;
+  if (command === "select_node" && args?.nodeId) {
+    current.nodeId = args.nodeId as string;
+    current.selectedNodeId = args.nodeId as string;
+  }
   return current as T;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, character => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]!);
 }
 
 function bytes(value: number): string {
@@ -131,6 +166,67 @@ function accountPanel(): string {
   </section>`;
 }
 
+function nodeMenu(): string {
+  if (!state) return "";
+  const currentState = state;
+  const current = nodes.find(node => node.nodeId === currentState.nodeId);
+  const label = current?.displayName || currentState.nodeId || "当前线路";
+  const options = nodes.map(node => {
+    const disabled = !node.selectable || !node.available;
+    const accent = ["gold", "blue", "orange"].includes(node.accentToken) ? node.accentToken : "blue";
+    const detail = disabled ? (node.unavailableReason || "当前不可用") : node.lineDescription;
+    return `<button class="node-option accent-${accent}" type="button" role="option" aria-selected="${node.nodeId === currentState.nodeId}" data-node-id="${escapeHtml(node.nodeId)}" ${disabled || nodesBusy ? "disabled" : ""} title="${escapeHtml(detail)}">
+      <span><strong>${escapeHtml(node.displayName)}</strong><small>${escapeHtml(node.lineDescription)}</small></span>
+      <em>${node.nodeId === currentState.nodeId ? "当前" : disabled ? escapeHtml(node.unavailableReason || "不可用") : ""}</em>
+    </button>`;
+  }).join("");
+  return `<button id="node-trigger" class="node-trigger" type="button" aria-haspopup="listbox" aria-expanded="${nodesOpen}" ${busy || nodesBusy || !currentState.accountMode ? "disabled" : ""}>${escapeHtml(label)} <span>· 线路</span><b aria-hidden="true">▾</b></button>
+    ${nodesOpen ? `<div class="node-menu" role="listbox" aria-label="选择线路">${nodesBusy ? '<p class="error">正在更新线路…</p>' : options || '<p class="error">暂无可用线路</p>'}${nodesError ? `<p class="error">${escapeHtml(nodesError)}</p>` : ""}</div>` : ""}`;
+}
+
+async function loadNodes(render = true): Promise<void> {
+  if (!state?.accountMode || nodesBusy) return;
+  nodesBusy = true;
+  if (render) renderMain();
+  try {
+    nodes = await call<NodeEntry[]>("list_nodes");
+    nodesError = "";
+    nodesLoaded = true;
+  } catch (error) {
+    nodesError = String(error);
+  } finally {
+    nodesBusy = false;
+    if (render) renderMain();
+  }
+}
+
+async function toggleNodes(): Promise<void> {
+  if (nodesBusy) return;
+  nodesOpen = !nodesOpen;
+  renderMain();
+  if (nodesOpen) {
+    await loadNodes();
+    document.querySelector<HTMLButtonElement>(".node-option:not(:disabled)")?.focus();
+  }
+}
+
+async function selectNode(nodeId: string): Promise<void> {
+  if (!state || nodesBusy || busy) return;
+  nodesBusy = true;
+  nodesError = "";
+  renderMain();
+  try {
+    state = await call<ClientState>("select_node", { nodeId });
+    nodesOpen = false;
+  } catch (error) {
+    nodesError = String(error);
+    try { state = await call<ClientState>("get_state"); } catch { /* keep the last snapshot */ }
+  } finally {
+    nodesBusy = false;
+    renderMain();
+  }
+}
+
 function renderMain(): void {
   if (!state) return;
   const connected = state.status === "connected";
@@ -147,7 +243,7 @@ function renderMain(): void {
       <section class="dashboard">
         <article class="card connection ${connected ? "connected" : ""}">
           <div class="card-head"><span>◉&nbsp; 代理连接</span><button id="connection-button" class="soft" ${pending || busy ? "disabled" : ""}>${connected ? "断开" : "连接"}</button></div>
-          <div class="connection-title"><div><strong>${statusText[state.status]}</strong><p>${state.nodeId} &nbsp; ◈ Hysteria 2</p></div><span class="face ${pending ? "thinking" : ""}">${face}</span></div>
+          <div class="connection-title"><div><strong>${statusText[state.status]}</strong>${nodeMenu()}</div><span class="face ${pending ? "thinking" : ""}">${face}</span></div>
           <div class="metrics"><div><b>—</b><small>延迟</small></div><div><b>↓ ${rate(state.downloadBps)}</b><small>下载</small></div><div><b>↑ ${rate(state.uploadBps)}</b><small>上传</small></div></div>
         </article>
         <article class="card usage">
@@ -165,6 +261,8 @@ function renderMain(): void {
       <p class="runtime-error" role="status">${state.error}</p>
     </div>`;
   document.querySelector<HTMLButtonElement>("#connection-button")!.addEventListener("click", toggleConnection);
+  document.querySelector<HTMLButtonElement>("#node-trigger")?.addEventListener("click", toggleNodes);
+  document.querySelectorAll<HTMLButtonElement>("[data-node-id]").forEach(button => button.addEventListener("click", () => selectNode(button.dataset.nodeId!)));
   document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach(button => button.addEventListener("click", () => setMode(button.dataset.mode as Mode)));
   document.querySelector<HTMLButtonElement>("#account-refresh")?.addEventListener("click", refreshAccount);
   document.querySelector<HTMLFormElement>("#claim-form")?.addEventListener("submit", claimAccount);
@@ -198,6 +296,10 @@ async function accountAction(command: string, args: Record<string, unknown>): Pr
     state = await call<ClientState>(command, args);
     accountError = "";
     activationError = "";
+    if (state.accountMode) {
+      nodesLoaded = true;
+      await loadNodes(false);
+    }
     busy = false;
     renderMain();
   } catch (error) {
@@ -274,9 +376,21 @@ async function refresh(): Promise<void> {
     const next = await call<ClientState>("get_state");
     const needsRender = JSON.stringify(next) !== JSON.stringify(state);
     state = next;
-    if (needsRender) state.activated ? renderMain() : renderActivation(activationError || state.error);
+    if (needsRender && !nodesOpen) state.activated ? renderMain() : renderActivation(activationError || state.error);
+    if (state.accountMode && !nodesLoaded) {
+      nodesLoaded = true;
+      void loadNodes();
+    }
   } catch { /* app startup can briefly race Rust setup */ }
 }
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && nodesOpen) {
+    nodesOpen = false;
+    renderMain();
+    document.querySelector<HTMLButtonElement>("#node-trigger")?.focus();
+  }
+});
 
 if (previewMode === "activation") renderActivation();
 else {
