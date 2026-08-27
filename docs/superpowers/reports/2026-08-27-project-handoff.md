@@ -2,167 +2,157 @@
 
 ## Scope and source
 
-This handoff covers the central control plane, three Hysteria 2 nodes, Android
-and Windows clients, administrator workflow, public download site, and public
-status page. All operational times and billing periods use UTC+8. No password,
-private key, device credential, session token, or private endpoint is recorded
-here.
+This handoff covers the production central control plane, three Hysteria 2
+customer nodes, one monitored emergency fallback, Android/Windows/macOS
+clients, iOS subscriptions, the administrator workflow, public download site,
+and status page. All operational times and billing periods use UTC+8. No
+password, private key, device credential, session token, or private endpoint is
+recorded here.
 
-- Canonical branch: `codex/unified-mainline-20260827`.
-- Release source baseline: `68bab6c` (`compat_proxy.py` expansion fix). This
-  handoff is the only documentation change after that baseline.
-- Publish only the dedicated branch. Do not merge, rebase, force-push, or push
-  this release to `origin/main`.
-- The original WIP worktree remains historical and must not be released.
+- Canonical branch: `codex/clients-0.2.5-macos-fonts`.
+- Release source tip before this handoff update: `cd2d668`.
+- Public client tags: `clients-v0.2.5` and `macos-v0.2.5`.
+- Do not force-push or publish this work to `origin/main`.
+- The proposed cross-border data-transfer agreement was cancelled. It has no
+  production UI, API, or database implementation.
 
-Important release commits include:
+Important 0.2.5 commits include:
 
-- `48985af`: dynamic node billing controls;
-- `cb8998a`: Android 0.2.4;
-- `2a48f4f`: Windows 0.2.4;
-- `2dd5be0`: validated release manifest;
-- `357df71`: preservation of custom activation quotas during migration;
-- `0cadfaa`: public 0.2.4 client release;
-- `68bab6c`: compatibility proxy support for expanded Auth status.
+- `4c59d7f`: 0.2.5 delivery design;
+- `4801804`: multi-node iOS subscriptions;
+- `db73be5`: client guidance and public release pages;
+- `db4c4fc`: Android Montserrat integration;
+- `e5013a5`: shared Windows/macOS Montserrat integration;
+- `cfc559d`: immutable release artifact guard;
+- `f9b9a63`: macOS artifact validation hardening;
+- `56213a3`: embedded macOS font verification;
+- `d448a0b`: eight-component status validation;
+- `cd2d668`: macOS tutorial CSP correction.
+
+The status frontend is a companion repository, not part of the canonical
+client/control repository. This deployment used status commit `9d1ff5c` and
+`sams-system-status-9d1ff5c.tar`, SHA-256
+`53E456A731D2AF3FE85E518C9DA6CBFC0C1090E080907DC2AB0DAF93B602E8AC`.
+Future standalone deployments must either place that tree at
+`sites/sams-system-status` or pass its absolute path through
+`STATUS_SOURCE_DIR`.
 
 ## Production state
 
-### Central control plane
+- `sam-control.service`, nginx, and `samutcheck-monitor.timer` are active and
+  enabled. `install-central.sh --check` passes.
+- Production timezone is `Asia/Shanghai`; Auth status timestamps carry
+  `+08:00`, and the status frontend renders with `Asia/Shanghai`.
+- SQLite integrity and foreign-key checks pass. Existing accounts, devices,
+  quotas, usage, domains, and activation data survived the migration.
+- The explicit pre-0.2.5 recovery archive is
+  `/var/backups/sam-control/pre-0.2.5-20260827T120440Z.tar.gz`, SHA-256
+  `8CD0ACFD10C661A039275257EEC669D06EA0A5645A49319D94B30AEDD1613465`.
+- The final installer backup is `/var/backups/sam-control/20260827T122647Z`.
+- nginx's existing `listen ... http2` deprecation warnings are non-fatal;
+  configuration validation succeeds.
+- Minimum client version is 0.2.3 and the 0.2.5 update is not mandatory.
 
-- `sam-control.service` is active after the final cache-clearing restart.
-- `install-central.sh --check` passes. Existing nginx HTTP/2 deprecation
-  warnings remain non-fatal; nginx configuration validation succeeds.
-- SQLite `PRAGMA quick_check` returns `ok`.
-- The pre-upgrade backup is
-  `/var/backups/sam-control/20260827T045942Z`.
-- Migration completed without changing existing account, quota, device, usage,
-  domain, or activation-code data.
-- Android and Windows minimum-version gates remain `off`; release metadata is
-  available without forcing old clients to upgrade.
-- Public API, administrator login, download manifest, and status JSON return
-  HTTP 200.
+### Node topology
 
-### Three-node topology
-
-| Node | Display name | Line | Default | Selectable | Health | Billing |
+| Node | Display name | Line | Default | Subscription | Health | Billing |
 | --- | --- | --- | ---: | ---: | --- | ---: |
-| `hk-prem` | `Kowloon,HongKong` | HKB 香港宽频 | yes | yes | `ok` | 1.0× |
-| `jp-prem` | `Osaka,Japan` | SoftBank 普通线路 | no | yes | `ok` | 1.0× |
-| `my-prem` | `Kumpur,Malaysia` | CN2 GIA 高速跨国专线 | no | yes | `ok` | 4.3× |
+| `hk-prem` | `Kowloon,HongKong` | HKB Hong Kong Broadband | yes | yes | `ok` | 1.0× |
+| `jp-prem` | `Osaka,Japan` | SoftBank standard route | no | yes | `ok` | 1.0× |
+| `my-prem` | `Kumpur,Malaysia` | CN2 premium international route | no | yes | `ok` | 4.3× |
+| `fallback` | `Emergency Fallback` | monitored manual backup | no | no | `ok` | — |
 
-Hong Kong is the sole default. All three nodes are available, selectable,
-cache-synchronized, and use Agent 0.2.0. Malaysia's versioned 4.3× rate became
-effective at 2026-08-27 13:55:30 UTC+8 and was first applied by a signed empty
-traffic sample at 13:55:41. The node was drained and isolated before the
-boundary, then reopened only after the new rate was locked and its probe had
-recovered. Historical 2.2× traffic was not recalculated.
+Hong Kong is the sole default. HK, JP, and MY are the three customer-selectable
+subscription entries. The emergency fallback remains monitored but is not
+distributed until an administrator explicitly opens it. Malaysia's effective
+4.3× rate is versioned; historical 2.2× traffic was not recalculated.
 
-Malaysia's legacy compatibility service was atomically hotfixed from
-`68bab6c`; its deployed source SHA-256 is
-`148F5AD76CAA3384F0168FDEDE771085D63CC8D9F9460F9C458C98FD96E17957`.
-The service is active with no restart loop.
-
-## Production end-to-end acceptance
-
-A disposable account exercised the real public workflow:
-
-1. one-time activation as Android;
-2. v2 session upgrade and initial password claim;
-3. independent Windows device login with account identity and password;
-4. node directory and per-node configuration for HK, JP, and MY;
-5. three real Hysteria 2 clients, DNS, HTTPS, and bounded download traffic;
-6. signed node traffic and domain-event ingestion;
-7. client profile, administrator overview/detail, hourly usage, domain
-   provenance, and multiplier arithmetic checks;
-8. account disable, all-node disabled-revision confirmation, and real
-   credential rejection;
-9. permanent deletion through the production safety function, cascade checks,
-   and a central process restart to clear the in-memory connection view.
-
-Fresh device credentials are distributed by the Agent's normal 30-second
-snapshot cycle. The acceptance client therefore retried Auth 404 only during
-that bounded propagation window. This matches the long-running sing-box client
-model and did not require a production service or client change.
-
-### Exact billing evidence
-
-| Node | Raw bytes | Multiplier tenths | Charged decibytes |
-| --- | ---: | ---: | ---: |
-| Hong Kong | 93,878 | 10 | 938,780 |
-| Japan | 93,870 | 10 | 938,700 |
-| Malaysia | 96,457 | 43 | 4,147,651 |
-| **Total** | **284,205** | — | **6,025,131** |
-
-The canonical raw total equals the sum of the three node-labelled rows. Stored
-charged usage exactly equals `HK×10 + JP×10 + MY×43`. The client profile
-reported 602,513 used bytes (`charged_decibytes // 10`). Administrator hourly
-and domain views contained all three source node IDs and no unlabelled usage.
-
-Sanitized evidence:
-
-`D:\codex-build\sam-e2e\production-evidence-0.2.4-final.json`
-
-SHA-256:
-`99FF963E54902F86255B79B56A79A78B44512C8F04218DF2F22656BAEA4FDD65`.
-
-The disposable account and its devices, sessions, activation row, monthly and
-hourly usage, node usage, domain observations, and migration rows were deleted.
-The final production evidence records `permanentDeletionConfirmed=true`, a
-successful database quick check, an active control service, and zero `e2e_`
-accounts after the control-service restart cleared its runtime cache.
-
-## Client release 0.2.4
+## Client release 0.2.5
 
 | Package | Size | SHA-256 |
 | --- | ---: | --- |
-| Android `Sam-Hysteria-0.2.4-arm64.apk` | 76,199,792 B | `7DB56F282EABE10671992A106EE9C39A7C8732B5B175595C46BC257915DDB0E2` |
-| Android source ZIP | 24,702,015 B | `35C49054566403ABB2422C5915ABFE49CDB57186DCADB59020BAECCFAB69F175` |
-| Windows `Sam-Hysteria2-Windows-0.2.4-x64-setup.exe` | 14,821,531 B | `E0607D95D270371BAA80A9DE0786B5F97718A026C41EAF6DC41681DBED4F29DA` |
-| macOS `Sam-Hysteria2-macOS-0.1.2-universal.dmg` | 48,778,681 B | `A9A315A9269E7337AE8F25CB05C68875814D3AE4051C063506C9CF3E219DF2C7` |
+| `Sam-Hysteria-0.2.5-arm64.apk` | 76,426,364 B | `E6246AA420A799017FCDCEDEF61DE2A290D992E399FB692E2B723F657926B1DE` |
+| `Sam-Hysteria-0.2.5-source.zip` | 24,936,635 B | `84511B2ED836C0CE940AA05F245794BF0D06BBCFD4F552106767855884581371` |
+| `Sam-Hysteria2-Windows-0.2.5-x64-setup.exe` | 15,050,103 B | `3B3A1D4EFC336FE3AE67C1CC7F289A94467C6027F44527222BE1006C3C6E8093` |
+| `Sam-Hysteria2-macOS-0.2.5-universal.dmg` | 49,673,733 B | `45C5CBC1BD7737F2FC96AA72A1AAE47428645D7B06086F17545BDAE26B5EA7A1` |
 
-The public `release.json` publishes Android and Windows 0.2.4, minimum
-supported 0.2.3, and `mandatory=false`. Full downloads, byte-range responses,
-sizes, and hashes were verified. Android versionCode is 10 and its APK signer
-matches 0.2.3.
+The public site and GitHub release assets match these exact sizes and hashes.
+All four files and sidecars return HTTP 200, support byte ranges with HTTP 206,
+and passed full streaming hash verification.
 
-- Android: 24 JVM tests, lint, release build, and APK v2 signature verification
-  passed.
-- Windows: 33 Rust tests, 2 frontend tests, formatting, frontend build, and
+- Android: versionName 0.2.5, versionCode 11, minSdk 24, arm64-v8a only; 25 JVM
+  tests, lint, release build, debug instrumentation build, and APK v2 signature
+  verification passed. The signer matches 0.2.4.
+- Windows: 33 Rust tests, two frontend tests, formatting, frontend build, and
   NSIS packaging passed.
-- Backend: control, compatibility proxy, migration validator, installers, and
-  database checks passed.
+- macOS: GitHub Actions run `33070058986` passed universal x86_64/arm64 binary
+  verification, core hashing, deep strict ad-hoc signing, Montserrat and license
+  hashes, DMG verification, and artifact upload.
+- Backend: control, probe, migration validator, installer syntax/self-test, and
+  final installed checks passed.
 
-The Windows package is not Authenticode-signed and may trigger SmartScreen.
-There was no spare Android emulator/ADB device for an instrumentation TUN run,
-and the build host's active VPN route was not disrupted for a clean-profile
-Windows installer run. Production Hysteria data-plane acceptance covers the
-shared Auth, node, accounting, and audit paths; those two device-specific smoke
-tests remain operator checks, not hidden automated results.
+Montserrat is embedded in every official 0.2.5 client. Windows is not
+Authenticode-signed. macOS is ad-hoc signed and not Apple-notarized. Android API
+24/25 instrumentation compiled but was not run because no emulator/ADB device
+was available.
 
-The proposed extra emphasis for the line-switch button and the Android drawer
-auto-scroll change were explicitly cancelled and are not part of 0.2.4.
+## Production end-to-end acceptance
 
-## Public status and operations
+- `release.json` publishes Android and Windows 0.2.5, minimum 0.2.3,
+  `mandatory=false`, and Android versionCode 11.
+- `/`, `/ios/`, `/macos/`, `status.json`, and Auth status return HTTP 200;
+  `/macos` redirects to `/macos/`.
+- A disposable iOS activation exercised the real public subscription endpoint.
+  Plain Hiddify output contained exactly HK → MY → JP, HK first, port 17744,
+  correct SNI values, and the Malaysia 4.3× label. Shadowrocket Base64 decoded
+  byte-for-byte to the same document; HEAD metadata matched. The account,
+  device, activation row, sessions, usage, domains, and snapshots were cleaned
+  immediately afterward.
+- The status document contains 3 groups and 8 operational components. Auth
+  reports maintenance off, all four monitored nodes healthy/cache-synchronized,
+  and Hong Kong as the only active default.
+- Playwright checked the download, iOS, and macOS pages at desktop and 390 px
+  mobile widths. There is no horizontal page overflow; expected controls and
+  links are present; the macOS page has zero console errors after the CSP fix.
+- The macOS page displays the exact DMG hash, links to Apple support article
+  102445, and documents only the app-scoped quarantine removal command. It does
+  not recommend globally disabling Gatekeeper.
+- Public pages contain no cross-border data-transfer agreement.
 
-- `https://samutcheck.pro/status.json` reports the Auth API and all three VPN
-  nodes operational after final cleanup.
-- The status frontend still shares the central host. Moving it to an
-  independent status-only server remains an operational improvement.
-- Rotate every SSH and administrator credential that appeared in chat.
-- Add Windows Authenticode signing when a signing certificate is available.
-- Keep minimum-version gates off until a forced upgrade is explicitly approved.
+Earlier production billing acceptance remains valid: raw traffic is stored per
+node, charged usage is calculated with the rate version effective for that
+sample, and totals equal HK×10 + JP×10 + MY×43 in decibytes. Administrator usage
+and domain views retain the source node ID rather than mixing node data.
+
+## Public URLs and operations
+
+- Download: `https://download.samutcheck.pro/`
+- iOS activation/import: `https://download.samutcheck.pro/ios/`
+- macOS installation guide: `https://download.samutcheck.pro/macos/`
+- Status: `https://samutcheck.pro/`
+- Administrator: `https://admin.samutcheck.pro/`
+- Client release: `https://github.com/Samwang-afk/Sam-Hysteria/releases/tag/clients-v0.2.5`
+- macOS release: `https://github.com/Samwang-afk/Sam-Hysteria/releases/tag/macos-v0.2.5`
+
+Operational follow-ups that do not block 0.2.5:
+
+- rotate SSH and administrator credentials that appeared in chat;
+- add Windows Authenticode and Apple Developer ID/notarization when signing
+  credentials are available;
+- keep minimum-version gates off until a forced upgrade is explicitly approved;
+- move the status site to its intended independent host when scheduled.
 
 ## Release gates
 
-The branch may be pushed and tagged only while all of the following remain
-true:
+The release is complete only while all of the following remain true:
 
-- canonical worktree is clean and final independent audit has no P0/P1;
-- three nodes are healthy/selectable and Hong Kong is the sole default;
-- rates are HK 1.0×, JP 1.0×, MY 4.3× with first-applied evidence;
-- central integrity, backup, installer, and public endpoints pass;
-- public package hashes and Range downloads pass;
-- three-node raw/charged arithmetic and node-labelled traffic/domain evidence
-  match exactly;
-- no disposable account or secret-bearing test file remains in production;
-- push target is only `origin/codex/unified-mainline-20260827`.
+- canonical worktree is clean and the branch is pushed without force;
+- production installer and database checks pass;
+- HK, JP, and MY remain healthy/selectable, HK is the sole default, and fallback
+  stays monitored but undistributed unless intentionally opened;
+- rates are HK 1.0×, JP 1.0×, and MY 4.3×;
+- public hashes, sidecars, full downloads, and Range responses match;
+- subscription output remains exactly three customer nodes in HK → MY → JP
+  order, with Base64 parity;
+- no disposable account, secret-bearing test file, or deployment staging tree
+  remains in production.
