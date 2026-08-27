@@ -72,6 +72,11 @@ cleanup_migration() {
   if [ "${migration_critical:-0}" -eq 1 ]; then
     systemctl stop sam-control >/dev/null 2>&1 || true
   fi
+  case "${validation_dir:-}" in
+    '') ;;
+    "$STATE_DIR"/.migration-check.*) rm -rf -- "$validation_dir" ;;
+    *) echo "refusing to remove unexpected validation directory" >&2 ;;
+  esac
   [ -z "${init_output:-}" ] || rm -f -- "$init_output"
   [ -z "${config_tmp:-}" ] || rm -f -- "$config_tmp"
   if [ "${migration_critical:-0}" -eq 1 ]; then
@@ -128,7 +133,8 @@ EOF
   }
   validated_self=$(marker_line 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" --self-test')
   prepared=$(marker_line 'config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")')
-  validated_db=$(marker_line '  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null')
+  staged_validation=$(marker_line '  validation_dir=$(mktemp -d "$STATE_DIR/.migration-check.XXXXXX")')
+  validated_db=$(marker_line '  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$validation_dir/validate-migration.py" "$STATE_DIR/control.db" >/dev/null')
   recorded=$(marker_line 'if [ "$central_unit_exists" -eq 1 ] && systemctl is-active --quiet sam-control; then')
   critical=$(marker_line 'migration_critical=1')
   exit_trap=$(marker_line 'trap cleanup_migration EXIT')
@@ -144,11 +150,14 @@ EOF
   ready=$(marker_line_after '  until ss -ltn | grep -Eq "127[.]0[.]0[.]1:$CONTROL_PORT([[:space:]]|$)"; do' "$active")
   signal_released=$(marker_line 'trap - HUP INT TERM')
   exit_released=$(marker_line 'trap - EXIT')
-  cleared=$(marker_line 'migration_critical=0')
+  cleared=$(marker_line_after 'migration_critical=0' "$exit_released")
   [ "$validated_self" -lt "$prepared" ] && \
-    [ "$prepared" -lt "$validated_db" ] && [ "$validated_db" -lt "$recorded" ] && \
-    [ "$recorded" -lt "$critical" ] && [ "$critical" -lt "$exit_trap" ] && \
-    [ "$exit_trap" -lt "$signal_trap" ] && [ "$signal_trap" -lt "$stopped" ] && \
+    [ "$prepared" -lt "$exit_trap" ] && \
+    [ "$exit_trap" -lt "$signal_trap" ] && \
+    [ "$signal_trap" -lt "$staged_validation" ] && \
+    [ "$staged_validation" -lt "$validated_db" ] && \
+    [ "$validated_db" -lt "$recorded" ] && \
+    [ "$recorded" -lt "$critical" ] && [ "$critical" -lt "$stopped" ] && \
     [ "$stopped" -lt "$confirmed" ] && [ "$confirmed" -lt "$backed_up" ] && \
     [ "$backed_up" -lt "$installed" ] && [ "$installed" -lt "$activated" ] && \
     [ "$activated" -lt "$initialized" ] && [ "$initialized" -lt "$started" ] && \
@@ -526,7 +535,10 @@ apk_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_CURRENT" | awk '{print $1}')
 source_sha=$(sha256sum "$DOWNLOAD_DIR/$ANDROID_SOURCE_CURRENT" | awk '{print $1}')
 windows_sha=$(sha256sum "$DOWNLOAD_DIR/$WINDOWS_CURRENT" | awk '{print $1}')
 config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")
-trap 'rm -f -- "$config_tmp"' EXIT HUP INT TERM
+migration_critical=0
+validation_dir=
+trap cleanup_migration EXIT
+trap 'exit 1' HUP INT TERM
 /usr/bin/python3 - "$CONFIG_DIR/config.json" "$config_tmp" \
   "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$LEGACY_SERVER" "$LEGACY_SNI" \
   "$ANDROID_CURRENT" "$apk_sha" "$ANDROID_SOURCE_CURRENT" "$source_sha" \
@@ -578,7 +590,15 @@ chmod 0640 "$config_tmp"
 chown root:"$SERVICE_USER" "$config_tmp"
 
 if [ -s "$STATE_DIR/control.db" ]; then
-  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
+  validation_dir=$(mktemp -d "$STATE_DIR/.migration-check.XXXXXX")
+  chown "$SERVICE_USER":"$SERVICE_USER" "$validation_dir"
+  install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" \
+    "$SOURCE_DIR/control.py" "$validation_dir/control.py"
+  install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" \
+    "$SOURCE_DIR/validate-migration.py" "$validation_dir/validate-migration.py"
+  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$validation_dir/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
+  rm -rf -- "$validation_dir"
+  validation_dir=
 fi
 
 central_load_state=$(systemctl show -p LoadState --value sam-control 2>/dev/null || true)
@@ -596,8 +616,6 @@ if [ "$central_unit_exists" -eq 1 ] && systemctl is-active --quiet sam-control; 
   central_was_active=1
 fi
 migration_critical=1
-trap cleanup_migration EXIT
-trap 'exit 1' HUP INT TERM
 if ! systemctl stop sam-control >/dev/null 2>&1; then
   [ "$central_unit_exists" -eq 0 ] || fail "failed to stop sam-control"
 fi
