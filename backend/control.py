@@ -453,6 +453,21 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def verified_sidecar_sha256(path):
+    try:
+        with open(f"{path}.sha256", encoding="ascii") as source:
+            lines = source.read().splitlines()
+    except (OSError, UnicodeError):
+        raise ValueError("release artifact sidecar mismatch") from None
+    match = re.fullmatch(r"([0-9a-fA-F]{64})  ([^\r\n]+)", lines[0]) if len(lines) == 1 else None
+    if not match or match.group(2) != os.path.basename(path) or not os.path.isfile(path):
+        raise ValueError("release artifact sidecar mismatch")
+    digest = match.group(1).lower()
+    if not hmac.compare_digest(file_sha256(path), digest):
+        raise ValueError("release artifact sidecar mismatch")
+    return digest
+
+
 def validate_download_artifacts(cfg, require_windows=False):
     version = cfg.get("download_version")
     if version != CLIENT_RELEASE_VERSION:
@@ -481,6 +496,11 @@ def validate_download_artifacts(cfg, require_windows=False):
             or file_sha256(path) != digest
         ):
             raise ValueError(f"{path_key} release artifact mismatch")
+    if require_windows:
+        macos_path = os.path.join(
+            os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
+        )
+        verified_sidecar_sha256(macos_path)
 
 
 def db_connect(path):
@@ -5952,7 +5972,11 @@ def make_handler(cfg, master_key, public, runtime=None):
                     raise OSError
                 if central and not os.path.isfile(cfg["download_windows"]):
                     raise OSError
-            except OSError:
+                if central:
+                    verified_sidecar_sha256(os.path.join(
+                        os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
+                    ))
+            except (OSError, ValueError):
                 self.send_json(503, {"error": "downloads unavailable"}, head_only)
                 return
             file_prefix = "/files" if central else "/download"
@@ -6025,8 +6049,8 @@ def make_handler(cfg, master_key, public, runtime=None):
             )
             try:
                 macos_size = os.path.getsize(macos_path) / 1024 ** 2
-                macos_sha256 = file_sha256(macos_path)
-            except OSError:
+                macos_sha256 = verified_sidecar_sha256(macos_path)
+            except (OSError, ValueError):
                 self.send_json(503, {"error": "download unavailable"}, head_only)
                 return
             body = f"""<!doctype html>
@@ -6046,7 +6070,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <pre><code>shasum -a 256 ~/Downloads/{MACOS_RELEASE_FILENAME}</code></pre>
 <p>结果必须与这一行完全一致：</p><code class="hash">{macos_sha256}</code>
 <figure><svg viewBox="0 0 720 260" role="img" aria-labelledby="hash-title"><title id="hash-title">在终端核对 DMG 的 SHA-256 示意图</title><rect x="30" y="28" width="660" height="204" rx="14" fill="#17211b"/><circle cx="58" cy="54" r="7" fill="#ff6b6b"/><circle cx="82" cy="54" r="7" fill="#ffd166"/><circle cx="106" cy="54" r="7" fill="#79c693"/><text x="52" y="100" fill="#79c693" font-size="20" font-family="monospace">$ shasum -a 256 Sam-Hysteria2…dmg</text><rect x="52" y="126" width="510" height="18" rx="4" fill="#435249"/><rect x="52" y="160" width="420" height="18" rx="4" fill="#435249"/><circle cx="620" cy="155" r="36" fill="#79c693"/><path d="M603 155l12 12 23-28" fill="none" stroke="#102118" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg><figcaption class="small">示意图：哈希匹配后再继续安装。</figcaption></figure>
-<p class="small">如果结果不同，请删除该文件并重新下载，不要继续放行。</p></section>
+<p class="small">如果结果不同，请删除该文件并重新下载，不要继续放行。哈希匹配只证明文件与本站发布版本一致，不代表它经过 Apple 审查。</p></section>
 
 <section><h2>2. 拖入“应用程序”</h2><p>双击 DMG，将 Sam’s Hysteria2 拖到 Applications。不要直接在磁盘映像中长期运行。</p>
 <figure><svg viewBox="0 0 720 300" role="img" aria-labelledby="drag-title"><title id="drag-title">把应用拖入 Applications 的示意图</title><rect x="24" y="24" width="672" height="252" rx="16" fill="#eef4ec" stroke="#b8c8bc" stroke-width="2"/><circle cx="160" cy="145" r="62" fill="#164f36"/><path d="M128 164c25-51 55-55 73-18-24-7-45 2-73 18z" fill="#faf9f5"/><text x="91" y="232" fill="#164f36" font-size="18" font-family="system-ui">Sam’s Hysteria2</text><path d="M286 145h120" stroke="#526057" stroke-width="12" stroke-linecap="round"/><path d="M386 118l30 27-30 27" fill="none" stroke="#526057" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/><path d="M486 112h54l17 19h87v81H466v-100z" fill="#79c693" stroke="#164f36" stroke-width="3"/><text x="486" y="177" fill="#102118" font-size="20" font-family="system-ui">Applications</text></svg><figcaption class="small">示意图：完成复制后弹出 DMG。</figcaption></figure></section>
@@ -7985,6 +8009,8 @@ def self_test():
             artifact.write(windows_data)
         with open(macos_path, "wb") as artifact:
             artifact.write(macos_data)
+        with open(f"{macos_path}.sha256", "w", encoding="ascii", newline="\n") as sidecar:
+            sidecar.write(f"{file_sha256(macos_path)}  {os.path.basename(macos_path)}\n")
         cfg = {
             "db": db_path,
             "server": "example.com:10000-10010",
@@ -8009,6 +8035,15 @@ def self_test():
                 raise AssertionError("inconsistent release artifacts were accepted")
             except ValueError:
                 pass
+        with open(f"{macos_path}.sha256", "w", encoding="ascii", newline="\n") as sidecar:
+            sidecar.write(f"{'0' * 64}  {os.path.basename(macos_path)}\n")
+        try:
+            validate_download_artifacts(cfg, require_windows=True)
+            raise AssertionError("changed macOS release artifact was accepted")
+        except ValueError:
+            pass
+        with open(f"{macos_path}.sha256", "w", encoding="ascii", newline="\n") as sidecar:
+            sidecar.write(f"{file_sha256(macos_path)}  {os.path.basename(macos_path)}\n")
         with closing(db_connect(db_path)) as db:
             db.execute(
                 """INSERT INTO nodes
@@ -11366,7 +11401,7 @@ def self_test():
             assert b"xattr -dr com.apple.quarantine" in macos_page
             assert b"support.apple.com/102445" in macos_page
             assert b"master-disable" not in macos_page
-            assert b"cross-border" not in macos_page
+            assert "跨境传输协议".encode() not in macos_page
             status, headers, macos_head = central_http(
                 "HEAD", "/macos/", host=download_host
             )

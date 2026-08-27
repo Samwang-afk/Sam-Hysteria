@@ -128,7 +128,15 @@ EOF
   fi
   [ "$(cat "$signal_log")" = cleanup ] || \
     fail "termination signal continued after cleanup"
-  rm -f -- "$test_root/systemctl" "$test_log" "$signal_log"
+  printf stable > "$test_root/source"
+  printf stable > "$test_root/destination"
+  verify_immutable_destination "$test_root/source" "$test_root/destination"
+  printf changed > "$test_root/source"
+  if (verify_immutable_destination "$test_root/source" "$test_root/destination") 2>/dev/null; then
+    fail "changed artifact destination was accepted"
+  fi
+  rm -f -- "$test_root/systemctl" "$test_log" "$signal_log" \
+    "$test_root/source" "$test_root/destination"
   rmdir "$test_root"
 
   marker_line() {
@@ -202,6 +210,16 @@ verify_sidecar() {
   [ "${#expected}" -eq 64 ] || fail "invalid SHA-256 sidecar: $name.sha256"
   actual=$(sha256sum "$directory/$name" | awk '{print $1}')
   [ "$actual" = "$expected" ] || fail "artifact checksum mismatch: $name"
+}
+
+verify_immutable_destination() {
+  source=$1
+  destination=$2
+  [ ! -e "$destination" ] || {
+    [ -f "$destination" ] &&
+      [ "$(sha256sum "$source" | awk '{print $1}')" = "$(sha256sum "$destination" | awk '{print $1}')" ] ||
+      fail "refusing to replace changed artifact without a new filename: $(basename -- "$destination")"
+  }
 }
 
 validate_release_manifest() {
@@ -557,38 +575,6 @@ install_atomic() {
   mv -f "$temporary" "$destination"
 }
 
-if [ -s "$CONFIG_DIR/config.json" ]; then
-  /usr/bin/python3 - "$CONFIG_DIR/config.json" "$ARTIFACT_DIR" \
-    "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" "$WINDOWS_CURRENT" <<'PY'
-import hashlib, json, os, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as source:
-        config = json.load(source)
-    pairs = (
-        ("download_apk", "download_apk_sha256", sys.argv[3]),
-        ("download_source", "download_source_sha256", sys.argv[4]),
-        ("download_windows", "download_windows_sha256", sys.argv[5]),
-    )
-    for path_key, hash_key, name in pairs:
-        configured_path = config.get(path_key)
-        configured_hash = config.get(hash_key)
-        if configured_path is None and configured_hash is None:
-            continue
-        if not isinstance(configured_path, str) or not isinstance(configured_hash, str):
-            raise SystemExit("existing central config is invalid")
-        if os.path.basename(configured_path) != name:
-            continue
-        digest = hashlib.sha256()
-        with open(os.path.join(sys.argv[2], name), "rb") as artifact:
-            for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != configured_hash:
-            raise SystemExit(f"refusing to replace changed artifact without a new filename: {name}")
-except (KeyError, OSError, TypeError, ValueError):
-    raise SystemExit("existing central config is invalid") from None
-PY
-fi
-
 incoming=$(mktemp -d "$DOWNLOAD_DIR/.incoming.XXXXXX")
 cleanup_incoming() {
   case "$incoming" in "$DOWNLOAD_DIR"/.incoming.*) rm -rf -- "$incoming" ;; esac
@@ -597,6 +583,7 @@ trap cleanup_incoming EXIT HUP INT TERM
 allowed=
 install_artifact() {
   name=$1
+  verify_immutable_destination "$ARTIFACT_DIR/$name" "$DOWNLOAD_DIR/$name"
   install -m 0644 -o root -g root "$ARTIFACT_DIR/$name" "$incoming/$name"
   digest=$(sha256sum "$incoming/$name" | awk '{print $1}')
   printf '%s  %s\n' "$digest" "$name" > "$incoming/$name.sha256"
