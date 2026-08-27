@@ -588,7 +588,8 @@ PY
 }
 
 legacy_discard_state() {
-  /usr/bin/python3 - "$DISCARD_STATS" "$LEGACY_DB" "$(id -g hysteria-control)" <<'PY'
+  runuser -u hysteria-control -- /usr/bin/python3 - \
+    "$DISCARD_STATS" "$LEGACY_DB" "$(id -g hysteria-control)" <<'PY'
 import json, os, re, sqlite3, stat, sys
 try:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
