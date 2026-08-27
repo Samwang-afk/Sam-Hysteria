@@ -4189,7 +4189,7 @@ mod tests {
         );
         assert!(matches!(
             timeout,
-            Err(AccountApiError::Other(message)) if message.contains("超时")
+            Err(AccountApiError::Other(message)) if message.contains("旧连接已保留")
         ));
         assert!(matches!(
             request(
