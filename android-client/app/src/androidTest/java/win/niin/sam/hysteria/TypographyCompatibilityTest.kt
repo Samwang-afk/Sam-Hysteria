@@ -8,11 +8,11 @@ import java.io.File
 
 class TypographyCompatibilityTest {
     @Test
-    fun testMontserratLoadsOnDevice() {
+    fun testManropeLoadsOnDevice() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val fontFile = File(context.cacheDir, "montserrat-test.ttf")
+        val fontFile = File(context.cacheDir, "manrope-test.ttf")
         try {
-            context.resources.openRawResource(R.font.montserrat_variable).use { input ->
+            context.resources.openRawResource(R.font.manrope_variable).use { input ->
                 fontFile.outputStream().use(input::copyTo)
             }
             assertNotNull(Typeface.createFromFile(fontFile))

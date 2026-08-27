@@ -15,15 +15,15 @@ The matching public source package includes the pinned sing-box tree, the exact
 Android submodule source snapshot, build instructions, upstream licenses, and
 source snapshot hashes.
 
-## Montserrat
+## Manrope
 
-This application embeds the Montserrat variable font.
+This application embeds the Manrope variable font.
 
-- Project: https://github.com/google/fonts/tree/main/ofl/montserrat
-- Source commit: `8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5`
-- Source file: `ofl/montserrat/Montserrat[wght].ttf`
+- Project: https://github.com/google/fonts/tree/main/ofl/manrope
+- Source commit: `8f9a401dbb3793e0d1264b15d96aa253f05280f5`
+- Source file: `ofl/manrope/Manrope[wght].ttf`
 - License: SIL Open Font License 1.1
-- Embedded font SHA-256: `0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7`
-- Embedded license SHA-256: `8b7141c03fa4f8d44e6345d5d4931709290f0f67875e452e95ac1fd3a027802e`
+- Embedded font SHA-256: `d0639be45d0af36e798172419d7bd173c4bd4f29e2b76cbb69db1d11bf8b0a40`
+- Embedded license SHA-256: `b78aa72a4dbc68098e2219c08d274e4030332c503dca39a83afe320581fdf995`
 
-The full license is embedded in the APK as `res/raw/montserrat_ofl.txt`.
+The full license is embedded in the APK as `res/raw/manrope_ofl.txt`.

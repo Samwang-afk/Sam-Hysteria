@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$WorkDirectory,
     [string]$Revision = 'HEAD',
-    [string]$Version = '0.2.5'
+    [string]$Version = '0.2.6'
 )
 
 Set-StrictMode -Version Latest
@@ -82,8 +82,8 @@ try {
         'android-client/gradlew'
         'android-client/SOURCE_BUILD.md'
         'android-client/THIRD_PARTY_NOTICES.md'
-        'android-client/app/src/main/res/font/montserrat_variable.ttf'
-        'android-client/app/src/main/res/raw/montserrat_ofl.txt'
+        'android-client/app/src/main/res/font/manrope_variable.ttf'
+        'android-client/app/src/main/res/raw/manrope_ofl.txt'
         'sing-box/LICENSE'
         $androidSourceName
         'UPSTREAM_SOURCES.sha256'

@@ -124,24 +124,24 @@ private val ScreenBackground = Color(0xFFFAF9F5)
 private val QuietCard = Color(0xFFF4F3EF)
 private val Hairline = Color(0x29164F36)
 private val CardShape = RoundedCornerShape(24.dp)
-private val MontserratFamily = FontFamily(Font(R.font.montserrat_variable))
-private val MontserratTypography = Typography().let { base ->
+private val ManropeFamily = FontFamily(Font(R.font.manrope_variable))
+private val ManropeTypography = Typography().let { base ->
     Typography(
-        displayLarge = base.displayLarge.copy(fontFamily = MontserratFamily),
-        displayMedium = base.displayMedium.copy(fontFamily = MontserratFamily),
-        displaySmall = base.displaySmall.copy(fontFamily = MontserratFamily),
-        headlineLarge = base.headlineLarge.copy(fontFamily = MontserratFamily),
-        headlineMedium = base.headlineMedium.copy(fontFamily = MontserratFamily),
-        headlineSmall = base.headlineSmall.copy(fontFamily = MontserratFamily),
-        titleLarge = base.titleLarge.copy(fontFamily = MontserratFamily),
-        titleMedium = base.titleMedium.copy(fontFamily = MontserratFamily),
-        titleSmall = base.titleSmall.copy(fontFamily = MontserratFamily),
-        bodyLarge = base.bodyLarge.copy(fontFamily = MontserratFamily),
-        bodyMedium = base.bodyMedium.copy(fontFamily = MontserratFamily),
-        bodySmall = base.bodySmall.copy(fontFamily = MontserratFamily),
-        labelLarge = base.labelLarge.copy(fontFamily = MontserratFamily),
-        labelMedium = base.labelMedium.copy(fontFamily = MontserratFamily),
-        labelSmall = base.labelSmall.copy(fontFamily = MontserratFamily),
+        displayLarge = base.displayLarge.copy(fontFamily = ManropeFamily),
+        displayMedium = base.displayMedium.copy(fontFamily = ManropeFamily),
+        displaySmall = base.displaySmall.copy(fontFamily = ManropeFamily),
+        headlineLarge = base.headlineLarge.copy(fontFamily = ManropeFamily),
+        headlineMedium = base.headlineMedium.copy(fontFamily = ManropeFamily),
+        headlineSmall = base.headlineSmall.copy(fontFamily = ManropeFamily),
+        titleLarge = base.titleLarge.copy(fontFamily = ManropeFamily),
+        titleMedium = base.titleMedium.copy(fontFamily = ManropeFamily),
+        titleSmall = base.titleSmall.copy(fontFamily = ManropeFamily),
+        bodyLarge = base.bodyLarge.copy(fontFamily = ManropeFamily),
+        bodyMedium = base.bodyMedium.copy(fontFamily = ManropeFamily),
+        bodySmall = base.bodySmall.copy(fontFamily = ManropeFamily),
+        labelLarge = base.labelLarge.copy(fontFamily = ManropeFamily),
+        labelMedium = base.labelMedium.copy(fontFamily = ManropeFamily),
+        labelSmall = base.labelSmall.copy(fontFamily = ManropeFamily),
     )
 }
 
@@ -285,7 +285,7 @@ fun SamHysteriaApp() {
             onBackground = Ink,
             onSurface = Ink,
         ),
-        typography = MontserratTypography,
+        typography = ManropeTypography,
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = ScreenBackground) {
             if (activeSession == null) {
@@ -1382,7 +1382,7 @@ private fun formatBytes(bytes: Long): String = when {
 @Preview(widthDp = 427, heightDp = 952, showBackground = true)
 @Composable
 private fun Pixel10Preview() {
-    MaterialTheme(typography = MontserratTypography) {
+    MaterialTheme(typography = ManropeTypography) {
         HomeScreen(
             session = ClientSession(
                 AccountInfo("sam", "9178"),
