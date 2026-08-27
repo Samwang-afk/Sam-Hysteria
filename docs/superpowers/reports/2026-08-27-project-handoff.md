@@ -100,14 +100,16 @@ and domain views contained all three source node IDs and no unlabelled usage.
 
 Sanitized evidence:
 
-`D:\codex-build\sam-e2e\production-evidence-0.2.4.json`
+`D:\codex-build\sam-e2e\production-evidence-0.2.4-final.json`
 
 SHA-256:
-`A288C1E7853083B02167DE08D9D001FFD9298710C04B06A1C465D6AFA6CF7822`.
+`99FF963E54902F86255B79B56A79A78B44512C8F04218DF2F22656BAEA4FDD65`.
 
 The disposable account and its devices, sessions, activation row, monthly and
 hourly usage, node usage, domain observations, and migration rows were deleted.
-The final production query found zero `e2e_` accounts.
+The final production evidence records `permanentDeletionConfirmed=true`, a
+successful database quick check, an active control service, and zero `e2e_`
+accounts after the control-service restart cleared its runtime cache.
 
 ## Client release 0.2.4
 
