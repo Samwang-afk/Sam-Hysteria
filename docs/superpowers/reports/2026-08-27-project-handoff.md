@@ -10,7 +10,7 @@ password, private key, device credential, session token, or private endpoint is
 recorded here.
 
 - Canonical branch: `codex/clients-0.2.5-macos-fonts`.
-- Release source tip before this handoff update: `cd2d668`.
+- Release source tip before this handoff update: `df9a13d`.
 - Public client tags: `clients-v0.2.5` and `macos-v0.2.5`.
 - Do not force-push or publish this work to `origin/main`.
 - The proposed cross-border data-transfer agreement was cancelled. It has no
@@ -30,9 +30,9 @@ Important 0.2.5 commits include:
 - `cd2d668`: macOS tutorial CSP correction.
 
 The status frontend is a companion repository, not part of the canonical
-client/control repository. This deployment used status commit `9d1ff5c` and
-`sams-system-status-9d1ff5c.tar`, SHA-256
-`53E456A731D2AF3FE85E518C9DA6CBFC0C1090E080907DC2AB0DAF93B602E8AC`.
+client/control repository. The reproducible status bundle is commit `fc681ef`,
+`sams-system-status-fc681ef.tar`, SHA-256
+`B659AF857E7668B76AAE1551BAEFB4FF1362D5CE583A3B635A8FED44F01B0892`.
 Future standalone deployments must either place that tree at
 `sites/sams-system-status` or pass its absolute path through
 `STATUS_SOURCE_DIR`.
@@ -49,6 +49,11 @@ Future standalone deployments must either place that tree at
   `/var/backups/sam-control/pre-0.2.5-20260827T120440Z.tar.gz`, SHA-256
   `8CD0ACFD10C661A039275257EEC669D06EA0A5645A49319D94B30AEDD1613465`.
 - The final installer backup is `/var/backups/sam-control/20260827T122647Z`.
+- The status-source mapping backup is
+  `/var/backups/samutcheck-monitor/config-pre-0.2.5-fallback-source.json`.
+- The one-time plaintext initial-administrator copy was removed after
+  verification. The active administrator account is unchanged, and the
+  root-only step-up key remains in place.
 - nginx's existing `listen ... http2` deprecation warnings are non-fatal;
   configuration validation succeeds.
 - Minimum client version is 0.2.3 and the 0.2.5 update is not mandatory.
@@ -60,7 +65,7 @@ Future standalone deployments must either place that tree at
 | `hk-prem` | `Kowloon,HongKong` | HKB Hong Kong Broadband | yes | yes | `ok` | 1.0× |
 | `jp-prem` | `Osaka,Japan` | SoftBank standard route | no | yes | `ok` | 1.0× |
 | `my-prem` | `Kumpur,Malaysia` | CN2 premium international route | no | yes | `ok` | 4.3× |
-| `fallback` | `Emergency Fallback` | monitored manual backup | no | no | `ok` | — |
+| `fallback` | `Los Angeles,CA` | monitored manual backup (public status label: `Emergency Fallback`) | no | no | `ok` | — |
 
 Hong Kong is the sole default. HK, JP, and MY are the three customer-selectable
 subscription entries. The emergency fallback remains monitored but is not
