@@ -19,6 +19,7 @@ ProtectControlGroups=true
 ProtectKernelLogs=true
 ProtectClock=true
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
+AmbientCapabilities=CAP_SETUID
 RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true
