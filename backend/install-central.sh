@@ -31,7 +31,12 @@ WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.2-x64-setup.exe}
 MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
 MACOS_PREVIOUS=${MACOS_PREVIOUS:-}
 DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.3}
+ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-9}
+MINIMUM_SUPPORTED_VERSION=${MINIMUM_SUPPORTED_VERSION:-0.2.3}
+RELEASE_MANIFEST=$DOWNLOAD_DIR/release.json
 [ "$DOWNLOAD_VERSION" = 0.2.3 ] || { echo "DOWNLOAD_VERSION must be 0.2.3" >&2; exit 1; }
+[ "$ANDROID_VERSION_CODE" = 9 ] || { echo "ANDROID_VERSION_CODE must be 9" >&2; exit 1; }
+[ "$MINIMUM_SUPPORTED_VERSION" = 0.2.3 ] || { echo "MINIMUM_SUPPORTED_VERSION must be 0.2.3" >&2; exit 1; }
 [ "$ANDROID_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-arm64.apk" ] || {
   echo "ANDROID_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
 }
@@ -79,6 +84,7 @@ cleanup_migration() {
   esac
   [ -z "${init_output:-}" ] || rm -f -- "$init_output"
   [ -z "${config_tmp:-}" ] || rm -f -- "$config_tmp"
+  [ -z "${manifest_tmp:-}" ] || rm -f -- "$manifest_tmp"
   if [ "${migration_critical:-0}" -eq 1 ]; then
     echo "central upgrade failed; sam-control remains stopped" >&2
   fi
@@ -151,6 +157,9 @@ EOF
   signal_released=$(marker_line 'trap - HUP INT TERM')
   exit_released=$(marker_line 'trap - EXIT')
   cleared=$(marker_line_after 'migration_critical=0' "$exit_released")
+  artifacts_verified=$(marker_line 'check_installation 0')
+  manifest_published=$(marker_line 'publish_release_manifest')
+  manifest_verified=$(marker_line 'check_installation 1')
   [ "$validated_self" -lt "$prepared" ] && \
     [ "$prepared" -lt "$exit_trap" ] && \
     [ "$exit_trap" -lt "$signal_trap" ] && \
@@ -166,6 +175,9 @@ EOF
     [ "$signal_released" -lt "$exit_released" ] && \
     [ "$exit_released" -lt "$cleared" ] || \
     fail "central upgrade order is unsafe"
+  [ "$artifacts_verified" -lt "$manifest_published" ] && \
+    [ "$manifest_published" -lt "$manifest_verified" ] || \
+    fail "release manifest publish order is unsafe"
   grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json"' \
     "$SOURCE_DIR/install-central.sh" >/dev/null || \
     fail "database check does not run as the service user"
@@ -189,6 +201,113 @@ verify_sidecar() {
   [ "$actual" = "$expected" ] || fail "artifact checksum mismatch: $name"
 }
 
+validate_release_manifest() {
+  manifest=$1
+  /usr/bin/python3 - "$manifest" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
+    "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
+    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
+import datetime, hashlib, json, os, sys
+
+manifest, host, version, minimum, version_code, android_path, windows_path = sys.argv[1:]
+with open(manifest, encoding="utf-8") as source:
+    data = json.load(source)
+if set(data) != {"schemaVersion", "publishedAt", "platforms"} or data["schemaVersion"] != 1:
+    raise SystemExit("invalid release manifest schema")
+published = data["publishedAt"]
+if not isinstance(published, str) or not published.endswith("Z"):
+    raise SystemExit("invalid release manifest timestamp")
+try:
+    datetime.datetime.fromisoformat(published[:-1] + "+00:00")
+except ValueError:
+    raise SystemExit("invalid release manifest timestamp") from None
+platforms = data["platforms"]
+if not isinstance(platforms, dict) or set(platforms) != {"android-arm64", "windows-x64"}:
+    raise SystemExit("invalid release manifest platforms")
+
+def digest(path):
+    result = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+def check(name, path, android=False):
+    entry = platforms[name]
+    keys = {"version", "minimumSupported", "mandatory", "url", "sha256", "notes"}
+    if android:
+        keys.add("versionCode")
+    if not isinstance(entry, dict) or set(entry) != keys:
+        raise SystemExit(f"invalid release manifest entry: {name}")
+    expected_url = f"https://{host}/files/{os.path.basename(path)}"
+    if (
+        entry["version"] != version
+        or entry["minimumSupported"] != minimum
+        or entry["mandatory"] is not False
+        or entry["url"] != expected_url
+        or entry["sha256"] != digest(path)
+        or not isinstance(entry["notes"], str)
+        or not 1 <= len(entry["notes"]) <= 512
+    ):
+        raise SystemExit(f"release manifest mismatch: {name}")
+    if android and entry["versionCode"] != int(version_code):
+        raise SystemExit("release manifest Android version code mismatch")
+
+check("android-arm64", android_path, True)
+check("windows-x64", windows_path)
+PY
+}
+
+publish_release_manifest() {
+  manifest_tmp=$(mktemp "$DOWNLOAD_DIR/.release.json.XXXXXX")
+  /usr/bin/python3 - "$manifest_tmp" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
+    "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
+    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
+import datetime, hashlib, json, os, sys
+
+output, host, version, minimum, version_code, android_path, windows_path = sys.argv[1:]
+
+def digest(path):
+    result = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+published = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+data = {
+    "schemaVersion": 1,
+    "publishedAt": published.isoformat().replace("+00:00", "Z"),
+    "platforms": {
+        "windows-x64": {
+            "version": version,
+            "minimumSupported": minimum,
+            "mandatory": False,
+            "url": f"https://{host}/files/{os.path.basename(windows_path)}",
+            "sha256": digest(windows_path),
+            "notes": "节点动态管理、版本化流量计费与客户端稳定性修复。",
+        },
+        "android-arm64": {
+            "version": version,
+            "versionCode": int(version_code),
+            "minimumSupported": minimum,
+            "mandatory": False,
+            "url": f"https://{host}/files/{os.path.basename(android_path)}",
+            "sha256": digest(android_path),
+            "notes": "节点动态管理、版本化流量计费与客户端稳定性修复。",
+        },
+    },
+}
+with open(output, "w", encoding="utf-8", newline="\n") as target:
+    json.dump(data, target, ensure_ascii=False, separators=(",", ":"))
+    target.write("\n")
+PY
+  validate_release_manifest "$manifest_tmp"
+  chmod 0644 "$manifest_tmp"
+  chown root:root "$manifest_tmp"
+  mv -f "$manifest_tmp" "$RELEASE_MANIFEST"
+  manifest_tmp=
+}
+
 certificate_ready() {
   host=$1
   lineage=/etc/letsencrypt/live/$host
@@ -205,6 +324,8 @@ validate_certificate() {
 }
 
 check_installation() {
+  require_manifest=${1:-1}
+  case "$require_manifest" in 0|1) ;; *) fail "invalid manifest check mode" ;; esac
   [ "$(id -u)" -eq 0 ] || fail "run --check as root"
   for command in curl nginx openssl python3 runuser sha256sum ss systemctl; do
     command -v "$command" >/dev/null 2>&1 || fail "missing command: $command"
@@ -303,6 +424,12 @@ PY
     -H 'Range: bytes=0-0' -o /dev/null -w '%{http_code}' \
     "https://$DOWNLOAD_HOST/files/$ANDROID_CURRENT")
   [ "$range_status" = 206 ] || fail "download Range check failed"
+  if [ "$require_manifest" -eq 1 ]; then
+    require_file "$RELEASE_MANIFEST"
+    validate_release_manifest "$RELEASE_MANIFEST"
+    curl --resolve "$DOWNLOAD_HOST:443:127.0.0.1" -fsS --max-time 10 \
+      "https://$DOWNLOAD_HOST/release.json" >/dev/null
+  fi
   swap_kib=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
   [ "${swap_kib:-0}" -ge "$MIN_SWAP_KIB" ] || fail "at least 512 MiB swap is required"
   free_kib=$(df -Pk / | awk 'NR == 2 {print $4}')
@@ -781,7 +908,9 @@ else
 fi
 systemctl start sam-control-backup.service
 systemctl reload nginx
-check_installation
+check_installation 0
+publish_release_manifest
+check_installation 1
 for installed in "$DOWNLOAD_DIR"/Sam-Hysteria*; do
   [ -e "$installed" ] || continue
   base=$(basename -- "$installed")
