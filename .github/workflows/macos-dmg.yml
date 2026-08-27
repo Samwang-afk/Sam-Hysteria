@@ -34,6 +34,8 @@ jobs:
       - name: Build universal DMG
         run: |
           npm ci
+          npm test
+          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
           cargo test --manifest-path src-tauri/Cargo.toml --lib
           npm run tauri build -- --target universal-apple-darwin --bundles dmg
 
@@ -52,6 +54,7 @@ jobs:
           trap cleanup EXIT
           app="$(find "$mount_dir" -name '*.app' -type d -prune -print -quit)"
           test -n "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
           core="$app/Contents/Resources/binaries/sing-box"
           expected="$(awk '{print $1}' "$app/Contents/Resources/binaries/sing-box.sha256")"
           actual="$(shasum -a 256 "$core" | awk '{print $1}')"
@@ -60,12 +63,21 @@ jobs:
           main="$(find "$app/Contents/MacOS" -type f -perm -111 -print -quit)"
           lipo "$main" -verify_arch x86_64 arm64
           codesign --verify --deep --strict "$app"
+          codesign -d --verbose=4 "$app" 2>&1 | grep -q '^Signature=adhoc$'
+          codesign -d --verbose=4 "$core" 2>&1 | grep -q '^Signature=adhoc$'
+          font="$(find "$app/Contents/Resources" -type f -iname '*montserrat*.ttf' -print -quit)"
+          test -n "$font"
+          test "$(shasum -a 256 "$font" | awk '{print $1}')" = "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7"
+          license="$app/Contents/Resources/licenses/Montserrat-OFL.txt"
+          test -f "$license"
+          test "$(shasum -a 256 "$license" | awk '{print $1}')" = "8b7141c03fa4f8d44e6345d5d4931709290f0f67875e452e95ac1fd3a027802e"
+          test -z "$(find "$app/Contents/Resources" -type f -iname '*manrope*' -print -quit)"
           cleanup
           trap - EXIT
           mkdir -p release
           dmg="release/Sam-Hysteria2-macOS-${version}-universal.dmg"
           cp "$source_dmg" "$dmg"
-          (cd release && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+          (cd release && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256" && shasum -a 256 --check "$(basename "$dmg").sha256")
           echo "DMG_PATH=windows-client/$dmg" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
@@ -81,6 +93,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="$(node -p "require('./windows-client/package.json').version")"
+          test "$GITHUB_REF_NAME" = "macos-v${version}"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "$DMG_PATH" "$DMG_PATH.sha256" --clobber
           else

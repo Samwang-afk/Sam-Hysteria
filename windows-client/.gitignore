@@ -4,7 +4,7 @@
 /src-tauri/resources/*
 !/src-tauri/resources/licenses/
 /src-tauri/resources/licenses/*
-!/src-tauri/resources/licenses/Manrope-OFL.txt
+!/src-tauri/resources/licenses/Montserrat-OFL.txt
 /.playwright-cli/
 /src-tauri/gen/
 /src-tauri/icons/*

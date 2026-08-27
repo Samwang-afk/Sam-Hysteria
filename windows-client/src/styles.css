@@ -1,8 +1,8 @@
 @font-face {
-  font-family: Manrope;
-  src: url("./assets/manrope-latin.woff2") format("woff2");
+  font-family: Montserrat;
+  src: url("./assets/montserrat-variable.ttf") format("truetype");
   font-style: normal;
-  font-weight: 200 800;
+  font-weight: 100 900;
   font-display: swap;
 }
 
@@ -18,7 +18,7 @@
   --accent-halo: #dbeafe;
   --accent-line: rgba(45,111,172,.15);
   --accent-track: #e1e8f0;
-  font-family: Manrope, "PingFang SC", "PingFang TC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-family: Montserrat, "PingFang SC", "PingFang TC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   color: #10233d;
   background: #f8fbff;
   font-synthesis: none;
