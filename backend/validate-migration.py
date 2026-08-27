@@ -293,30 +293,38 @@ def database_digest(db):
     return digest_parts(parts)
 
 
-def verify_quota_policy(db):
+def verify_quota_policy(db, enforce_defaults):
+    require("quota_policy_200gb_v1" in meta_rows(db), "quota policy marker is missing")
     owner = db.execute(
-        "SELECT count(*) FROM accounts WHERE name = ? AND tag = ? AND quota_bytes = ?",
-        (*control.OWNER_ACCOUNT, control.OWNER_QUOTA_BYTES),
+        "SELECT count(*) FROM accounts WHERE name = ? AND tag = ?",
+        control.OWNER_ACCOUNT,
     ).fetchone()[0]
     others = db.execute(
-        """SELECT count(*) FROM accounts
-             WHERE NOT (name = ? AND tag = ?) AND quota_bytes = ?""",
-        (*control.OWNER_ACCOUNT, control.DEFAULT_QUOTA_BYTES),
+        "SELECT count(*) FROM accounts WHERE NOT (name = ? AND tag = ?)",
+        control.OWNER_ACCOUNT,
     ).fetchone()[0]
     account_count = count_rows(db, "accounts")
-    require(owner == 1, "owner quota is not 2 TB")
-    require(others == account_count - 1, "a non-owner quota is not 200 GB")
     unused_codes = db.execute(
         "SELECT count(*) FROM activation_codes WHERE used_at IS NULL"
     ).fetchone()[0]
-    valid_unused_codes = db.execute(
-        """SELECT count(*) FROM activation_codes
-             WHERE used_at IS NULL AND quota_bytes = ?""",
-        (control.DEFAULT_QUOTA_BYTES,),
-    ).fetchone()[0]
-    require(valid_unused_codes == unused_codes,
-            "an unused activation code quota is not 200 GB")
-    require("quota_policy_200gb_v1" in meta_rows(db), "quota policy marker is missing")
+    require(owner == 1 and others == account_count - 1,
+            "owner account identity is inconsistent")
+    if enforce_defaults:
+        require(db.execute(
+            "SELECT quota_bytes FROM accounts WHERE name = ? AND tag = ?",
+            control.OWNER_ACCOUNT,
+        ).fetchone()[0] == control.OWNER_QUOTA_BYTES,
+                "owner quota is not 2 TB")
+        require(not db.execute(
+            """SELECT 1 FROM accounts
+                 WHERE NOT (name = ? AND tag = ?) AND quota_bytes != ? LIMIT 1""",
+            (*control.OWNER_ACCOUNT, control.DEFAULT_QUOTA_BYTES),
+        ).fetchone(), "a non-owner quota is not 200 GB")
+        require(not db.execute(
+            """SELECT 1 FROM activation_codes
+                 WHERE used_at IS NULL AND quota_bytes != ? LIMIT 1""",
+            (control.DEFAULT_QUOTA_BYTES,),
+        ).fetchone(), "an unused activation code quota is not 200 GB")
     return {"owner": owner, "others": others, "unused_codes": unused_codes}
 
 
@@ -633,7 +641,7 @@ def validate(source_path):
                     "used_at IS NOT NULL",
                 ) == used_code_quota_digest, "a used activation code quota changed")
             validate_admin_meta(meta_rows(after), True)
-            quota = verify_quota_policy(after)
+            quota = verify_quota_policy(after, not policy_existed)
             metered_schema = verify_metered_schema(
                 after, backfilled_usage, migrated_selectable,
                 historical_domain_count,
@@ -789,10 +797,16 @@ def self_test():
                         "0" * 32, None, None,
                     ),
                     (
-                        2, "alice", "0001", control.DEFAULT_QUOTA_BYTES, 0,
+                        2, "alice", "0001", control.DEFAULT_QUOTA_BYTES + 1024 ** 3, 0,
                         "1" * 32, 1, 1,
                     ),
                 ),
+            )
+            db.execute(
+                """INSERT INTO activation_codes
+                          (code_hash, account_id, quota_bytes, expires_at)
+                     VALUES (?, NULL, ?, 9999)""",
+                (bytes.fromhex("22" * 32), 1024 ** 3),
             )
             db.commit()
         current_result = validate(current_path)
