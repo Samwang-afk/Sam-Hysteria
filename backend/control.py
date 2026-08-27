@@ -92,7 +92,10 @@ MINIMUM_CLIENT_VERSION_META = {
     "windows": "minimum_client_version_windows",
 }
 MINIMUM_NODE_AGENT_VERSION = (0, 2, 0)
-CLIENT_RELEASE_VERSION = "0.2.4"
+CLIENT_RELEASE_VERSION = "0.2.5"
+MACOS_RELEASE_FILENAME = (
+    f"Sam-Hysteria2-macOS-{CLIENT_RELEASE_VERSION}-universal.dmg"
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
@@ -5958,8 +5961,12 @@ def make_handler(cfg, master_key, public, runtime=None):
                 f"https://github.com/Samwang-afk/Sam-Hysteria/releases/download/clients-v{CLIENT_RELEASE_VERSION}/Sam-Hysteria2-Windows-{CLIENT_RELEASE_VERSION}-x64-setup.exe"
             )
             macos_url = (
-                "/files/Sam-Hysteria2-macOS-0.1.2-universal.dmg" if central else
-                "https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v0.1.2/Sam-Hysteria2-macOS-0.1.2-universal.dmg"
+                f"/files/{MACOS_RELEASE_FILENAME}" if central else
+                f"https://github.com/Samwang-afk/Sam-Hysteria/releases/download/macos-v{CLIENT_RELEASE_VERSION}/{MACOS_RELEASE_FILENAME}"
+            )
+            macos_help = (
+                ' <a href="/macos/">查看安装与安全放行图文教程</a>。'
+                if central else ""
             )
             body = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -5976,7 +5983,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 
 <section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
-<section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再输入激活码和账号名。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 0.1.2，macOS 11+。连接和恢复系统代理时会请求管理员密码。当前是未公证测试版；首次打开若被阻止，先尝试打开一次，再到“系统设置/系统偏好设置 → 隐私与安全性”点击“仍要打开”。它使用 macOS 系统 HTTP/HTTPS/SOCKS 代理，不遵循系统代理的应用和 UDP 流量不会经过节点。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再按客户端提示登录或注册。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，macOS 11+。当前版本使用 ad-hoc 签名且未经过 Apple 公证，Gatekeeper 可能显示“无法验证”或“映像已损坏”；请先核对 SHA-256，再只对本应用放行。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。{macos_help}</p></section>
 
 <section><h2>Android 安装方法</h2><ol>
 <li>点击上方按钮下载 APK 安装包。</li>
@@ -6012,6 +6019,64 @@ def make_handler(cfg, master_key, public, runtime=None):
             if not head_only:
                 self.wfile.write(body)
 
+        def send_macos_page(self, head_only=False):
+            macos_path = os.path.join(
+                os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
+            )
+            try:
+                macos_size = os.path.getsize(macos_path) / 1024 ** 2
+                macos_sha256 = file_sha256(macos_path)
+            except OSError:
+                self.send_json(503, {"error": "download unavailable"}, head_only)
+                return
+            body = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>macOS 安装与安全放行</title><style>
+:root{{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#526057;--accent:#164f36;--line:#d7ddd7;--soft:#eef4ec;--panel:#fff;--warn:#8a4b08;--terminal:#17211b}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--line:#36423a;--soft:#1b261e;--panel:#182019;--warn:#f0ba79;--terminal:#0b100d}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:17px/1.7 system-ui,"PingFang SC","Noto Sans SC",sans-serif}}main{{width:min(820px,100%);margin:auto;padding:clamp(42px,8vw,76px) 20px 64px}}.brand{{margin:0 0 14px;color:var(--accent);font-size:14px;font-weight:750}}h1{{margin:0;font-size:clamp(34px,7vw,52px);line-height:1.14}}.lead{{margin:16px 0 24px;color:var(--muted);font-size:18px}}.download{{display:inline-flex;min-height:50px;align-items:center;padding:0 20px;border-radius:8px;background:var(--accent);color:var(--bg);font-weight:750;text-decoration:none}}.meta{{margin:12px 0 0;color:var(--muted);font-size:14px}}.warning{{margin-top:26px;padding:16px 18px;border-left:3px solid var(--warn);background:var(--soft)}}section{{margin-top:40px;padding-top:32px;border-top:1px solid var(--line)}}h2{{margin:0 0 12px;font-size:25px}}p{{margin:0 0 14px}}a{{color:var(--accent)}}figure{{margin:20px 0;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}}svg{{display:block;width:100%;height:auto}}pre{{margin:15px 0;overflow:auto;border-radius:8px;background:var(--terminal);color:#ecf5ef;padding:15px}}code{{font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}}.hash{{display:block;overflow-wrap:anywhere;padding:12px;border-radius:7px;background:var(--soft)}}.small{{color:var(--muted);font-size:14px}}footer{{margin-top:40px;padding-top:24px;border-top:1px solid var(--line);color:var(--muted);font-size:14px}}a:focus-visible{{outline:3px solid var(--accent);outline-offset:4px}}@media(max-width:540px){{main{{padding-top:38px}}.download{{width:100%;justify-content:center}}figure{{padding:8px}}}}
+</style></head><body><main>
+<header><p class="brand">Sam’s Hysteria2 · macOS</p><h1>安装与安全放行</h1>
+<p class="lead">先确认文件完整，再只为这个应用创建 Gatekeeper 例外。</p>
+<a class="download" href="/files/{MACOS_RELEASE_FILENAME}">下载 Universal DMG</a>
+<p class="meta">版本 {CLIENT_RELEASE_VERSION} · {macos_size:.1f} MB · Apple Silicon 与 Intel · macOS 11+</p>
+<div class="warning"><strong>为什么提示“映像已损坏”？</strong><br>当前构建使用 ad-hoc 签名且未经过 Apple 公证。macOS 对从浏览器下载的未公证应用会执行 Gatekeeper 隔离检查，并可能使用这条容易误解的提示。它不等同于下载文件真的损坏，所以必须先核对下方 SHA-256。</div></header>
+
+<section><h2>1. 核对下载文件</h2><p>DMG 通常位于“下载”文件夹。打开“终端”，运行：</p>
+<pre><code>shasum -a 256 ~/Downloads/{MACOS_RELEASE_FILENAME}</code></pre>
+<p>结果必须与这一行完全一致：</p><code class="hash">{macos_sha256}</code>
+<figure><svg viewBox="0 0 720 260" role="img" aria-labelledby="hash-title"><title id="hash-title">在终端核对 DMG 的 SHA-256 示意图</title><rect x="30" y="28" width="660" height="204" rx="14" fill="#17211b"/><circle cx="58" cy="54" r="7" fill="#ff6b6b"/><circle cx="82" cy="54" r="7" fill="#ffd166"/><circle cx="106" cy="54" r="7" fill="#79c693"/><text x="52" y="100" fill="#79c693" font-size="20" font-family="monospace">$ shasum -a 256 Sam-Hysteria2…dmg</text><rect x="52" y="126" width="510" height="18" rx="4" fill="#435249"/><rect x="52" y="160" width="420" height="18" rx="4" fill="#435249"/><circle cx="620" cy="155" r="36" fill="#79c693"/><path d="M603 155l12 12 23-28" fill="none" stroke="#102118" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg><figcaption class="small">示意图：哈希匹配后再继续安装。</figcaption></figure>
+<p class="small">如果结果不同，请删除该文件并重新下载，不要继续放行。</p></section>
+
+<section><h2>2. 拖入“应用程序”</h2><p>双击 DMG，将 Sam’s Hysteria2 拖到 Applications。不要直接在磁盘映像中长期运行。</p>
+<figure><svg viewBox="0 0 720 300" role="img" aria-labelledby="drag-title"><title id="drag-title">把应用拖入 Applications 的示意图</title><rect x="24" y="24" width="672" height="252" rx="16" fill="#eef4ec" stroke="#b8c8bc" stroke-width="2"/><circle cx="160" cy="145" r="62" fill="#164f36"/><path d="M128 164c25-51 55-55 73-18-24-7-45 2-73 18z" fill="#faf9f5"/><text x="91" y="232" fill="#164f36" font-size="18" font-family="system-ui">Sam’s Hysteria2</text><path d="M286 145h120" stroke="#526057" stroke-width="12" stroke-linecap="round"/><path d="M386 118l30 27-30 27" fill="none" stroke="#526057" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/><path d="M486 112h54l17 19h87v81H466v-100z" fill="#79c693" stroke="#164f36" stroke-width="3"/><text x="486" y="177" fill="#102118" font-size="20" font-family="system-ui">Applications</text></svg><figcaption class="small">示意图：完成复制后弹出 DMG。</figcaption></figure></section>
+
+<section><h2>3. 使用“仍要打开”</h2><p>从“应用程序”首次打开一次。若 macOS 阻止启动，进入“系统设置 → 隐私与安全性”，向下滚动，在安全性区域点击“仍要打开”，再确认一次。</p>
+<figure><svg viewBox="0 0 720 330" role="img" aria-labelledby="settings-title"><title id="settings-title">系统设置隐私与安全性中仍要打开按钮示意图</title><rect x="30" y="24" width="660" height="282" rx="16" fill="#fff" stroke="#c9d2cb" stroke-width="2"/><rect x="30" y="24" width="190" height="282" rx="16" fill="#eef1ef"/><text x="55" y="68" fill="#101713" font-size="22" font-weight="700" font-family="system-ui">系统设置</text><rect x="48" y="98" width="154" height="48" rx="9" fill="#d8e9dc"/><text x="61" y="129" fill="#164f36" font-size="17" font-family="system-ui">隐私与安全性</text><text x="252" y="73" fill="#101713" font-size="25" font-weight="700" font-family="system-ui">安全性</text><text x="252" y="126" fill="#526057" font-size="17" font-family="system-ui">“Sam’s Hysteria2” 已被阻止使用</text><rect x="489" y="154" width="160" height="48" rx="24" fill="#164f36"/><text x="524" y="185" fill="#fff" font-size="18" font-weight="700" font-family="system-ui">仍要打开</text><rect x="252" y="230" width="350" height="14" rx="4" fill="#e1e7e2"/><rect x="252" y="258" width="260" height="14" rx="4" fill="#e1e7e2"/></svg><figcaption class="small">示意图：该按钮通常只在你尝试打开后显示一段时间。</figcaption></figure>
+<p class="small">Apple 官方步骤：<a href="https://support.apple.com/102445" rel="noopener noreferrer">安全地打开 Mac 上的 App</a>。</p></section>
+
+<section><h2>4. 仍显示“已损坏”时</h2><p>只有在 SHA-256 已匹配、应用已放入 Applications 的前提下，才在终端运行：</p>
+<pre><code>xattr -dr com.apple.quarantine "/Applications/Sam’s Hysteria2.app"</code></pre>
+<p>该命令只移除这个 App 包的下载隔离属性，不会关闭整台 Mac 的 Gatekeeper。完成后重新打开应用；不要使用任何全局关闭 Gatekeeper 的命令。</p></section>
+
+<section><h2>连接方式说明</h2><p>客户端通过 macOS 的 HTTP、HTTPS 与 SOCKS 系统代理工作，连接和恢复代理时会请求管理员密码。不遵循系统代理的应用以及 UDP 流量不会经过节点。</p></section>
+<footer><a href="/">返回下载页</a> · <a href="/files/{MACOS_RELEASE_FILENAME}.sha256">下载 SHA-256 校验文件</a></footer>
+</main></body></html>""".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'",
+            )
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
         def send_ios_page(self, head_only=False):
             body = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -6020,10 +6085,10 @@ def make_handler(cfg, master_key, public, runtime=None):
 @media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent-hover:#91d4a7;--button-text:#0b1910;--line:#36423a;--soft:#1b261e;--field:#182019;--danger:#ff9c9c}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(720px,100%);margin:0 auto;padding:clamp(44px,8vw,78px) 20px 64px}.brand{margin:0 0 16px;color:var(--accent);font-size:14px;font-weight:750}h1{margin:0;font-size:clamp(34px,7vw,50px);line-height:1.15}.lead{margin:16px 0 0;color:var(--muted);font-size:18px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}h2{margin:0 0 15px;font-size:24px}p{margin:0 0 14px}a{color:var(--accent)}.stores{display:flex;flex-wrap:wrap;gap:10px}.store,.button{display:inline-flex;min-height:48px;align-items:center;justify-content:center;padding:0 18px;border:1px solid var(--accent);border-radius:8px;color:var(--accent);font-weight:750;text-decoration:none;background:transparent;cursor:pointer}.primary{border-color:var(--accent);background:var(--accent);color:var(--button-text)}.primary:hover{background:var(--accent-hover)}form{display:grid;gap:18px}label{display:grid;gap:7px;font-weight:700}input{width:100%;min-height:50px;padding:0 13px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}input:focus-visible,.button:focus-visible,.store:focus-visible{outline:3px solid var(--accent);outline-offset:3px}.hint{color:var(--muted);font-size:14px}.message{min-height:26px;color:var(--danger)}.result{padding:20px;border-radius:10px;background:var(--soft)}.result[hidden]{display:none}.result h2{margin-bottom:7px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}.actions .button:first-child{grid-column:1/-1}.steps{margin:12px 0 0;padding-left:1.25em}.steps li+li{margin-top:7px}.secret{margin-top:16px;color:var(--muted);font-size:14px}footer{margin-top:36px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}@media(max-width:560px){.actions{grid-template-columns:1fr}.actions .button:first-child{grid-column:auto}.stores{display:grid}.button,.store{width:100%}}
 </style></head><body><main>
-<header><p class="brand">Sam’s Hysteria2</p><h1>iOS 激活与导入</h1><p class="lead">激活一次，然后选择 Hiddify 或 Shadowrocket。两个客户端共用同一账号和月流量。</p></header>
-<section><h2>安装客户端</h2><div class="stores"><a class="store" href="https://apps.apple.com/us/app/hiddify-proxy-vpn/id6596777532">App Store · Hiddify</a><a class="store" href="https://apps.apple.com/us/app/shadowrocket/id932747118">App Store · Shadowrocket</a></div><p class="hint">能否下载取决于 Apple ID 所在商店。只从官方 App Store 安装。</p></section>
+<header><p class="brand">Sam’s Hysteria2</p><h1>iOS 激活与导入</h1><p class="lead">激活一次，然后选择 Hiddify 或 Shadowrocket。订阅包含当前可用线路，香港排在第一位。</p></header>
+<section><h2>安装客户端</h2><div class="stores"><a class="store" href="https://apps.apple.com/us/app/hiddify-proxy-vpn/id6596777532">App Store · Hiddify</a><a class="store" href="https://apps.apple.com/us/app/shadowrocket/id932747118">App Store · Shadowrocket</a></div><p class="hint">Hiddify 需要 iOS 15 或以上；Shadowrocket 需要 iOS 13 或以上。能否下载取决于 Apple ID 所在商店，请只从官方 App Store 安装。</p></section>
 <section><h2>激活这台设备</h2><form id="activate"><label>激活码<input id="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_\\-]{16,128}" autocomplete="off" spellcheck="false"></label><label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false"><span class="hint">1–32 位英文字母、数字、点、下划线或连字符</span></label><button class="button primary" type="submit">激活并生成订阅</button><p id="message" class="message" role="status" aria-live="polite"></p></form></section>
-<section id="result" class="result" hidden><h2 id="identity"></h2><p id="quota"></p><div class="actions"><a id="hiddify" class="button primary" href="#">导入 Hiddify</a><button id="copy-hiddify" class="button" type="button">复制 Hiddify 订阅</button><button id="copy-shadowrocket" class="button" type="button">复制 Shadowrocket 订阅</button></div><ol class="steps"><li>Hiddify 可直接点击导入；失败时复制订阅，在首页选择“+”和“Add from clipboard”。</li><li>Shadowrocket 选择右上角“+”，类型选“Subscribe”，粘贴订阅 URL 后完成。</li></ol><p class="secret">订阅地址等同密码，请勿分享。两个客户端二选一即可。</p></section>
+<section id="result" class="result" hidden><h2 id="identity"></h2><p id="quota"></p><div class="actions"><a id="hiddify" class="button primary" href="#">导入 Hiddify</a><button id="copy-hiddify" class="button" type="button">复制 Hiddify 订阅</button><button id="copy-shadowrocket" class="button" type="button">复制 Shadowrocket 订阅</button></div><ol class="steps"><li>Hiddify 可直接点击导入；失败时复制订阅，在首页选择“+”和“Add from clipboard”。</li><li>Shadowrocket 选择右上角“+”，类型选“Subscribe”，粘贴订阅 URL 后完成。</li><li>线路变更后刷新原订阅即可，无需重新激活；第三方客户端可能保留你上次选择的线路。</li></ol><p class="secret">订阅地址等同密码，请勿分享。两个客户端二选一即可。</p></section>
 <footer><a href="/download/">返回下载页</a></footer>
 <script>
 const form=document.querySelector("#activate"),message=document.querySelector("#message"),result=document.querySelector("#result"),identity=document.querySelector("#identity"),quota=document.querySelector("#quota"),hiddify=document.querySelector("#hiddify"),copyHiddify=document.querySelector("#copy-hiddify"),copyShadowrocket=document.querySelector("#copy-shadowrocket");
@@ -6148,6 +6213,15 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                     return True
                 if self.path == "/ios/":
                     self.send_ios_page(head_only)
+                    return True
+                if self.path == "/macos":
+                    self.send_response(302)
+                    self.send_header("Location", "/macos/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return True
+                if self.path == "/macos/":
+                    self.send_macos_page(head_only)
                     return True
                 self.send_json(404, {"error": "not found"}, head_only)
                 return True
@@ -7893,20 +7967,24 @@ def self_test():
             )
             db.commit()
         master = secrets.token_bytes(32)
-        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.4-arm64.apk")
-        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.4-source.zip")
+        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-arm64.apk")
+        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-source.zip")
         windows_path = os.path.join(
-            tmp, "Sam-Hysteria2-Windows-0.2.4-x64-setup.exe"
+            tmp, "Sam-Hysteria2-Windows-0.2.5-x64-setup.exe"
         )
+        macos_path = os.path.join(tmp, MACOS_RELEASE_FILENAME)
         apk_data = b"signed-apk-test"
         source_data = b"corresponding-source-test"
         windows_data = b"signed-windows-test"
+        macos_data = b"universal-macos-test"
         with open(apk_path, "wb") as artifact:
             artifact.write(apk_data)
         with open(source_path, "wb") as artifact:
             artifact.write(source_data)
         with open(windows_path, "wb") as artifact:
             artifact.write(windows_data)
+        with open(macos_path, "wb") as artifact:
+            artifact.write(macos_data)
         cfg = {
             "db": db_path,
             "server": "example.com:10000-10010",
@@ -10507,8 +10585,8 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.2.4-x64-setup.exe" in page
-            assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
+            assert "Sam-Hysteria2-Windows-0.2.5-x64-setup.exe" in page
+            assert MACOS_RELEASE_FILENAME in page
             assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
             assert "/ios/" in page and "保存不超过 24 小时" in page
@@ -10518,6 +10596,7 @@ def self_test():
             ios_page = response.read().decode("utf-8")
             assert response.headers["Cache-Control"] == "no-store"
             assert "Hiddify" in ios_page and "Shadowrocket" in ios_page
+            assert "香港排在第一位" in ios_page and "刷新原订阅" in ios_page
             assert "platform:\"ios\"" in ios_page
             assert api_result["connection"]["auth"] not in ios_page
         ios_head = urllib.request.Request(ios_url, method="HEAD")
@@ -11257,6 +11336,8 @@ def self_test():
             assert f'/files/{os.path.basename(cfg["download_apk"])}'.encode() in download_page
             assert f'/files/{os.path.basename(cfg["download_source"])}'.encode() in download_page
             assert f'/files/{os.path.basename(cfg["download_windows"])}'.encode() in download_page
+            assert f'/files/{MACOS_RELEASE_FILENAME}'.encode() in download_page
+            assert b'/macos/' in download_page and b'ad-hoc' in download_page
             assert f"版本 {CLIENT_RELEASE_VERSION}".encode() in download_page
             assert all(
                 phrase.encode() in download_page
@@ -11270,6 +11351,27 @@ def self_test():
             )
             assert status == 200 and int(headers["content-length"]) > 0
             assert not download_head
+            status, headers, macos_redirect = central_http(
+                "GET", "/macos", host=download_host
+            )
+            assert status == 302 and headers["location"] == "/macos/"
+            assert not macos_redirect
+            status, headers, macos_page = central_http(
+                "GET", "/macos/", host=download_host
+            )
+            assert status == 200 and headers["cache-control"] == "no-store"
+            assert file_sha256(macos_path).encode() in macos_page
+            assert MACOS_RELEASE_FILENAME.encode() in macos_page
+            assert macos_page.count(b"<svg") == 3
+            assert b"xattr -dr com.apple.quarantine" in macos_page
+            assert b"support.apple.com/102445" in macos_page
+            assert b"master-disable" not in macos_page
+            assert b"cross-border" not in macos_page
+            status, headers, macos_head = central_http(
+                "HEAD", "/macos/", host=download_host
+            )
+            assert status == 200 and int(headers["content-length"]) > 0
+            assert not macos_head
             assert central_http("GET", "/files/not-served", host=download_host)[0] == 404
             assert central_http(
                 "GET", "/api/v2/status/auth", host=download_host

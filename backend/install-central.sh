@@ -423,10 +423,16 @@ PY
     "https://$ADMIN_HOST/admin/login" >/dev/null
   curl --resolve "$DOWNLOAD_HOST:443:127.0.0.1" -fsSI \
     "https://$DOWNLOAD_HOST/" >/dev/null
+  curl --resolve "$DOWNLOAD_HOST:443:127.0.0.1" -fsS \
+    "https://$DOWNLOAD_HOST/macos/" >/dev/null
   range_status=$(curl --resolve "$DOWNLOAD_HOST:443:127.0.0.1" -sS \
     -H 'Range: bytes=0-0' -o /dev/null -w '%{http_code}' \
     "https://$DOWNLOAD_HOST/files/$ANDROID_CURRENT")
   [ "$range_status" = 206 ] || fail "download Range check failed"
+  range_status=$(curl --resolve "$DOWNLOAD_HOST:443:127.0.0.1" -sS \
+    -H 'Range: bytes=0-0' -o /dev/null -w '%{http_code}' \
+    "https://$DOWNLOAD_HOST/files/$MACOS_CURRENT")
+  [ "$range_status" = 206 ] || fail "macOS download Range check failed"
   if [ "$require_manifest" -eq 1 ]; then
     require_file "$RELEASE_MANIFEST"
     validate_release_manifest "$RELEASE_MANIFEST"
