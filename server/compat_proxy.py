@@ -21,8 +21,8 @@ HEALTH_RESPONSE_BODY = 64 * 1024
 TIMEOUT = 15
 AUTH_STATUS_KEYS = {"maintenance", "migration_source_sha256", "nodes"}
 AUTH_NODE_KEYS = {
-    "id", "name", "active", "status", "auth_latency_ms", "cache_sync",
-    "checked_at",
+    "id", "name", "active", "selectable", "drain_ready", "status",
+    "auth_latency_ms", "cache_sync", "checked_at",
 }
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -343,6 +343,8 @@ def valid_auth_status(payload):
             or not isinstance(node["name"], str)
             or not 1 <= len(node["name"]) <= 64 or not node["name"].isprintable()
             or type(node["active"]) is not bool
+            or type(node["selectable"]) is not bool
+            or type(node["drain_ready"]) is not bool
             or not isinstance(node["status"], str)
             or node["status"] not in {"ok", "degraded", "down"}
             or latency is not None
@@ -478,6 +480,7 @@ def self_test(cfg=None):
             raise AssertionError(value)
     node = {
         "id": "node-a", "name": "Node A", "active": True,
+        "selectable": True, "drain_ready": False,
         "status": "ok", "auth_latency_ms": 12, "cache_sync": "ok",
         "checked_at": "2026-08-26T08:00:00+08:00",
     }
@@ -495,6 +498,7 @@ def self_test(cfg=None):
     assert not valid_auth_status({**status, "extra": True})
     for key, value in (
         ("id", "Node A"), ("name", ""), ("active", 1),
+        ("selectable", 1), ("drain_ready", 1),
         ("status", "unknown"), ("auth_latency_ms", True),
         ("cache_sync", "pending"), ("checked_at", "today"),
     ):
