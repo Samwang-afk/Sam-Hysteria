@@ -2,190 +2,206 @@
 
 ## Purpose
 
-This is the single execution thread for the VPN control plane, clients,
-administrator workflow, public status page, and release work. It records
-verified state, separates production facts from local work, and names the next
-safe action. It contains no passwords, private node endpoints, or credentials.
+This is the release handoff for the VPN control plane, three data-plane nodes,
+Android and Windows clients, administrator workflow, download site, and public
+status page. Times and billing periods use UTC+8. No password, private key,
+device credential, session token, or private node endpoint is recorded here.
 
-## Canonical Source Layout
+## Canonical Source
 
-| Area | Canonical line | State |
+| Area | Canonical source | Verified state |
 | --- | --- | --- |
-| VPN, backend, admin, clients | `codex/unified-mainline-20260827` | Clean integration branch based on deployed production line |
-| Public status page | Separate repo `sites/sams-system-status`, `main` at `c88429e` | Deployed; 20 local commits ahead of its recorded origin |
-| Client/UI work in progress | Original `codex/admin-dashboard` worktree | Preserved, dirty, not releaseable |
+| Control plane, node agents, clients, docs | `codex/unified-mainline-20260827` | Clean at `42b27f1` before this report update |
+| Public status site | Separate `sites/sams-system-status` repository | Clean `main` at `c88429e`; generated `dist/` is ignored |
+| Historical WIP | Original `codex/admin-dashboard` worktree | Preserved and dirty; never release from it |
 
-Local source locations:
+The parent repository's `origin/main` has unrelated history. Publish only
+`origin/codex/unified-mainline-20260827`; do not merge, rebase, force-push, or
+target `main`. The status repository remains separate.
 
-- Unified parent worktree:
-  `C:\Users\wangm\Documents\ChatGPT\sam-unified-mainline-20260827`
-- Status repository:
-  `C:\Users\wangm\Documents\ChatGPT\Sam‘s Private Shadowsocks\sites\sams-system-status`
-- Preserved dirty worktree:
-  `C:\Users\wangm\Documents\ChatGPT\Sam‘s Private Shadowsocks`
+Relevant release-hardening commits include:
 
-The status project remains a separate repository. Its history is referenced
-here rather than flattened into the parent repository. The original parent
-worktree has 14 modified tracked files and 6 untracked entries, including
-uncommitted `0.2.2` work; do not build a production release from it.
+- `bde6ec6` / `a962628`: Android and Windows account-usage refresh;
+- `a80a4e0`: node-labelled traffic and domain audit;
+- `4c0fd5d`: line selector design alignment;
+- `78e9bbc` / `a67fcde`: client account refresh and Windows enforcement;
+- `ec47dfa` / `1872ed3`: active-node completeness and audit fail-closed;
+- `f5d0133` / `44a5f67`: central upgrade and migration fail-stop;
+- `d791dff`: probe self-test fixture repair;
+- `8cec6d8` / `95a67d8` / `ed2ced3`: service-owned SQLite access,
+  staged migration validation, and backup privilege drop;
+- `42b27f1`: service-owned legacy-node SQLite sidecars during rollback checks.
 
-The parent repository's `origin/main` has unrelated history and must not be
-merged, rebased, or force-updated from this line. Publish the unified line only
-as its own `origin/codex/unified-mainline-20260827` branch. The nested `sites`
-repository and the private `.secrets/github-public` repository must never be
-staged as ordinary parent-repository directories.
+## Production State
 
-The unified branch contains the committed production merge through `525c2e7`
-plus the line-selector reference alignment formerly at `2a62c75`. No
-uncommitted file was copied or overwritten.
+### Central control plane
 
-Some older specs retain historical `pending` or `not implemented` wording.
-When they conflict with this handoff, verified commits and the latest
-production audits recorded here take precedence.
+- `sam-control.service` is active.
+- The public API, administrator login page, and download page each return HTTP
+  `200`.
+- `/usr/local/lib/sam-control/install-central.sh --check` passes. Nginx emits
+  deprecation warnings for its existing HTTP/2 syntax, but configuration
+  validation succeeds.
+- SQLite `PRAGMA quick_check` returns `ok`; the state directory is
+  `sam-control:sam-control` mode `0700` and `control.db` is mode `0600`.
+- The backup timer is active. A real systemd backup completed with
+  `Result=success`, and `/usr/local/sbin/sam-control-backup --check` passed for
+  `/var/backups/sam-control/20260827T034449Z`.
+- Android and Windows minimum-version gates are explicitly `off`. Version
+  metadata is published, but old clients are not currently forced to update.
+- Administrator credential verification succeeds directly and through the
+  public login route (`303` to `/admin/`). Repeated failed attempts triggered
+  the intended 15-minute per-source limiter during testing; restarting the
+  service cleared only this in-memory limiter.
 
-## Verified Production State
+### Three-node topology
 
-### Control Plane and Nodes
+| Node | Display name | Line | Default | Selectable | Health/cache | Billing |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| `hk-prem` | `Kowloon,HongKong` | HKB Hong Kong Broadband | yes | yes | `ok` / `ok` | 1.0× |
+| `jp-prem` | `Osaka,Japan` | SoftBank standard line | no | yes | `ok` / `ok` | 1.0× |
+| `my-prem` | `Kumpur,Malaysia` | CN2 GIA premium line | no | yes | `ok` / `ok` | 2.2× |
 
-- The central control service is active with zero observed restarts at the
-  latest audit.
-- The dedicated Hysteria 2 probe timer is active. It creates a real tunnel with
-  a non-billable probe credential and requests a small HTTPS canary through it.
-- Malaysia is `ok`, active, and selectable.
-- Hong Kong and Japan are intentionally inactive and unselectable. Their
-  `degraded` public state reflects shadow/closed operation, not an unexplained
-  host outage.
-- Node lists, manual selection, raw and charged traffic, the 2.2× data model,
-  safe drain, standalone agents, and central lifecycle gates are implemented.
-- Production evidence for the Malaysia gold presentation and the exact 2.2×
-  effective/locked timestamps is still missing.
+The public node API contains exactly these three nodes, Hong Kong is the sole
+active default, and all three are healthy, selectable, and cache-synchronized.
+Direct node status checks show active Auth caches and zero pending events.
 
-### Administrator Workflow
+Hong Kong and Japan use committed standalone HTTP Auth agents. Malaysia uses
+the original migration controller; its installed controller was atomically
+updated with the `42b27f1` service-user SQLite fix and passed shell syntax and
+live WAL-sidecar ownership checks. No service restart was needed.
 
-- Administrator access uses the single-password flow; the previous 2FA step-up
-  was removed.
-- Disabled-account deletion waits for every enabled node to confirm the
-  disabled revision before permanent removal.
-- Domain observations are retained for two days and the account detail uses
-  fixed UTC+8 hourly ranges.
-- Zero-traffic hours remain in storage but are hidden from the administrator
-  table. The production `control.py` rollout is commit `525c2e7`.
-- Central rollback backup: `/var/backups/sam-control/20260826T164837Z`.
+## End-to-End User Simulation
 
-### Client Releases
+A disposable account was exercised and then removed:
 
-- The clean unified line describes Windows and Android `0.2.1`.
-- The public download page currently serves the Windows `0.2.1` installer and
-  its SHA-256 sidecar.
-- The public Android download is still `0.2.0`; an Android `0.2.1` candidate
-  exists locally but has not been proven published.
-- The Windows package is not Authenticode-signed and may show SmartScreen.
-- The original dirty worktree has already moved both clients toward `0.2.2`.
-  That work needs an isolated review and clean commit before use.
+1. one-time activation and v2 session upgrade;
+2. initial password claim;
+3. second-device account/password login with an independent device credential;
+4. Auth-cache synchronization on all three nodes;
+5. a real Hysteria 2 tunnel through Hong Kong, Japan, and Malaysia;
+6. DNS resolution and external HTTPS traffic through each tunnel;
+7. profile, node-directory, current-connection, traffic, and domain-audit
+   refreshes;
+8. account disable, all-node disabled-revision confirmation, real tunnel
+   rejection, permanent deletion, and cascade verification.
 
-### Public Status
+After disable, the real client failed Auth and could not open its local SOCKS
+listener. The account was deleted only after every enabled node confirmed the
+disabled revision. The account, its two devices, monthly/hourly/node traffic,
+sessions, and domain rows were confirmed absent afterward. All three nodes then
+applied the resulting Auth revision.
 
-- `https://samutcheck.pro/` is live and reads a sanitized generated JSON file.
-- VPN Auth and Malaysia are currently operational; Hong Kong and Japan are
-  degraded while closed. The overall banner is therefore degraded.
-- User-confirmed VPN history covers 2026-05-29 through 2026-08-25. Malaysia has
-  one `major-outage` day on 2026-08-25 and publishes `98.889%`; the other VPN
-  components publish `100.000%` for the current 90-day window.
-- This confirmed history is not fabricated probe data and does not create an
-  incident narrative. Live measurements are authoritative from 2026-08-26.
-- The last deployment passed TypeScript checking, 14 Node/UI/Sites tests,
-  12 collector tests, a production build, two scheduled collector cycles, and
-  an HTTPS/public-field audit.
-- Status rollback backup:
-  `/var/backups/samutcheck-status/20260826T170148Z-c88429e`.
+### Exact billing evidence
 
-## Known Monitoring Gaps
+| Node | Raw bytes | Multiplier tenths | Charged decibytes |
+| --- | ---: | ---: | ---: |
+| Hong Kong | 2,139,652 | 10 | 21,396,520 |
+| Japan | 2,133,051 | 10 | 21,330,510 |
+| Malaysia | 2,133,000 | 22 | 46,926,000 |
+| **Total** | **6,405,703** | — | **89,653,030** |
 
-1. The public page and collector still share the central host. A central host
-   failure can remove both the service and its status page.
-2. `VPN Auth API` is derived from the central node aggregate. It does not yet
-   combine `/health/live`, `/health/ready`, and a dedicated authentication
-   canary.
-3. There is no independent mainland-China and overseas probe pair, so
-   `Regional Issue` and `Partial Outage` cannot be asserted from real regional
-   evidence.
-4. An unavailable or malformed central status response eventually becomes
-   `Unknown`; it does not currently create a thresholded incident.
-5. Telegram, email, or webhook alerts are not configured.
-6. Uptime Kuma and Beszel remain optional operations enhancements, not current
-   dependencies.
+The monthly raw total equals the sum of the three node rows. The stored charged
+total exactly equals the formula above, and the client profile reports
+`8,965,303` used bytes (`charged_decibytes // 10`). Domain observations include
+non-empty source IDs for all three nodes; the administrator current-connection
+view also returned simultaneous Hong Kong, Japan, and Malaysia rows during the
+test.
 
-## Approved Client Update Direction
+Sanitized evidence is stored outside the repository at:
 
-The approved next release feature is an in-app update notice backed by an
-atomic `release.json` on `download.samutcheck.pro`. Users explicitly download
-and install the platform package. It is not a general announcement centre and
-not OTA. Normal releases can be deferred; a valid security/backend-incompatible
-release may block new connections. See
-`docs/superpowers/specs/2026-08-27-client-update-notice-design.md`.
+`D:\codex-build\sam-production-delivery-0.2.3-20260827-final\production-evidence.json`
 
-## One Execution Line
+SHA-256:
+`25996E0CA89415D22A2E85CCD4279B2012D6C8E9BBED37B61064EB3D6466CAF6`.
+The secret-bearing remote simulation state and temporary clients were deleted
+after this evidence was copied. The disposable account is not present in
+production.
 
-### 0. Security closure
+## Client Release 0.2.3
 
-- Rotate every root password that appeared in chat, even if it was described
-  as temporary.
-- Confirm and remove exact temporary node-key copies after read-only path
-  verification. Keep public-key SSH access and do not record secrets here.
+### Public packages
 
-### 1. Close the current 0.2.1 release
+| Package | Size | SHA-256 | Public verification |
+| --- | ---: | --- | --- |
+| Android `Sam-Hysteria-0.2.3-arm64.apk` | 76,183,408 B | `0EF4A1D14285EDBA9D32580F0D49FE90AE6CAAE50072D9096DBC951BE4AD105C` | HTTP 200, Range 206/1 B, sidecar match |
+| Android `Sam-Hysteria-0.2.3-source.zip` | 22,690,307 B | `2D64DF6E6BB5AB0CF8BA966F62113F3AB97E6831BE570EE79D75CBD166AA0448` | HTTP 200, Range 206/1 B, sidecar match |
+| Windows `Sam-Hysteria2-Windows-0.2.3-x64-setup.exe` | 14,792,261 B | `DA15E7175AAEF09FEE5566D345E32C9CF52857408786C32BB04646D3DAAB5094` | HTTP 200, Range 206/1 B, sidecar match |
+| macOS `Sam-Hysteria2-macOS-0.1.2-universal.dmg` | 48,778,681 B | `A9A315A9269E7337AE8F25CB05C68875814D3AE4051C063506C9CF3E219DF2C7` | HTTP 200, Range 206/1 B, sidecar match |
 
-- Decide whether Android `0.2.1` is still published or superseded by `0.2.2`.
-- Run Windows and Android real-device login, connect, manual line selection,
-  failover, drain, and 1.0×/2.2× billing checks.
-- Record the Malaysia gold and multiplier effective/locked timestamps.
-- Keep Hong Kong and Japan closed until all checks pass; then promote shadow
-  agents and explicitly make the nodes selectable.
+The public download page shows Android and Windows `0.2.3`; ordinary users can
+download both now. Android passed 19 tests/lint/release build and APK v2
+signature verification. Windows passed 28 Rust tests, formatting, frontend
+build, and NSIS packaging during the release build. The Windows binary remains
+unsigned and can trigger SmartScreen. macOS remains at `0.1.2`.
 
-### 2. Normalize source control
+### Delivery bundle
 
-- Treat `codex/unified-mainline-20260827` as the integration source.
-- Review the dirty `0.2.2` diff in isolation; split only verified changes into
-  small commits and cherry-pick them onto the unified branch.
-- Push `origin/codex/unified-mainline-20260827` and the status repo separately
-  after credentials are confirmed safe. Do not target the unrelated parent
-  `origin/main`. Tag only a clean, tested release commit.
+`D:\codex-build\sam-production-delivery-0.2.3-20260827-final`
 
-### 3. Add update notices
+| File | SHA-256 |
+| --- | --- |
+| `backend-source.zip` (contains `backend/` and `server/`) | `5CE11B5031104DBE256EE7F5BA0CC346DE34DE6084716F9290B2BF1F09F55C10` |
+| `status-source.zip` | `F61D3A42AB3DE544B66B242CC0BDEFEA67E3FD3A269F056FD5AE8F7F4C6B675B` |
+| `status-dist.zip` | `91D12F7D566B1A3E808432C9DAB2EAB7C0A0964EB18EB965579A28F17A9AC5B6` |
+| `production-evidence.json` | `25996E0CA89415D22A2E85CCD4279B2012D6C8E9BBED37B61064EB3D6466CAF6` |
 
-- Implement and test the approved `release.json` contract.
-- Remove the remaining non-central GitHub client download fallback so every
-  client path uses `download.samutcheck.pro`.
-- Publish packages and hashes first; atomically publish the release document
-  last.
+The source archive contains LF shell files, the `42b27f1` SQLite fix, all ten
+shell scripts pass syntax checks, `install-central.sh --self-test` passes, and
+the control, probe, migration validator, node agent, and compatibility proxy
+self-tests pass from the extracted archive. Build and verification work stays
+on `D:`; the local `C:` drive has limited free space.
 
-### 4. Finish status resilience
+## Public Status
 
-- Host the public frontend independently from the central service.
-- Add true Auth live/ready/canary checks.
-- Add independent China and overseas probes, then map regional/partial states.
-- Record central-source failures and connect an out-of-band alert channel.
+- `https://samutcheck.pro/` is live and reads sanitized status data.
+- All three VPN nodes and central Auth currently report operational.
+- The status frontend remains on the central server. A central-host failure can
+  therefore remove both the service and its public status page.
+- Independent mainland-China and overseas probes and an out-of-band alert
+  channel are still operations improvements, not release dependencies.
 
-### 5. Optional OTA and operations tooling
+## Deliberately Not Shipped in 0.2.3
 
-- Consider Tauri Updater only after Windows code signing, update-key custody,
-  safe tunnel shutdown, and rollback are proven.
-- Consider Android `PackageInstaller`, Uptime Kuma, and Beszel only when their
-  operational benefit justifies their maintenance cost.
+The proposed “unclaimed account, any new device, username-only first step” is
+not part of this release. The selected interaction is being specified as:
+
+1. require the exact full `name#tag` identity;
+2. return only a set-initial-password step for an unclaimed account;
+3. do not expose quota, nodes, profile, session, or VPN credentials before the
+   password is atomically set;
+4. require identity plus password for every later login.
+
+This still permits the first person who guesses an unclaimed identity to claim
+it. It must not be implemented or released until that residual takeover risk
+and the detailed design are explicitly approved.
+
+## Remaining Operational Actions
+
+1. Push the clean source only to
+   `origin/codex/unified-mainline-20260827`; never target `origin/main`.
+2. After the final source audit, create the annotated release tag
+   `clients-v0.2.3` on the exact pushed release commit and verify the remote tag
+   target. This tag does not invoke the current macOS-only workflow.
+3. Rotate every SSH and administrator password that appeared in chat. Remove or
+   secure stale root-only initial credential files after the replacement
+   credentials are recorded safely.
+4. Keep Android and Windows minimum-version gates `off` until forced upgrade is
+   explicitly requested and both current public packages have been tested on
+   the intended real devices.
+5. Add Windows Authenticode signing and move the public status frontend to an
+   independent host when those operational investments are available.
 
 ## Release Gates
 
-Do not claim completion unless all relevant gates are evidenced:
+The 0.2.3 source may be tagged only while all of these remain true:
 
-- no password or temporary key remains exposed;
-- clean commit and reproducible artifacts;
-- artifact signatures/hashes verified;
-- real-device connection and billing checks recorded;
-- node promotion explicitly confirmed;
-- rollback path retained and tested;
-- public responses contain no private endpoints, credentials, providers, raw
-  errors, or internal identifiers.
-
-Do not claim Hong Kong/Japan are open, Android `0.2.1` is published, 90 days of
-history were all directly measured, or the status page is independent until
-those facts are separately verified.
+- canonical worktree clean and all final audits have no P0/P1;
+- three public nodes `ok`, selectable, cache-synchronized, and Hong Kong is the
+  sole default;
+- central DB integrity, ownership, backup, installer, and public endpoints pass;
+- public Android/Windows packages, hashes, and Range downloads pass;
+- exact raw-versus-charged billing and node-labelled traffic/domain evidence is
+  preserved;
+- disposable accounts and secret test files are absent;
+- branch push target is the dedicated unified branch, never `main`.
