@@ -22,20 +22,20 @@ STATUS_SOURCE_DIR=${STATUS_SOURCE_DIR:-$SOURCE_DIR/../sites/sams-system-status}
 ARTIFACT_DIR=${ARTIFACT_DIR:-$SOURCE_DIR/artifacts}
 PROBE_CONFIG_SOURCE=${PROBE_CONFIG_SOURCE:-}
 
-ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.4-arm64.apk}
-ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.4-source.zip}
-ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.3-arm64.apk}
-ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.3-source.zip}
-WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.4-x64-setup.exe}
-WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.3-x64-setup.exe}
-MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
-MACOS_PREVIOUS=${MACOS_PREVIOUS:-}
-DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.4}
-ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-10}
+ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.5-arm64.apk}
+ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.5-source.zip}
+ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.4-arm64.apk}
+ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.4-source.zip}
+WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.5-x64-setup.exe}
+WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.4-x64-setup.exe}
+MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.2.5-universal.dmg}
+MACOS_PREVIOUS=${MACOS_PREVIOUS:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
+DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.5}
+ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-11}
 MINIMUM_SUPPORTED_VERSION=${MINIMUM_SUPPORTED_VERSION:-0.2.3}
 RELEASE_MANIFEST=$DOWNLOAD_DIR/release.json
-[ "$DOWNLOAD_VERSION" = 0.2.4 ] || { echo "DOWNLOAD_VERSION must be 0.2.4" >&2; exit 1; }
-[ "$ANDROID_VERSION_CODE" = 10 ] || { echo "ANDROID_VERSION_CODE must be 10" >&2; exit 1; }
+[ "$DOWNLOAD_VERSION" = 0.2.5 ] || { echo "DOWNLOAD_VERSION must be 0.2.5" >&2; exit 1; }
+[ "$ANDROID_VERSION_CODE" = 11 ] || { echo "ANDROID_VERSION_CODE must be 11" >&2; exit 1; }
 [ "$MINIMUM_SUPPORTED_VERSION" = 0.2.3 ] || { echo "MINIMUM_SUPPORTED_VERSION must be 0.2.3" >&2; exit 1; }
 [ "$ANDROID_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-arm64.apk" ] || {
   echo "ANDROID_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
@@ -45,6 +45,9 @@ RELEASE_MANIFEST=$DOWNLOAD_DIR/release.json
 }
 [ "$WINDOWS_CURRENT" = "Sam-Hysteria2-Windows-$DOWNLOAD_VERSION-x64-setup.exe" ] || {
   echo "WINDOWS_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+}
+[ "$MACOS_CURRENT" = "Sam-Hysteria2-macOS-$DOWNLOAD_VERSION-universal.dmg" ] || {
+  echo "MACOS_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
 }
 HYSTERIA_VERSION=2.12.1
 HYSTERIA_SHA256=ffc032c7ca6b78676d337097ca7f61bebc3a90a4f3a656693adf368f304cdbc7
@@ -284,7 +287,7 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(windows_path)}",
             "sha256": digest(windows_path),
-            "notes": "节点动态管理、版本化流量计费与客户端稳定性修复。",
+            "notes": "统一 Montserrat 字体并改进客户端兼容性。",
         },
         "android-arm64": {
             "version": version,
@@ -293,7 +296,7 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(android_path)}",
             "sha256": digest(android_path),
-            "notes": "节点动态管理、版本化流量计费与客户端稳定性修复。",
+            "notes": "统一 Montserrat 字体并改进客户端兼容性。",
         },
     },
 }
