@@ -1,4 +1,5 @@
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
@@ -50,11 +51,16 @@ use windows::{
 };
 
 const ACCOUNT_API: &str = "https://samutcheck.pro";
+const RELEASE_MANIFEST_URL: &str = "https://download.samutcheck.pro/release.json";
+const DOWNLOAD_HOST: &str = "download.samutcheck.pro";
 const ACCOUNT_AUTH_ERROR: &str = "账号验证失败，旧连接已保留";
 const CLIENT_UPDATE_MESSAGE: &str =
     "当前客户端版本过低，必须更新后才能继续。请打开 https://download.samutcheck.pro/ 下载最新版。";
 const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATE_CHECK_MARKER: &str = "last-update-check";
 const UPDATE_REQUIRED_MARKER: &str = "client-update-required";
+const UPDATE_NOTICE_MARKER: &str = "mandatory-update.json";
 #[cfg(target_os = "windows")]
 const CORE_HASH: &str = "a4476dd768168a77e249050066bb32774addefcc37da123978623e7b2819de28";
 #[cfg(target_os = "windows")]
@@ -252,6 +258,65 @@ struct ClientState {
     migration_error: String,
     node_id: String,
     selected_node_id: String,
+    update_required: bool,
+    update_notice: Option<UpdateNotice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateNotice {
+    version: String,
+    mandatory: bool,
+    notes: String,
+    url: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredUpdateNotice {
+    client_version: String,
+    notice: UpdateNotice,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReleaseManifest {
+    schema_version: u8,
+    published_at: String,
+    platforms: ReleasePlatforms,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleasePlatforms {
+    #[serde(rename = "windows-x64")]
+    windows_x64: ReleasePlatform,
+    #[serde(rename = "android-arm64")]
+    android_arm64: AndroidReleasePlatform,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReleasePlatform {
+    version: String,
+    minimum_supported: String,
+    mandatory: bool,
+    url: String,
+    sha256: String,
+    notes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AndroidReleasePlatform {
+    version: String,
+    version_code: u64,
+    minimum_supported: String,
+    #[serde(rename = "mandatory")]
+    _mandatory: bool,
+    url: String,
+    sha256: String,
+    notes: String,
 }
 
 struct LifecycleGate(Mutex<()>);
@@ -349,6 +414,7 @@ struct Runtime {
     last_traffic: Instant,
     migration_error: String,
     update_required: bool,
+    update_notice: Option<UpdateNotice>,
 }
 
 impl Runtime {
@@ -390,8 +456,14 @@ impl Runtime {
             let _ = fs::remove_file(runtime_dir.join("config.json"));
         }
         let update_required = load_update_required_marker(&data_dir);
+        let update_notice = if update_required {
+            load_stored_update_notice(&data_dir).or_else(|| Some(generic_required_notice()))
+        } else {
+            let _ = fs::remove_file(data_dir.join(UPDATE_NOTICE_MARKER));
+            None
+        };
         let (status, error) = if update_required {
-            ("error".into(), CLIENT_UPDATE_MESSAGE.into())
+            ("stopped".into(), CLIENT_UPDATE_MESSAGE.into())
         } else {
             match stale_error {
                 Some(error) => ("error".into(), error),
@@ -415,6 +487,7 @@ impl Runtime {
             last_traffic: Instant::now(),
             migration_error: String::new(),
             update_required,
+            update_notice,
         })
     }
 
@@ -479,6 +552,8 @@ impl Runtime {
             } else {
                 self.settings.selected_node_id.clone()
             },
+            update_required: self.update_required,
+            update_notice: self.update_notice.clone(),
         }
     }
 }
@@ -721,6 +796,243 @@ fn store_update_required_marker(data_dir: &Path) -> Result<(), String> {
     atomic_private_write(
         &data_dir.join(UPDATE_REQUIRED_MARKER),
         env!("CARGO_PKG_VERSION").as_bytes(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AppVersion(u32, u32, u32);
+
+fn parse_app_version(value: &str) -> Option<AppVersion> {
+    let mut parts = value.split('.');
+    let parse = |part: &str| {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            None
+        } else {
+            part.parse::<u32>().ok()
+        }
+    };
+    let version = AppVersion(
+        parse(parts.next()?)?,
+        parse(parts.next()?)?,
+        parse(parts.next()?)?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+fn valid_release_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+        || bytes.iter().enumerate().any(|(index, byte)| {
+            !matches!(index, 4 | 7 | 10 | 13 | 16 | 19) && !byte.is_ascii_digit()
+        })
+    {
+        return false;
+    }
+    let number = |start: usize, end: usize| {
+        std::str::from_utf8(&bytes[start..end])
+            .ok()
+            .and_then(|part| part.parse::<u32>().ok())
+    };
+    let (Some(year @ 2000..=9999), Some(month @ 1..=12), Some(day)) =
+        (number(0, 4), number(5, 7), number(8, 10))
+    else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=days).contains(&day)
+        && matches!(number(11, 13), Some(0..=23))
+        && matches!(number(14, 16), Some(0..=59))
+        && matches!(number(17, 19), Some(0..=59))
+}
+
+fn valid_download_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some(DOWNLOAD_HOST)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn valid_notes(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 500
+        && value
+            .chars()
+            .all(|character| !character.is_control() || matches!(character, '\n' | '\r' | '\t'))
+}
+
+fn validate_release_platform(
+    version: &str,
+    minimum_supported: &str,
+    url: &str,
+    sha256: &str,
+    notes: &str,
+) -> Option<(AppVersion, AppVersion)> {
+    let version = parse_app_version(version)?;
+    let minimum = parse_app_version(minimum_supported)?;
+    (minimum <= version && valid_download_url(url) && valid_hash(sha256) && valid_notes(notes))
+        .then_some((version, minimum))
+}
+
+fn generic_required_notice() -> UpdateNotice {
+    UpdateNotice {
+        version: "最新版".into(),
+        mandatory: true,
+        notes: "当前版本已停止支持，请更新后再建立新的 VPN 连接。".into(),
+        url: format!("https://{DOWNLOAD_HOST}/"),
+    }
+}
+
+fn load_stored_update_notice(data_dir: &Path) -> Option<UpdateNotice> {
+    let path = data_dir.join(UPDATE_NOTICE_MARKER);
+    let result = fs::read(&path)
+        .ok()
+        .filter(|bytes| bytes.len() <= 4096)
+        .and_then(|bytes| serde_json::from_slice::<StoredUpdateNotice>(&bytes).ok())
+        .filter(|stored| stored.client_version == env!("CARGO_PKG_VERSION"))
+        .map(|stored| stored.notice)
+        .filter(|notice| {
+            notice.mandatory
+                && parse_app_version(&notice.version)
+                    .zip(parse_app_version(env!("CARGO_PKG_VERSION")))
+                    .is_some_and(|(latest, current)| latest > current)
+                && valid_notes(&notice.notes)
+                && valid_download_url(&notice.url)
+        });
+    if result.is_none() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn store_update_notice(data_dir: &Path, notice: &UpdateNotice) -> Result<(), String> {
+    atomic_private_write(
+        &data_dir.join(UPDATE_NOTICE_MARKER),
+        &serde_json::to_vec(&StoredUpdateNotice {
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            notice: notice.clone(),
+        })
+        .map_err(|error| error.to_string())?,
+    )
+}
+
+fn parse_release_update(
+    bytes: &[u8],
+    current_version: &str,
+) -> Result<Option<UpdateNotice>, String> {
+    if bytes.len() > 64 * 1024 {
+        return Err("release manifest is too large".into());
+    }
+    let manifest: ReleaseManifest =
+        serde_json::from_slice(bytes).map_err(|_| "invalid release manifest")?;
+    if manifest.schema_version != 1 || !valid_release_timestamp(&manifest.published_at) {
+        return Err("invalid release manifest".into());
+    }
+    let android = &manifest.platforms.android_arm64;
+    if android.version_code == 0
+        || validate_release_platform(
+            &android.version,
+            &android.minimum_supported,
+            &android.url,
+            &android.sha256,
+            &android.notes,
+        )
+        .is_none()
+    {
+        return Err("invalid release manifest".into());
+    }
+    let platform = manifest.platforms.windows_x64;
+    let (latest, minimum) = validate_release_platform(
+        &platform.version,
+        &platform.minimum_supported,
+        &platform.url,
+        &platform.sha256,
+        &platform.notes,
+    )
+    .ok_or("invalid release manifest")?;
+    let current = parse_app_version(current_version).ok_or("invalid current version")?;
+    if latest <= current {
+        return Ok(None);
+    }
+    Ok(Some(UpdateNotice {
+        version: platform.version,
+        mandatory: platform.mandatory || current < minimum,
+        notes: platform.notes,
+        url: platform.url,
+    }))
+}
+
+fn fetch_release_update() -> Result<Option<UpdateNotice>, String> {
+    let response = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?
+        .get(RELEASE_MANIFEST_URL)
+        .send()
+        .map_err(|error| error.to_string())?;
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|length| length > 64 * 1024)
+    {
+        return Err("invalid release response".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    parse_release_update(&bytes, env!("CARGO_PKG_VERSION"))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn update_check_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|last| now < last || now - last >= UPDATE_CHECK_INTERVAL.as_secs())
+}
+
+fn load_last_update_check(data_dir: &Path) -> Option<u64> {
+    fs::read_to_string(data_dir.join(UPDATE_CHECK_MARKER))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn store_last_update_check(data_dir: &Path, timestamp: u64) -> Result<(), String> {
+    atomic_private_write(
+        &data_dir.join(UPDATE_CHECK_MARKER),
+        timestamp.to_string().as_bytes(),
     )
 }
 
@@ -2290,14 +2602,21 @@ fn ensure_client_supported(runtime: &Runtime) -> Result<(), String> {
 }
 
 fn mark_update_required_serialized(app: &AppHandle) -> String {
-    let _ = stop_running_core(app);
     if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
         let _ = store_update_required_marker(&runtime.data_dir);
+        let mut notice = runtime
+            .update_notice
+            .take()
+            .unwrap_or_else(generic_required_notice);
+        notice.mandatory = true;
+        let _ = store_update_notice(&runtime.data_dir, &notice);
+        runtime.update_notice = Some(notice);
         runtime.update_required = true;
-        runtime.status = "error".into();
+        if runtime.core.is_none() {
+            runtime.status = "error".into();
+        }
         runtime.error = CLIENT_UPDATE_MESSAGE.into();
         runtime.migration_error.clear();
-        reset_runtime_connection(&mut runtime);
     }
     let _ = app.emit("runtime-updated", "client_update_required");
     CLIENT_UPDATE_MESSAGE.into()
@@ -2351,6 +2670,12 @@ fn profile_candidate(
     Some(candidate)
 }
 
+fn clear_stale_profile_error(update_required: bool, error: &mut String) {
+    if !update_required {
+        error.clear();
+    }
+}
+
 fn commit_quiet_profile(app: &AppHandle, expected_session: &Session, response: V2Payload) {
     let lifecycle = app.state::<LifecycleGate>();
     let Ok(_lifecycle_guard) = lifecycle.0.try_lock() else {
@@ -2375,6 +2700,7 @@ fn commit_quiet_profile(app: &AppHandle, expected_session: &Session, response: V
         }
         let denied = session_error(&candidate).map(|error| (error.to_owned(), candidate.clone()));
         runtime.session = Some(candidate);
+        clear_stale_profile_error(runtime.update_required, &mut runtime.error);
         denied
     };
     if let Some((error, committed_session)) = denied {
@@ -2404,9 +2730,6 @@ fn refresh_profile_quiet(app: &AppHandle) {
         let Ok(runtime) = runtime_state.lock() else {
             return;
         };
-        if runtime.update_required {
-            return;
-        }
         let Some(session) = runtime.session.as_ref() else {
             return;
         };
@@ -2437,6 +2760,50 @@ fn profile_refresh_loop(app: AppHandle) {
     loop {
         thread::sleep(PROFILE_REFRESH_INTERVAL);
         refresh_profile_quiet(&app);
+    }
+}
+
+fn check_release_update_quiet(app: &AppHandle) {
+    let data_dir = match app.state::<Mutex<Runtime>>().lock() {
+        Ok(runtime) => runtime.data_dir.clone(),
+        Err(_) => return,
+    };
+    let now = unix_now();
+    if !update_check_due(load_last_update_check(&data_dir), now)
+        || store_last_update_check(&data_dir, now).is_err()
+    {
+        return;
+    }
+    let Ok(mut notice) = fetch_release_update() else {
+        return;
+    };
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let Ok(mut runtime) = runtime_state.lock() else {
+        return;
+    };
+    if runtime.update_required {
+        if let Some(notice) = notice.as_mut() {
+            notice.mandatory = true;
+        } else {
+            return;
+        }
+    }
+    if let Some(notice) = notice.as_ref().filter(|notice| notice.mandatory) {
+        let _ = store_update_required_marker(&runtime.data_dir);
+        let _ = store_update_notice(&runtime.data_dir, notice);
+        runtime.update_required = true;
+        runtime.error = CLIENT_UPDATE_MESSAGE.into();
+    }
+    runtime.update_notice = notice;
+    drop(runtime);
+    let _ = app.emit("runtime-updated", "release");
+}
+
+fn update_check_loop(app: AppHandle) {
+    thread::sleep(Duration::from_secs(2));
+    loop {
+        check_release_update_quiet(&app);
+        thread::sleep(Duration::from_secs(60 * 60));
     }
 }
 
@@ -2844,7 +3211,6 @@ fn refresh_account_serialized(app: &AppHandle) -> Result<ClientState, String> {
     let (current, settings, data_dir, connected) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         (
             runtime.session.clone().ok_or("请先激活或登录")?,
             runtime.settings.clone(),
@@ -2897,7 +3263,9 @@ fn select_node_serialized(app: &AppHandle, requested: &str) -> Result<ClientStat
     let (current, settings) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
+        if runtime.update_required && runtime.core.is_some() {
+            return Err(CLIENT_UPDATE_MESSAGE.into());
+        }
         (
             runtime.session.clone().ok_or("请先登录")?,
             runtime.settings.clone(),
@@ -2931,6 +3299,57 @@ fn get_state(app: AppHandle) -> Result<ClientState, String> {
         .state())
 }
 
+#[cfg(target_os = "windows")]
+fn open_official_download(url: &str) -> Result<(), String> {
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开系统浏览器：{error}"))
+}
+
+#[cfg(target_os = "macos")]
+fn open_official_download(url: &str) -> Result<(), String> {
+    Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开系统浏览器：{error}"))
+}
+
+#[tauri::command]
+fn open_update_download(app: AppHandle) -> Result<(), String> {
+    let url = app
+        .state::<Mutex<Runtime>>()
+        .lock()
+        .map_err(|_| "state lock failed")?
+        .update_notice
+        .as_ref()
+        .map(|notice| notice.url.clone())
+        .unwrap_or_else(|| format!("https://{DOWNLOAD_HOST}/"));
+    if !valid_download_url(&url) {
+        return Err("更新下载地址无效".into());
+    }
+    open_official_download(&url)
+}
+
+#[tauri::command]
+fn dismiss_update(app: AppHandle) -> Result<ClientState, String> {
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    if runtime.update_required
+        || runtime
+            .update_notice
+            .as_ref()
+            .is_some_and(|notice| notice.mandatory)
+    {
+        return Err(CLIENT_UPDATE_MESSAGE.into());
+    }
+    runtime.update_notice = None;
+    Ok(runtime.state())
+}
+
 #[tauri::command]
 fn activate(code: String, account_name: String, app: AppHandle) -> Result<ClientState, String> {
     let gate = app.state::<LifecycleGate>();
@@ -2938,7 +3357,6 @@ fn activate(code: String, account_name: String, app: AppHandle) -> Result<Client
     let (device_id, settings, data_dir) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         if runtime.session.is_some() {
             return Err("客户端已经激活".into());
         }
@@ -2982,7 +3400,6 @@ fn login_account(
     let (current, mut settings, data_dir) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         (
             runtime.session.clone(),
             runtime.settings.clone(),
@@ -3036,7 +3453,6 @@ fn claim_account(password: String, app: AppHandle) -> Result<ClientState, String
     let (current, settings) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         (
             runtime.session.clone().ok_or("请先升级旧连接")?,
             runtime.settings.clone(),
@@ -3081,7 +3497,6 @@ fn claim_migration(
     let (current, mut settings, data_dir) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         (
             runtime.session.clone(),
             runtime.settings.clone(),
@@ -3139,7 +3554,6 @@ async fn list_nodes(app: AppHandle) -> Result<Vec<NodeEntry>, String> {
         let token = {
             let runtime_state = app.state::<Mutex<Runtime>>();
             let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-            ensure_client_supported(&runtime)?;
             runtime
                 .session
                 .as_ref()
@@ -3191,7 +3605,6 @@ fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
     let (old_settings, data_dir, connected, api_port, api_secret, status) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        ensure_client_supported(&runtime)?;
         (
             runtime.settings.clone(),
             runtime.data_dir.clone(),
@@ -3321,6 +3734,8 @@ pub fn run() {
             app.manage(ProfileRefreshGate(Mutex::new(())));
             let account_app = app.handle().clone();
             thread::spawn(move || profile_refresh_loop(account_app));
+            let update_app = app.handle().clone();
+            thread::spawn(move || update_check_loop(update_app));
             let menu = MenuBuilder::new(app)
                 .text("show", "显示主窗口")
                 .separator()
@@ -3359,6 +3774,8 @@ pub fn run() {
             claim_account,
             claim_migration,
             list_nodes,
+            open_update_download,
+            dismiss_update,
             connect,
             disconnect,
             select_node,
@@ -3433,6 +3850,38 @@ mod tests {
             server: server.into(),
             sni: sni.into(),
         }
+    }
+
+    fn release_manifest(
+        version: &str,
+        minimum_supported: &str,
+        mandatory: bool,
+        url: &str,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "publishedAt": "2026-08-27T00:00:00Z",
+            "platforms": {
+                "windows-x64": {
+                    "version": version,
+                    "minimumSupported": minimum_supported,
+                    "mandatory": mandatory,
+                    "url": url,
+                    "sha256": "a".repeat(64),
+                    "notes": "Windows release"
+                },
+                "android-arm64": {
+                    "version": "0.2.4",
+                    "versionCode": 9,
+                    "minimumSupported": "0.2.3",
+                    "mandatory": false,
+                    "url": "https://download.samutcheck.pro/files/Sam-Hysteria-0.2.4-arm64.apk",
+                    "sha256": "b".repeat(64),
+                    "notes": "Android release"
+                }
+            }
+        }))
+        .unwrap()
     }
 
     fn update_required_server(request_count: usize) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -3776,9 +4225,126 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         ));
         assert!(root.join(UPDATE_REQUIRED_MARKER).exists());
-        assert!(!load_update_required_marker_for_version(&root, "0.2.4"));
+        assert!(!load_update_required_marker_for_version(&root, "0.2.5"));
         assert!(!root.join(UPDATE_REQUIRED_MARKER).exists());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn mandatory_update_action_survives_restart() {
+        let root =
+            std::env::temp_dir().join(format!("sam-update-notice-{}", random_hex(8).unwrap()));
+        fs::create_dir(&root).unwrap();
+        let notice = UpdateNotice {
+            version: "0.2.5".into(),
+            mandatory: true,
+            notes: "Required release".into(),
+            url: "https://download.samutcheck.pro/files/update.exe".into(),
+        };
+        store_update_notice(&root, &notice).unwrap();
+        assert_eq!(load_stored_update_notice(&root), Some(notice));
+        fs::remove_file(root.join(UPDATE_NOTICE_MARKER)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn release_manifest_selects_optional_and_mandatory_windows_updates() {
+        let optional = parse_release_update(
+            &release_manifest(
+                "0.2.5",
+                "0.2.0",
+                false,
+                "https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.5-x64.exe",
+            ),
+            "0.2.4",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(optional.version, "0.2.5");
+        assert!(!optional.mandatory);
+
+        let below_minimum = parse_release_update(
+            &release_manifest(
+                "0.2.5",
+                "0.2.4",
+                false,
+                "https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.5-x64.exe",
+            ),
+            "0.2.3",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(below_minimum.mandatory);
+        assert!(parse_release_update(
+            &release_manifest(
+                "0.2.4",
+                "0.2.0",
+                false,
+                "https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.4-x64.exe",
+            ),
+            "0.2.4"
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn release_manifest_rejects_unknown_fields_hashes_and_other_hosts() {
+        let mut unknown: Value = serde_json::from_slice(&release_manifest(
+            "0.2.5",
+            "0.2.0",
+            false,
+            "https://download.samutcheck.pro/files/update.exe",
+        ))
+        .unwrap();
+        unknown["unexpected"] = json!(true);
+        assert!(parse_release_update(&serde_json::to_vec(&unknown).unwrap(), "0.2.4").is_err());
+
+        let evil = release_manifest(
+            "0.2.5",
+            "0.2.0",
+            false,
+            "https://download.samutcheck.pro.evil.example/update.exe",
+        );
+        assert!(parse_release_update(&evil, "0.2.4").is_err());
+
+        let mut uppercase: Value = serde_json::from_slice(&release_manifest(
+            "0.2.5",
+            "0.2.0",
+            false,
+            "https://download.samutcheck.pro/files/update.exe",
+        ))
+        .unwrap();
+        uppercase["platforms"]["windows-x64"]["sha256"] = json!("A".repeat(64));
+        assert!(parse_release_update(&serde_json::to_vec(&uppercase).unwrap(), "0.2.4").is_err());
+
+        let mut bad_date: Value = serde_json::from_slice(&release_manifest(
+            "0.2.5",
+            "0.2.0",
+            false,
+            "https://download.samutcheck.pro/files/update.exe",
+        ))
+        .unwrap();
+        bad_date["publishedAt"] = json!("2026-02-31T00:00:00Z");
+        assert!(parse_release_update(&serde_json::to_vec(&bad_date).unwrap(), "0.2.4").is_err());
+    }
+
+    #[test]
+    fn update_checks_are_limited_to_once_per_day() {
+        assert!(update_check_due(None, 100));
+        assert!(!update_check_due(Some(100), 100 + 86_399));
+        assert!(update_check_due(Some(100), 100 + 86_400));
+        assert!(update_check_due(Some(200), 100));
+    }
+
+    #[test]
+    fn successful_profile_refresh_clears_only_stale_errors() {
+        let mut error = "old profile error".to_string();
+        clear_stale_profile_error(false, &mut error);
+        assert!(error.is_empty());
+        error = CLIENT_UPDATE_MESSAGE.into();
+        clear_stale_profile_error(true, &mut error);
+        assert_eq!(error, CLIENT_UPDATE_MESSAGE);
     }
 
     #[cfg(target_os = "windows")]
@@ -3905,7 +4471,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.3");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.4");
     }
 
     #[test]

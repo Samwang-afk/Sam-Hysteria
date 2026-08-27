@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import avatar from "./avatar.png";
+import { isPremiumAccent } from "./node-style";
+import { connectionButtonDisabled } from "./update-policy";
 import "./styles.css";
 
 type Mode = "rule" | "global";
@@ -23,6 +25,14 @@ interface ClientState {
   migrationError: string;
   nodeId: string;
   selectedNodeId: string;
+  updateRequired: boolean;
+  updateNotice: UpdateNotice | null;
+}
+
+interface UpdateNotice {
+  version: string;
+  mandatory: boolean;
+  notes: string;
 }
 
 interface NodeEntry {
@@ -52,7 +62,7 @@ const previewMode = import.meta.env.DEV ? new URLSearchParams(location.search).g
 const preview = previewMode === "main" || previewMode === "nodes";
 if (previewMode === "nodes") nodesOpen = true;
 const previewNodes: NodeEntry[] = [
-  { nodeId: "my-prem", displayName: "Kumpur,Malaysia", lineDescription: "CN2 GIA 高速跨国专线 · 2.2× 用量", accentToken: "gold", usageMultiplierTenths: 22, default: true, selectable: true, available: true, status: "healthy", unavailableReason: null },
+  { nodeId: "my-prem", displayName: "Kumpur,Malaysia", lineDescription: "CN2 GIA 高速跨国专线 · 4.3× 用量", accentToken: "gold", usageMultiplierTenths: 43, default: true, selectable: true, available: true, status: "healthy", unavailableReason: null },
   { nodeId: "hk-prem", displayName: "Kowloon,HongKong", lineDescription: "HKB 香港宽频", accentToken: "blue", usageMultiplierTenths: 10, default: false, selectable: true, available: true, status: "healthy", unavailableReason: null },
   { nodeId: "jp-prem", displayName: "Osaka,Japan", lineDescription: "SoftBank 普通线路", accentToken: "orange", usageMultiplierTenths: 10, default: false, selectable: false, available: false, status: "disabled", unavailableReason: "closed" },
 ];
@@ -87,12 +97,14 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     resetAt: 0, mode: "rule", status: "connected", error: "", downloadBps: 2.7 * 1024 ** 2,
     uploadBps: 184 * 1024, tip: "CN2 GIA 线路价格不菲，好用记得去 GitHub/Samwang-afk 支持下作者！",
     accountMode: true, migrationClaimed: true, canAutoClaim: false, migrationError: "", nodeId: "my-prem", selectedNodeId: "my-prem",
+    updateRequired: false, updateNotice: null,
   } satisfies ClientState;
   if (command === "set_mode" && args?.mode) current.mode = args.mode as Mode;
   if (command === "select_node" && args?.nodeId) {
     current.nodeId = args.nodeId as string;
     current.selectedNodeId = args.nodeId as string;
   }
+  if (command === "dismiss_update") current.updateNotice = null;
   return current as T;
 }
 
@@ -122,6 +134,7 @@ function renderActivation(message = activationError): void {
       <p class="eyebrow">DESKTOP CLIENT</p>
       <h1>登录 Sam's Hysteria2</h1>
       <p class="activation-copy">使用完整账号（如 sammod#7702）和密码登录。本机会获得独立的设备凭据。</p>
+      ${updateNoticePanel()}
       <form id="login-form">
         <label>账号<input id="login-identity" required maxlength="37" autocomplete="username" spellcheck="false" placeholder="name#0000" /></label>
         <label>密码<input id="login-password" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label>
@@ -142,6 +155,7 @@ function renderActivation(message = activationError): void {
   document.querySelector<HTMLFormElement>("#activation-form")!.addEventListener("submit", activate);
   document.querySelector<HTMLFormElement>("#migration-form-activation")!.addEventListener("submit", claimMigration);
   document.querySelector<HTMLButtonElement>("#recovery-button")?.addEventListener("click", recoverProxy);
+  bindUpdateActions();
 }
 
 function migrationForm(scope: "activation" | "main"): string {
@@ -180,7 +194,7 @@ function accountPanel(): string {
 
 function isPremiumNode(nodeId: string): boolean {
   const node = nodes.find(entry => entry.nodeId === nodeId);
-  return node ? node.usageMultiplierTenths === 22 && node.accentToken === "gold" : nodeId === "my-prem";
+  return node ? isPremiumAccent(node.accentToken) : nodeId === "my-prem";
 }
 
 function nodeMenu(): string {
@@ -193,7 +207,7 @@ function nodeMenu(): string {
   const options = nodes.map(node => {
     const disabled = !node.selectable || !node.available;
     const selected = node.nodeId === selectedNodeId;
-    const selectedPremium = selected && node.usageMultiplierTenths === 22 && node.accentToken === "gold";
+    const selectedPremium = selected && isPremiumAccent(node.accentToken);
     const accent = ["gold", "blue", "orange"].includes(node.accentToken) ? node.accentToken : "blue";
     const status = disabled ? (nodeUnavailableText[node.unavailableReason || ""] || "不可用") : "可用";
     return `<label class="node-option accent-${accent}${disabled ? " unavailable" : ""}" title="${escapeHtml(disabled ? status : node.lineDescription)}">
@@ -203,7 +217,7 @@ function nodeMenu(): string {
       <span class="node-status ${disabled ? "unavailable" : "available"}"><i aria-hidden="true"></i>${escapeHtml(status)}</span>
     </label>`;
   }).join("");
-  const showPremiumNote = nodes.some(node => node.accentToken === "gold" && node.usageMultiplierTenths === 22);
+  const showPremiumNote = nodes.some(node => isPremiumAccent(node.accentToken));
   return `<button id="node-trigger" class="node-trigger" type="button" aria-label="${premium ? "高速线路 " : ""}${escapeHtml(label)} · 线路" aria-haspopup="dialog" aria-expanded="${nodesOpen}" ${busy || nodesBusy || !currentState.accountMode ? "disabled" : ""}>${premium ? '<i class="premium-node-icon" aria-hidden="true">&#xE945;</i>' : ""}${escapeHtml(label)} <span>· 线路</span><b aria-hidden="true">▾</b></button>
     ${nodesOpen ? `<dialog id="node-dialog" class="node-dialog" aria-labelledby="node-dialog-title" aria-describedby="node-dialog-subtitle">
       <header class="node-dialog-head"><h2 id="node-dialog-title">选择线路</h2><p id="node-dialog-subtitle">仅在这台 Windows 设备上生效</p></header>
@@ -285,9 +299,10 @@ function renderMain(): void {
         <div><h1>Sam's Hysteria2 desktop client</h1><p class="status-line"><span class="dot ${connected ? "live" : ""}"></span>${statusText[state.status]}</p></div>
       </header>
       <aside class="tip"><span class="bulb" aria-hidden="true">◇</span><div><strong>PRO TIP</strong><p>${state.tip}</p></div></aside>
+      ${updateNoticePanel()}
       <section class="dashboard">
         <article class="card connection ${connected ? "connected" : ""}">
-          <div class="card-head"><span class="connection-label"><i class="shield-check-icon" aria-hidden="true"><b>&#xEA18;</b><em>&#xE73E;</em></i>代理连接</span><button id="connection-button" class="soft" ${pending || busy ? "disabled" : ""}>${connected ? "断开" : "连接"}</button></div>
+          <div class="card-head"><span class="connection-label"><i class="shield-check-icon" aria-hidden="true"><b>&#xEA18;</b><em>&#xE73E;</em></i>代理连接</span><button id="connection-button" class="soft" ${connectionButtonDisabled(state.status, busy, state.updateRequired) ? "disabled" : ""}>${connected ? "断开" : "连接"}</button></div>
           <div class="connection-title"><div><strong>${statusText[state.status]}</strong>${nodeMenu()}</div><span class="face ${pending ? "thinking" : ""}">${face}</span></div>
           <div class="metrics"><div><b>—</b><small>延迟</small></div><div><b>↓ ${rate(state.downloadBps)}</b><small>下载</small></div><div><b>↑ ${rate(state.uploadBps)}</b><small>上传</small></div></div>
         </article>
@@ -322,6 +337,38 @@ function renderMain(): void {
   document.querySelector<HTMLFormElement>("#claim-form")?.addEventListener("submit", claimAccount);
   document.querySelector<HTMLFormElement>("#login-form-main")?.addEventListener("submit", loginAccount);
   document.querySelector<HTMLFormElement>("#migration-form-main")?.addEventListener("submit", claimMigration);
+  bindUpdateActions();
+}
+
+function updateNoticePanel(): string {
+  const notice = state?.updateNotice;
+  if (!notice) return "";
+  return `<aside class="update-notice${notice.mandatory ? " mandatory" : ""}" role="status">
+    <div><strong>${notice.mandatory ? "需要更新" : "发现新版本"} ${escapeHtml(notice.version)}</strong><p>${escapeHtml(notice.notes)}</p></div>
+    <div class="update-actions"><button id="update-download" class="soft" type="button">下载</button>${notice.mandatory ? "" : '<button id="update-later" class="quiet" type="button">稍后</button>'}</div>
+  </aside>`;
+}
+
+function bindUpdateActions(): void {
+  document.querySelector<HTMLButtonElement>("#update-download")?.addEventListener("click", () => void openUpdateDownload());
+  document.querySelector<HTMLButtonElement>("#update-later")?.addEventListener("click", () => void dismissUpdate());
+}
+
+async function openUpdateDownload(): Promise<void> {
+  try { await call<void>("open_update_download"); }
+  catch (error) {
+    if (state) {
+      state.error = String(error);
+      state.activated ? renderMain() : renderActivation(state.error);
+    }
+  }
+}
+
+async function dismissUpdate(): Promise<void> {
+  try {
+    state = await call<ClientState>("dismiss_update");
+    state.activated ? renderMain() : renderActivation();
+  } catch { /* a notice can remain visible if dismissal races startup */ }
 }
 
 async function activate(event: SubmitEvent): Promise<void> {
