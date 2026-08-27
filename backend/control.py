@@ -92,7 +92,7 @@ MINIMUM_CLIENT_VERSION_META = {
     "windows": "minimum_client_version_windows",
 }
 MINIMUM_NODE_AGENT_VERSION = (0, 2, 0)
-CLIENT_RELEASE_VERSION = "0.2.3"
+CLIENT_RELEASE_VERSION = "0.2.4"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY,
@@ -7849,10 +7849,10 @@ def self_test():
             )
             db.commit()
         master = secrets.token_bytes(32)
-        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.3-arm64.apk")
-        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.3-source.zip")
+        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.4-arm64.apk")
+        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.4-source.zip")
         windows_path = os.path.join(
-            tmp, "Sam-Hysteria2-Windows-0.2.3-x64-setup.exe"
+            tmp, "Sam-Hysteria2-Windows-0.2.4-x64-setup.exe"
         )
         apk_data = b"signed-apk-test"
         source_data = b"corresponding-source-test"
@@ -10459,7 +10459,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.2.3-x64-setup.exe" in page
+            assert "Sam-Hysteria2-Windows-0.2.4-x64-setup.exe" in page
             assert "Sam-Hysteria2-macOS-0.1.2-universal.dmg" in page
             assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page
