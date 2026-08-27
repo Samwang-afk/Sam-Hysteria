@@ -7,6 +7,7 @@ STATE_DIR=/var/lib/sam-control
 CONFIG_DIR=/etc/sam-control
 BACKUP_DIR=/var/backups/sam-control
 DATABASE=$STATE_DIR/control.db
+SERVICE_USER=sam-control
 NODE_KEY_DIR=$CONFIG_DIR/node-keys
 RECIPIENT_FILE=$CONFIG_DIR/backup-recipient.txt
 
@@ -17,7 +18,7 @@ fail() {
 
 safe_remove_tree() {
   case "$1" in
-    "$BACKUP_DIR"/.backup.*|"$BACKUP_DIR"/.restore.*|"$BACKUP_DIR"/20??????T??????Z)
+    "$STATE_DIR"/.backup.*|"$BACKUP_DIR"/.backup.*|"$BACKUP_DIR"/.restore.*|"$BACKUP_DIR"/20??????T??????Z)
       rm -rf -- "$1"
       ;;
     *) fail "refusing to remove unexpected path: $1" ;;
@@ -77,10 +78,16 @@ required = max(os.path.getsize(sys.argv[1]) * 3, 64 * 1024 * 1024)
 if shutil.disk_usage(sys.argv[2]).free < required:
     raise SystemExit("not enough free space for a verified backup")
 PY
-work=$(mktemp -d "$BACKUP_DIR/.backup.XXXXXX")
-trap 'safe_remove_tree "$work"' EXIT HUP INT TERM
+stage=$(mktemp -d "$STATE_DIR/.backup.XXXXXX")
+work=
+cleanup_backup() {
+  [ -z "$stage" ] || safe_remove_tree "$stage"
+  [ -z "$work" ] || safe_remove_tree "$work"
+}
+trap cleanup_backup EXIT HUP INT TERM
+chown "$SERVICE_USER":"$SERVICE_USER" "$stage"
 
-/usr/bin/python3 - "$DATABASE" "$work/control.db" <<'PY'
+runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$DATABASE" "$stage/control.db" <<'PY'
 import pathlib, sqlite3, sys, urllib.parse
 uri = "file:" + urllib.parse.quote(str(pathlib.Path(sys.argv[1]).resolve())) + "?mode=ro"
 source = sqlite3.connect(uri, timeout=30, uri=True)
@@ -103,6 +110,10 @@ finally:
     target.close()
     source.close()
 PY
+work=$(mktemp -d "$BACKUP_DIR/.backup.XXXXXX")
+install -m 0600 -o root -g root "$stage/control.db" "$work/control.db"
+safe_remove_tree "$stage"
+stage=
 
 install -m 0600 -o root -g root "$CONFIG_DIR/master.key" "$work/master.key"
 install -m 0600 -o root -g root "$CONFIG_DIR/config.json" "$work/config.json"

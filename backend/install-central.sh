@@ -128,7 +128,7 @@ EOF
   }
   validated_self=$(marker_line 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" --self-test')
   prepared=$(marker_line 'config_tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")')
-  validated_db=$(marker_line '  PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null')
+  validated_db=$(marker_line '  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null')
   recorded=$(marker_line 'if [ "$central_unit_exists" -eq 1 ] && systemctl is-active --quiet sam-control; then')
   critical=$(marker_line 'migration_critical=1')
   exit_trap=$(marker_line 'trap cleanup_migration EXIT')
@@ -157,6 +157,12 @@ EOF
     [ "$signal_released" -lt "$exit_released" ] && \
     [ "$exit_released" -lt "$cleared" ] || \
     fail "central upgrade order is unsafe"
+  grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json"' \
+    "$SOURCE_DIR/install-central.sh" >/dev/null || \
+    fail "database check does not run as the service user"
+  grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$DATABASE" "$stage/control.db"' \
+    "$SOURCE_DIR/backup-control.sh" >/dev/null || \
+    fail "database backup does not run as the service user"
   echo "self-test: OK"
 }
 
@@ -209,7 +215,7 @@ check_installation() {
   done
   [ -z "$MACOS_PREVIOUS" ] || verify_sidecar "$MACOS_PREVIOUS" "$DOWNLOAD_DIR"
   printf '%s  %s\n' "$HYSTERIA_SHA256" "$HYSTERIA_BINARY" | sha256sum -c --status
-  /usr/bin/python3 - "$CONFIG_DIR/config.json" /var/lib/samutcheck-monitor/public/status.json \
+  runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json" /var/lib/samutcheck-monitor/public/status.json \
     "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
     "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" "$WINDOWS_CURRENT" <<'PY'
 import hashlib, json, os, sqlite3, sys
@@ -572,7 +578,7 @@ chmod 0640 "$config_tmp"
 chown root:"$SERVICE_USER" "$config_tmp"
 
 if [ -s "$STATE_DIR/control.db" ]; then
-  PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
+  runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
 fi
 
 central_load_state=$(systemctl show -p LoadState --value sam-control 2>/dev/null || true)
