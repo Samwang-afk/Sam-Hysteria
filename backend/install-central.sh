@@ -413,8 +413,8 @@ finally:
 with open(status_path, encoding="utf-8") as source:
     status = json.load(source)
 components = [component for group in status.get("groups", []) for component in group.get("components", [])]
-if len(components) != 7:
-    raise SystemExit("public status does not contain seven components")
+if len(components) != 8:
+    raise SystemExit("public status does not contain eight components")
 PY
   for host in "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST"; do
     validate_certificate "$host"
