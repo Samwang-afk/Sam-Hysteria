@@ -496,11 +496,13 @@ def validate_download_artifacts(cfg, require_windows=False):
             or file_sha256(path) != digest
         ):
             raise ValueError(f"{path_key} release artifact mismatch")
+    macos_digest = None
     if require_windows:
         macos_path = os.path.join(
             os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
         )
-        verified_sidecar_sha256(macos_path)
+        macos_digest = verified_sidecar_sha256(macos_path)
+    return macos_digest
 
 
 def db_connect(path):
@@ -5972,11 +5974,9 @@ def make_handler(cfg, master_key, public, runtime=None):
                     raise OSError
                 if central and not os.path.isfile(cfg["download_windows"]):
                     raise OSError
-                if central:
-                    verified_sidecar_sha256(os.path.join(
-                        os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
-                    ))
-            except (OSError, ValueError):
+                if central and not os.path.isfile(cfg["download_macos"]):
+                    raise OSError
+            except OSError:
                 self.send_json(503, {"error": "downloads unavailable"}, head_only)
                 return
             file_prefix = "/files" if central else "/download"
@@ -6044,15 +6044,13 @@ def make_handler(cfg, master_key, public, runtime=None):
                 self.wfile.write(body)
 
         def send_macos_page(self, head_only=False):
-            macos_path = os.path.join(
-                os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
-            )
+            macos_path = cfg["download_macos"]
             try:
                 macos_size = os.path.getsize(macos_path) / 1024 ** 2
-                macos_sha256 = verified_sidecar_sha256(macos_path)
-            except (OSError, ValueError):
+            except OSError:
                 self.send_json(503, {"error": "download unavailable"}, head_only)
                 return
+            macos_sha256 = cfg["download_macos_sha256"]
             body = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>macOS 安装与安全放行</title><style>
@@ -6659,7 +6657,10 @@ def serve(cfg):
 
 
 def central_server(cfg):
-    validate_download_artifacts(cfg, require_windows=True)
+    macos_sha256 = validate_download_artifacts(cfg, require_windows=True)
+    macos_path = os.path.join(
+        os.path.dirname(cfg["download_apk"]), MACOS_RELEASE_FILENAME
+    )
     try:
         listen_address = ipaddress.ip_address(cfg["central_listen"])
         listen = str(listen_address)
@@ -6686,6 +6687,8 @@ def central_server(cfg):
         "admin_host": admin_host,
         "download_host": download_host,
         "node_key_dir": key_dir,
+        "download_macos": macos_path,
+        "download_macos_sha256": macos_sha256,
     }
     server = LimitedHTTPServer(
         (listen, port),
