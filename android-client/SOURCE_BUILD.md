@@ -2,8 +2,10 @@
 
 The public source archive contains the application source in `android-client/`
 and the complete sing-box v1.13.19 source in `sing-box/`. The matching Android
-submodule is already populated at `sing-box/clients/android/`; no nested source
-archive or network checkout is required to rebuild it.
+submodule source is included as the official pinned
+`sing-box-for-android-aed2b6ea126e627fca2c6189a944000dcf5315b5.tar.gz` snapshot.
+Keeping that snapshot nested preserves upstream filenames that Windows cannot
+extract; no network checkout is required to rebuild the distributed client.
 
 Pinned revisions:
 
@@ -23,6 +25,15 @@ go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
 go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
 go run ./cmd/internal/build_libbox -target android
 cp libbox.aar ../android-client/app/libs/libbox.aar
+```
+
+The nested Android snapshot is corresponding source for the pinned upstream
+submodule. On a case-sensitive Unix filesystem it can be restored in place when
+needed:
+
+```sh
+tar -xzf sing-box-for-android-aed2b6ea126e627fca2c6189a944000dcf5315b5.tar.gz
+mv sing-box-for-android-aed2b6ea126e627fca2c6189a944000dcf5315b5 sing-box/clients/android
 ```
 
 Build the Android app:
@@ -54,7 +65,7 @@ and output data on a volume with enough free space:
 ```
 
 The script downloads only the two pinned official GitHub source snapshots,
-populates the Android submodule in place, writes their SHA-256 values to
+keeps the Android snapshot intact, writes their SHA-256 values to
 `UPSTREAM_SOURCES.sha256`, and refuses to overwrite an existing output. It also
 verifies that `gradlew` has LF line endings and executable ZIP metadata and that
 the build instructions, third-party notices, and upstream license are present.

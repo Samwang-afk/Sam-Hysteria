@@ -48,27 +48,23 @@ try {
     Invoke-WebRequest -Uri $androidUrl -OutFile $androidArchive -MaximumRedirection 0
 
     $singBoxExtract = Join-Path $stage 'sing-box-extract'
-    $androidExtract = Join-Path $stage 'android-extract'
-    New-Item -ItemType Directory -Path $singBoxExtract, $androidExtract | Out-Null
+    New-Item -ItemType Directory -Path $singBoxExtract | Out-Null
     & tar -xzf $singBoxArchive -C $singBoxExtract
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract sing-box source.' }
-    & tar -xzf $androidArchive -C $androidExtract
-    if ($LASTEXITCODE -ne 0) { throw 'Could not extract sing-box Android source.' }
 
     $singBoxSource = @(Get-ChildItem -LiteralPath $singBoxExtract -Directory)
-    $androidSource = @(Get-ChildItem -LiteralPath $androidExtract -Directory)
-    if ($singBoxSource.Count -ne 1 -or $androidSource.Count -ne 1) {
+    if ($singBoxSource.Count -ne 1) {
         throw 'Unexpected upstream source archive layout.'
     }
     $singBoxTarget = Join-Path $sourceRoot 'sing-box'
     Move-Item -LiteralPath $singBoxSource[0].FullName -Destination $singBoxTarget
-    $androidTarget = Join-Path $singBoxTarget 'clients/android'
-    if (Test-Path -LiteralPath $androidTarget) { throw 'sing-box Android source target already exists.' }
-    Move-Item -LiteralPath $androidSource[0].FullName -Destination $androidTarget
+    $androidSourceName = "sing-box-for-android-$androidCommit.tar.gz"
+    $androidSourcePath = Join-Path $sourceRoot $androidSourceName
+    Move-Item -LiteralPath $androidArchive -Destination $androidSourcePath
 
     $hashes = @(
         "$(Get-FileHash -Algorithm SHA256 $singBoxArchive | Select-Object -ExpandProperty Hash)  sing-box-$singBoxCommit.tar.gz"
-        "$(Get-FileHash -Algorithm SHA256 $androidArchive | Select-Object -ExpandProperty Hash)  sing-box-for-android-$androidCommit.tar.gz"
+        "$(Get-FileHash -Algorithm SHA256 $androidSourcePath | Select-Object -ExpandProperty Hash)  $androidSourceName"
     ) -join "`n"
     [IO.File]::WriteAllText(
         (Join-Path $sourceRoot 'UPSTREAM_SOURCES.sha256'),
@@ -81,7 +77,7 @@ try {
         'android-client/SOURCE_BUILD.md'
         'android-client/THIRD_PARTY_NOTICES.md'
         'sing-box/LICENSE'
-        'sing-box/clients/android'
+        $androidSourceName
         'UPSTREAM_SOURCES.sha256'
     )
     foreach ($relative in $required) {
@@ -120,11 +116,7 @@ try {
         $entryNames = @($verify.Entries | ForEach-Object FullName)
         foreach ($relative in $required) {
             $expected = "$rootName/$relative"
-            if ($relative.EndsWith('android')) {
-                if (-not ($entryNames | Where-Object { $_.StartsWith("$expected/", [StringComparison]::Ordinal) })) {
-                    throw "Created archive is missing $relative"
-                }
-            } elseif ($expected -notin $entryNames) {
+            if ($expected -notin $entryNames) {
                 throw "Created archive is missing $relative"
             }
         }

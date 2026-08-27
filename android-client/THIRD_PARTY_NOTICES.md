@@ -11,9 +11,9 @@ This application embeds `libbox.aar` built from sing-box v1.13.19.
 
 This build is intended for the owner's private sideload use. If it is distributed,
 the corresponding source and license obligations must be satisfied.
-The matching public source package includes the pinned sing-box tree with its
-Android submodule populated, build instructions, upstream licenses, and source
-snapshot hashes.
+The matching public source package includes the pinned sing-box tree, the exact
+Android submodule source snapshot, build instructions, upstream licenses, and
+source snapshot hashes.
 
 ## Manrope
 
