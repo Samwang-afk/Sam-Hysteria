@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$WorkDirectory,
     [string]$Revision = 'HEAD',
-    [string]$Version = '0.2.4'
+    [string]$Version = '0.2.5'
 )
 
 Set-StrictMode -Version Latest
@@ -15,6 +15,7 @@ $singBoxCommit = 'b5ebaa1fc0f2b94256180b95468e73ef53caa27d'
 $androidCommit = 'aed2b6ea126e627fca2c6189a944000dcf5315b5'
 $singBoxUrl = "https://codeload.github.com/SagerNet/sing-box/tar.gz/$singBoxCommit"
 $androidUrl = "https://codeload.github.com/SagerNet/sing-box-for-android/tar.gz/$androidCommit"
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $Version" }
 $rootName = "Sam-Hysteria-$Version-source"
 
 $repositoryRoot = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
@@ -42,6 +43,11 @@ try {
     Remove-Item -LiteralPath $clientTar
 
     $sourceRoot = Join-Path $stage $rootName
+    $buildFile = Join-Path $sourceRoot 'android-client/app/build.gradle.kts'
+    $buildText = [IO.File]::ReadAllText($buildFile)
+    if ($buildText -notmatch '(?m)^\s*versionName\s*=\s*"([^"]+)"' -or $Matches[1] -ne $Version) {
+        throw "Requested version $Version does not match the Android build."
+    }
     $singBoxArchive = Join-Path $stage 'sing-box.tar.gz'
     $androidArchive = Join-Path $stage 'sing-box-android.tar.gz'
     Invoke-WebRequest -Uri $singBoxUrl -OutFile $singBoxArchive -MaximumRedirection 0
@@ -76,6 +82,8 @@ try {
         'android-client/gradlew'
         'android-client/SOURCE_BUILD.md'
         'android-client/THIRD_PARTY_NOTICES.md'
+        'android-client/app/src/main/res/font/montserrat_variable.ttf'
+        'android-client/app/src/main/res/raw/montserrat_ofl.txt'
         'sing-box/LICENSE'
         $androidSourceName
         'UPSTREAM_SOURCES.sha256'
