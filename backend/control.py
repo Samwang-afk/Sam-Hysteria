@@ -1533,11 +1533,55 @@ def subscription_info(db_path, credential, timestamp=None):
         }
 
 
-def hysteria_uri(cfg, credential):
-    host = cfg["server"].rsplit(":", 1)[0]
+def subscription_nodes(db_path, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        maintenance = maintenance_enabled(db)
+        nodes = []
+        labels = set()
+        for row in db.execute(
+            """SELECT id, display_name, line_description, server_host,
+                      port_start, port_end, sni, active, enabled, selectable,
+                      config_version, last_seen_at, health_json
+                 FROM nodes WHERE enabled = 1
+             ORDER BY active DESC, priority, display_name, id"""
+        ):
+            if not row["port_start"] <= THIRD_PARTY_PORT <= row["port_end"]:
+                continue
+            if not node_availability(row, timestamp, maintenance)["available"]:
+                continue
+            rate = node_usage_rate(db, row["id"], timestamp)
+            multiplier_tenths = 10 if rate is None else rate["multiplier_tenths"]
+            line_description = public_line_description(
+                row["line_description"], multiplier_tenths
+            )
+            label = row["display_name"]
+            if line_description:
+                label = f"{label} · {line_description}"
+            if label in labels:
+                label = f"{label} · {row['id']}"
+            labels.add(label)
+            nodes.append({**dict(row), "label": label})
+    return nodes
+
+
+def hysteria_uri(node, credential):
+    host = node["server_host"]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     auth = urllib.parse.quote(credential, safe="")
-    query = urllib.parse.urlencode({"sni": cfg["sni"]})
-    return f"hysteria2://{auth}@{host}:{THIRD_PARTY_PORT}/?{query}#Sam-Hysteria2"
+    query = urllib.parse.urlencode({"sni": node["sni"]})
+    label = urllib.parse.quote(node["label"], safe="")
+    return f"hysteria2://{auth}@{host}:{THIRD_PARTY_PORT}/?{query}#{label}"
+
+
+def subscription_document(db_path, credential, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    info = subscription_info(db_path, credential, timestamp)
+    nodes = subscription_nodes(db_path, timestamp)
+    if not nodes:
+        raise NodeUnavailable
+    return info, "\n".join(hysteria_uri(node, credential) for node in nodes)
 
 
 def activate(db_path, master_key, cfg, data, timestamp=None):
@@ -6002,8 +6046,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.wfile.write(body)
 
         def send_subscription(self, credential, output_format, head_only=False):
-            info = subscription_info(cfg["db"], credential)
-            body = hysteria_uri(cfg, credential).encode("utf-8")
+            info, document = subscription_document(cfg["db"], credential)
+            body = document.encode("utf-8")
             if output_format == "base64":
                 body = base64.b64encode(body)
             self.send_response(200)
@@ -8304,12 +8348,16 @@ def self_test():
         except ActivationError:
             pass
         encoded_uri = hysteria_uri(
-            {**cfg, "server": "192.0.2.1:10000-10010", "sni": "tls.example"},
+            {
+                "server_host": "192.0.2.1",
+                "sni": "tls.example",
+                "label": "Sam Hysteria · 台湾",
+            },
             "a:b /?",
         )
         assert encoded_uri == (
             "hysteria2://a%3Ab%20%2F%3F@192.0.2.1:17744/"
-            "?sni=tls.example#Sam-Hysteria2"
+            "?sni=tls.example#Sam%20Hysteria%20%C2%B7%20%E5%8F%B0%E6%B9%BE"
         )
         try:
             activate(db_path, master, {**cfg}, {**request, "device_id": "other_device_1234"}, 1_004)
@@ -10477,24 +10525,145 @@ def self_test():
             assert int(response.headers["Content-Length"]) > 0
             assert response.read() == b""
 
+        subscription_time = now_ts()
+
+        def subscription_health(config_version):
+            return json.dumps(
+                {
+                    "agent": {
+                        "checked_at": subscription_time,
+                        "mode": "active",
+                        "auth_ok": True,
+                        "auth_latency_ms": 4,
+                        "cache_ok": True,
+                        "cache_age_seconds": 0,
+                        "cache_config_version": config_version,
+                        "stats_ok": True,
+                        "last_sync_at": subscription_time,
+                        "last_report_at": subscription_time,
+                        "agent_version": "0.2.0",
+                    },
+                    "probe": {"status": "ok", "checked_at": subscription_time},
+                },
+                separators=(",", ":"),
+            )
+
+        with closing(db_connect(db_path)) as db:
+            original_subscription_node = dict(db.execute(
+                """SELECT display_name, line_description, accent_token,
+                          server_host, port_start, port_end, sni, priority,
+                          last_seen_at, health_status, health_json
+                     FROM nodes WHERE id = 'test-node'"""
+            ).fetchone())
+            db.execute(
+                """UPDATE nodes
+                      SET display_name = 'Kowloon,HongKong',
+                          line_description = 'HKB香港宽频', accent_token = 'blue',
+                          server_host = 'hk.example.test', port_start = 17729,
+                          port_end = 17749, sni = 'hk-sni.example.test',
+                          priority = 90, last_seen_at = ?, health_status = 'ok',
+                          health_json = ?
+                    WHERE id = 'test-node'""",
+                (subscription_time, subscription_health(3)),
+            )
+            subscription_node_rows = (
+                (
+                    "sub-my", "Kumpur,Malaysia", "CN2 GIA 高速跨国专线",
+                    "gold", "my.example.test", 17729, 17749,
+                    "my-sni.example.test", 10, 1, 5,
+                    "/run/sub-my.key", subscription_health(5),
+                ),
+                (
+                    "sub-jp", "Osaka,Japan", "SoftBank 普通线路", "orange",
+                    "2001:db8::20", 17729, 17749, "jp-sni.example.test", 20,
+                    1, 6, "/run/sub-jp.key", subscription_health(6),
+                ),
+                (
+                    "sub-closed", "Closed", "Closed line", "blue",
+                    "closed.example.test", 17729, 17749,
+                    "closed-sni.example.test", 30, 0, 7,
+                    "/run/sub-closed.key", subscription_health(7),
+                ),
+                (
+                    "sub-wrong-port", "Wrong port", "Wrong port line", "blue",
+                    "wrong-port.example.test", 17745, 17749,
+                    "wrong-port-sni.example.test", 40, 1, 8,
+                    "/run/sub-wrong-port.key", subscription_health(8),
+                ),
+            )
+            db.executemany(
+                """INSERT INTO nodes
+                       (id, display_name, line_description, accent_token,
+                        server_host, port_start, port_end, sni, priority,
+                        active, enabled, selectable, config_version, key_ref,
+                        last_seen_at, health_status, health_json)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, 'ok', ?)""",
+                (
+                    row[:-1] + (subscription_time, row[-1])
+                    for row in subscription_node_rows
+                ),
+            )
+            db.execute(
+                """INSERT INTO node_usage_rates
+                       (node_id, effective_at, multiplier_tenths, created_at)
+                     VALUES ('sub-my', ?, 43, ?)""",
+                (subscription_time - 1, subscription_time - 1),
+            )
+
+        eligible_subscription_nodes = subscription_nodes(db_path, subscription_time)
+        assert [node["id"] for node in eligible_subscription_nodes] == [
+            "test-node", "sub-my", "sub-jp",
+        ]
+        expected_labels = [
+            "Kowloon,HongKong · HKB香港宽频",
+            "Kumpur,Malaysia · CN2 GIA 高速跨国专线 · 4.3× 用量",
+            "Osaka,Japan · SoftBank 普通线路",
+        ]
+        assert [node["label"] for node in eligible_subscription_nodes] == expected_labels
+        assert eligible_subscription_nodes[1]["label"].endswith("4.3× 用量")
+
         escaped_credential = urllib.parse.quote(api_result["connection"]["auth"], safe="")
         subscription_url = (
             f"http://127.0.0.1:{public_server.server_port}/v1/sub/{escaped_credential}"
         )
-        expected_uri = hysteria_uri(cfg, api_result["connection"]["auth"])
+        expected_document = "\n".join(
+            hysteria_uri(node, api_result["connection"]["auth"])
+            for node in eligible_subscription_nodes
+        )
+        expected_bytes = expected_document.encode("utf-8")
         with urllib.request.urlopen(subscription_url, timeout=2) as response:
             plain_subscription = response.read().decode("utf-8")
-            assert plain_subscription == expected_uri
+            assert plain_subscription == expected_document
             assert response.headers["Profile-Title"] == "Sam's Hysteria2"
             assert response.headers["Profile-Update-Interval"] == "6"
             userinfo = response.headers["Subscription-Userinfo"]
             assert "upload=0" in userinfo and "download=100" in userinfo
             assert f"total={DEFAULT_QUOTA_BYTES}" in userinfo
+        subscription_uris = plain_subscription.splitlines()
+        parsed_uris = [urllib.parse.urlsplit(uri) for uri in subscription_uris]
+        assert len(subscription_uris) == 3
+        assert [uri.hostname for uri in parsed_uris] == [
+            "hk.example.test", "my.example.test", "2001:db8::20",
+        ]
+        assert all(uri.port == THIRD_PARTY_PORT for uri in parsed_uris)
+        assert [
+            urllib.parse.parse_qs(uri.query)["sni"][0] for uri in parsed_uris
+        ] == [
+            "hk-sni.example.test", "my-sni.example.test", "jp-sni.example.test",
+        ]
+        assert all(
+            urllib.parse.unquote(uri.username) == api_result["connection"]["auth"]
+            for uri in parsed_uris
+        )
+        assert [urllib.parse.unquote(uri.fragment) for uri in parsed_uris] == expected_labels
+        assert len({uri.fragment for uri in parsed_uris}) == 3
         with urllib.request.urlopen(subscription_url + "?format=base64", timeout=2) as response:
-            assert base64.b64decode(response.read()).decode("utf-8") == expected_uri
+            encoded_subscription = response.read()
+            assert encoded_subscription == base64.b64encode(expected_bytes)
+            assert base64.b64decode(encoded_subscription, validate=True) == expected_bytes
         subscription_head = urllib.request.Request(subscription_url, method="HEAD")
         with urllib.request.urlopen(subscription_head, timeout=2) as response:
-            assert int(response.headers["Content-Length"]) == len(expected_uri.encode("utf-8"))
+            assert int(response.headers["Content-Length"]) == len(expected_bytes)
             assert response.headers["Subscription-Userinfo"]
             assert response.read() == b""
         try:
@@ -10510,6 +10679,29 @@ def self_test():
             raise AssertionError("invalid subscription credential accepted")
         except urllib.error.HTTPError as error:
             assert error.code == 401
+        with closing(db_connect(db_path)) as db:
+            db.execute(
+                """UPDATE nodes SET last_seen_at = 0
+                     WHERE id IN ('test-node', 'sub-my', 'sub-jp')"""
+            )
+        try:
+            urllib.request.urlopen(subscription_url, timeout=2)
+            raise AssertionError("empty subscription inventory was accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 503
+            assert json.load(error) == {"error": "service unavailable"}
+        with closing(db_connect(db_path)) as db:
+            db.execute("DELETE FROM node_usage_rates WHERE node_id = 'sub-my'")
+            db.execute("DELETE FROM nodes WHERE id LIKE 'sub-%'")
+            db.execute(
+                """UPDATE nodes
+                      SET display_name = ?, line_description = ?, accent_token = ?,
+                          server_host = ?, port_start = ?, port_end = ?, sni = ?,
+                          priority = ?, last_seen_at = ?, health_status = ?,
+                          health_json = ?
+                    WHERE id = 'test-node'""",
+                tuple(original_subscription_node.values()),
+            )
         with urllib.request.urlopen(
             download_base + "/" + os.path.basename(apk_path), timeout=2
         ) as response:
