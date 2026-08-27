@@ -335,6 +335,12 @@ internal fun sessionAccessError(session: ClientSession): String? =
         session.subscription.usedBytes >= session.subscription.quotaBytes
     ) "本月流量已用完" else null
 
+internal fun accountAccessNotice(session: ClientSession?, updateRequired: Boolean): String? = when {
+    updateRequired -> UPDATE_REQUIRED_MESSAGE
+    session == null -> null
+    else -> sessionAccessError(session)
+}
+
 private fun AccountInfo.toJson() = JSONObject().put("name", name).put("tag", tag).apply {
     expiresAt?.let { put("expires_at", it) }
 }
@@ -488,12 +494,14 @@ internal class SessionStore(context: Context) {
     ): ClientSession = synchronized(SAVE_LOCK) {
         val existing = load()
         if (existing != expected) throw IOException("会话已变化，请重试")
+        if (existing == session && deviceId == null) return@synchronized existing
         if (existing != null && keepStoredSession(existing, session)) {
             return@synchronized existing
         }
         val editor = preferences.edit().putString(KEY_SESSION, encrypt(session.toJson()))
         if (deviceId != null) editor.putString(KEY_DEVICE_ID, deviceId).remove(KEY_PENDING_DEVICE)
         if (!editor.commit()) throw IOException("无法保存会话")
+        TunnelRuntime.notifySessionChanged()
         session
     }
 

@@ -20,8 +20,8 @@ android {
         applicationId = "win.niin.sam.hysteria"
         minSdk = 24
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.2.3"
+        versionCode = 10
+        versionName = "0.2.4"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -78,5 +78,6 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("junit:junit:4.13.2")
 }

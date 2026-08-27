@@ -131,33 +131,17 @@ internal object TunnelRuntime {
         status: TunnelStatus,
         error: String? = null,
         activeNodeId: String? = null,
-        sessionChanged: Boolean = false,
     ) {
         main.post {
             this.status = status
             this.error = error
             this.activeNodeId = if (status == TunnelStatus.CONNECTED) activeNodeId else null
-            if (sessionChanged) sessionRevision += 1
         }
     }
 
     fun notifySessionChanged() {
         main.post { sessionRevision += 1 }
     }
-}
-
-internal object ClientUpdateRuntime {
-    private val requiredFlag = AtomicBoolean(false)
-    private val main = Handler(Looper.getMainLooper())
-
-    var required by mutableStateOf(false)
-        private set
-
-    fun requireUpdate() {
-        if (requiredFlag.compareAndSet(false, true)) main.post { required = true }
-    }
-
-    fun isRequired(): Boolean = requiredFlag.get()
 }
 
 class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
@@ -254,7 +238,6 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             TunnelRuntime.update(
                 TunnelStatus.CONNECTED,
                 activeNodeId = session.connection.nodeId,
-                sessionChanged = true,
             )
         } catch (error: Exception) {
             failure = error.message ?: failure
@@ -343,14 +326,11 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
                     TunnelRuntime.update(
                         TunnelStatus.CONNECTED,
                         activeNodeId = refreshed.session.connection.nodeId,
-                        sessionChanged = true,
                     )
                 }
             }
-        } catch (error: UpdateRequiredException) {
-            synchronized(lifecycleLock) {
-                if (connected && !stopping) stopTunnelLocked(error.message)
-            }
+        } catch (_: UpdateRequiredException) {
+            // A mandatory update prevents the next connection; it never tears down this one.
         } finally {
             profileRefreshRunning.set(false)
         }
@@ -364,6 +344,14 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         val store = SessionStore(this)
         val old = store.load() ?: run {
             stopTunnelLocked("需要重新登录")
+            return
+        }
+        if (ClientUpdateRuntime.isRequired()) {
+            TunnelRuntime.update(
+                TunnelStatus.CONNECTED,
+                UPDATE_REQUIRED_MESSAGE,
+                activeNodeId = old.connection.nodeId,
+            )
             return
         }
         var committed: ClientSession? = null
@@ -382,7 +370,11 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             restartOld = { startCoreLocked(old) },
         )
         if (result.error is UpdateRequiredException) {
-            stopTunnelLocked(result.error.message)
+            TunnelRuntime.update(
+                TunnelStatus.CONNECTED,
+                result.error.message,
+                activeNodeId = old.connection.nodeId,
+            )
             return
         }
         finishSwitchLocked(result, old, committed, "切换失败")
@@ -390,14 +382,14 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun refreshRunningSessionLocked() {
         if (stopping || !connected || commandServer == null) return
+        if (ClientUpdateRuntime.isRequired()) return
         val store = SessionStore(this)
         val current = store.load() ?: return
         val candidate = try {
             runBlocking { ControlApi.refresh(current, store.deviceId()) }
         } catch (_: NodeUnavailableException) {
             return
-        } catch (error: UpdateRequiredException) {
-            stopTunnelLocked(error.message)
+        } catch (_: UpdateRequiredException) {
             return
         } catch (_: Exception) {
             return
@@ -415,7 +407,6 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             TunnelRuntime.update(
                 TunnelStatus.CONNECTED,
                 activeNodeId = committed.connection.nodeId,
-                sessionChanged = true,
             )
             return
         }
@@ -454,7 +445,6 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
                 TunnelRuntime.update(
                     TunnelStatus.CONNECTED,
                     activeNodeId = active.connection.nodeId,
-                    sessionChanged = true,
                 )
             }
             ActiveCore.OLD -> {
@@ -697,6 +687,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun recoverAfterCoreStopLocked() {
         try {
             closeCoreLocked()
+            if (ClientUpdateRuntime.isRequired()) throw UpdateRequiredException()
             val store = SessionStore(this)
             val current = store.load() ?: error("missing session")
             val refreshed = refreshSessionLocked(store, current)
@@ -711,7 +702,6 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             TunnelRuntime.update(
                 TunnelStatus.CONNECTED,
                 activeNodeId = refreshed.connection.nodeId,
-                sessionChanged = true,
             )
         } catch (error: UpdateRequiredException) {
             if (!stopping) stopTunnelLocked(error.message)

@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var accountRefreshJob: Job? = null
+    private var updateCheckJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,6 +26,10 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         if (TunnelRuntime.status == TunnelStatus.CONNECTED) TunnelService.refresh(this)
+        updateCheckJob?.cancel()
+        updateCheckJob = lifecycleScope.launch {
+            ClientUpdateChecker(this@MainActivity).checkIfDue()?.let(ClientUpdateRuntime::publish)
+        }
         accountRefreshJob?.cancel()
         accountRefreshJob = lifecycleScope.launch {
             try {
@@ -33,10 +38,9 @@ class MainActivity : ComponentActivity() {
                         TunnelRuntime.status != TunnelStatus.STOPPED ||
                         ClientUpdateRuntime.isRequired()
                     ) return@runPeriodicAccountRefresh
-                    val refreshed = AccountProfileRefresher.refresh(
+                    AccountProfileRefresher.refresh(
                         SessionStore(this@MainActivity),
-                    ) ?: return@runPeriodicAccountRefresh
-                    if (refreshed.changed) TunnelRuntime.notifySessionChanged()
+                    )
                 }
             } catch (_: UpdateRequiredException) {
                 // The authoritative runtime state drives the update-required UI.
@@ -45,6 +49,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        updateCheckJob?.cancel()
+        updateCheckJob = null
         accountRefreshJob?.cancel()
         accountRefreshJob = null
         super.onStop()

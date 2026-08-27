@@ -1,9 +1,9 @@
 # Source and build instructions
 
-The public source archive contains the application source in `android-client/`,
-sing-box v1.13.19 in `sing-box/`, and the matching Android client source in the
-nested `sing-box-android-aed2b6e.zip` archive. The nested archive avoids changing
-upstream filenames when the corresponding source is packaged on Windows.
+The public source archive contains the application source in `android-client/`
+and the complete sing-box v1.13.19 source in `sing-box/`. The matching Android
+submodule is already populated at `sing-box/clients/android/`; no nested source
+archive or network checkout is required to rebuild it.
 
 Pinned revisions:
 
@@ -39,3 +39,22 @@ of the corresponding source.
 
 The application and embedded libbox are distributed under GPL-3.0-or-later.
 See `THIRD_PARTY_NOTICES.md` and the license files in the source archive.
+
+## Create the corresponding-source archive
+
+From a committed project revision, use PowerShell 7 and place all temporary
+and output data on a volume with enough free space:
+
+```powershell
+./android-client/package-source.ps1 `
+  -OutputPath D:/release/Sam-Hysteria-0.2.4-source.zip `
+  -WorkDirectory D:/release/source-work `
+  -Revision HEAD `
+  -Version 0.2.4
+```
+
+The script downloads only the two pinned official GitHub source snapshots,
+populates the Android submodule in place, writes their SHA-256 values to
+`UPSTREAM_SOURCES.sha256`, and refuses to overwrite an existing output. It also
+verifies that `gradlew` has LF line endings and executable ZIP metadata and that
+the build instructions, third-party notices, and upstream license are present.

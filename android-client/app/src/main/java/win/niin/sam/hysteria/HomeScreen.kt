@@ -2,7 +2,9 @@ package win.niin.sam.hysteria
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -67,6 +69,7 @@ import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -172,6 +175,7 @@ fun SamHysteriaApp() {
     val tunnelStatus = TunnelRuntime.status
     val sessionRevision = TunnelRuntime.sessionRevision
     val updateRequired = ClientUpdateRuntime.required
+    val updateNotice = ClientUpdateRuntime.notice
     var download by remember { mutableStateOf("—") }
     var upload by remember { mutableStateOf("—") }
     var nodes by remember { mutableStateOf(emptyList<NodeInfo>()) }
@@ -214,16 +218,10 @@ fun SamHysteriaApp() {
         if (showNodeSheet) session?.let { refreshNodes(it) }
     }
 
-    LaunchedEffect(session, tunnelStatus) {
-        val denied = session?.let(::sessionAccessError) ?: return@LaunchedEffect
-        accountNotice = denied
-        if (tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
-    }
-
-    LaunchedEffect(updateRequired, tunnelStatus) {
-        if (!updateRequired) return@LaunchedEffect
-        accountNotice = UPDATE_REQUIRED_MESSAGE
-        if (tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
+    LaunchedEffect(session, tunnelStatus, updateRequired) {
+        val denied = session?.let(::sessionAccessError)
+        accountNotice = accountAccessNotice(session, updateRequired)
+        if (denied != null && tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
     }
 
     LaunchedEffect(tunnelStatus) {
@@ -460,6 +458,38 @@ fun SamHysteriaApp() {
                                 selectingNodeId = null
                             }
                         }
+                    }
+                },
+            )
+        }
+        if (updateNotice != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!updateNotice.mandatory) ClientUpdateRuntime.dismissOptional()
+                },
+                title = { Text("发现新版本 ${updateNotice.version}") },
+                text = {
+                    Text(
+                        updateNotice.notes.ifBlank {
+                            if (updateNotice.mandatory) UPDATE_REQUIRED_MESSAGE else "新版本现已可用。"
+                        },
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(updateNotice.downloadUrl)),
+                                )
+                            }
+                            if (!updateNotice.mandatory) ClientUpdateRuntime.dismissOptional()
+                        },
+                    ) { Text("下载") }
+                },
+                dismissButton = {
+                    if (!updateNotice.mandatory) {
+                        TextButton(onClick = ClientUpdateRuntime::dismissOptional) { Text("稍后") }
                     }
                 },
             )
@@ -919,7 +949,7 @@ internal fun nodeAvailabilityLabel(node: NodeInfo): String {
 }
 
 internal fun showsPremiumLineNote(node: NodeInfo): Boolean =
-    node.accentToken == "gold" && node.usageMultiplierTenths == 22
+    node.accentToken == "gold"
 
 @Composable
 private fun AccountAccessCard(
@@ -1371,9 +1401,9 @@ private fun Pixel10Preview() {
             currentNode = NodeInfo(
                 "my-prem",
                 "Kumpur,Malaysia",
-                "CN2 GIA 高速跨国专线 · 2.2× 用量",
+                "CN2 GIA 高速跨国专线 · 4.3× 用量",
                 "gold",
-                22,
+                43,
                 true,
                 true,
                 true,

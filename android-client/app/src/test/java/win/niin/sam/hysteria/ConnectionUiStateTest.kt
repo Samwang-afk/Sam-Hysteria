@@ -121,6 +121,9 @@ class ConnectionUiStateTest {
             "my-prem",
             selectedNodeConfigId(denied.copy(access = AccessInfo(true))),
         )
+        assertEquals("账号已到期", accountAccessNotice(denied, false))
+        assertEquals(null, accountAccessNotice(denied.copy(access = AccessInfo(true)), false))
+        assertEquals(UPDATE_REQUIRED_MESSAGE, accountAccessNotice(denied.copy(access = AccessInfo(true)), true))
     }
 
     @Test
@@ -195,9 +198,9 @@ class ConnectionUiStateTest {
         val premium = NodeInfo(
             "my-prem",
             "Kumpur,Malaysia",
-            "CN2 GIA 高速跨国专线 · 2.2× 用量",
+            "CN2 GIA 高速跨国专线 · 4.3× 用量",
             "gold",
-            22,
+            43,
             true,
             true,
             true,
@@ -209,9 +212,10 @@ class ConnectionUiStateTest {
         assertEquals("可用", nodeAvailabilityLabel(premium))
         assertEquals("未开放", nodeAvailabilityLabel(closed))
         assertTrue(showsPremiumLineNote(premium))
-        assertFalse(showsPremiumLineNote(premium.copy(usageMultiplierTenths = 10)))
+        assertTrue(showsPremiumLineNote(premium.copy(usageMultiplierTenths = 10)))
+        assertFalse(showsPremiumLineNote(premium.copy(accentToken = "blue")))
         assertTrue(isPremiumLine("my-prem", listOf(premium)))
-        assertFalse(isPremiumLine("my-prem", listOf(premium.copy(usageMultiplierTenths = 10))))
+        assertTrue(isPremiumLine("my-prem", listOf(premium.copy(usageMultiplierTenths = 10))))
         assertTrue(isPremiumLine("my-prem", emptyList()))
         assertFalse(isPremiumLine("hk-prem", emptyList()))
     }
