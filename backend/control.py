@@ -5803,7 +5803,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                             raise ValueError("invalid node selection state")
                         selectable = form["selectable"] == "1"
                         node_selectable_set(
-                            cfg["db"], node_id, selectable, timestamp
+                            cfg["db"], node_id, selectable
                         )
                         message = (
                             "线路已开放给客户端"
@@ -5825,20 +5825,19 @@ def make_handler(cfg, master_key, public, runtime=None):
                         )
                         node_rate_add(
                             cfg["db"], node_id, multiplier, effective_at,
-                            timestamp,
                         )
                         message = "新倍率计划已安排"
                     elif node_operation == "rate-cancel":
                         effective_at = int(form.get("effective_at", ""))
                         node_rate_cancel(
-                            cfg["db"], node_id, effective_at, timestamp
+                            cfg["db"], node_id, effective_at
                         )
                         message = "倍率计划已取消"
                     elif node_operation == "default":
-                        node_set_default(cfg["db"], node_id, timestamp)
+                        node_set_default(cfg["db"], node_id)
                         message = "默认线路已切换"
                     else:
-                        node_disable(cfg["db"], node_id, timestamp)
+                        node_disable(cfg["db"], node_id)
                         message = "节点已停用"
                     admin_state.set_flash(token, "success", message)
                     redirect = "/admin/"
@@ -6836,18 +6835,13 @@ def node_set_default(db_path, node_id, timestamp=None):
             if node["active"]:
                 db.commit()
                 return node["config_version"]
-            version = next_node_config_version(db)
-            db.execute(
-                "UPDATE nodes SET active = 0, config_version = ? WHERE active = 1",
-                (version,),
-            )
+            db.execute("UPDATE nodes SET active = 0 WHERE active = 1")
             if db.execute(
-                "UPDATE nodes SET active = 1, config_version = ? WHERE id = ?",
-                (version, node_id),
+                "UPDATE nodes SET active = 1 WHERE id = ?", (node_id,),
             ).rowcount != 1:
                 raise ValueError("node not found")
             db.commit()
-            return version
+            return node["config_version"]
         except Exception:
             db.rollback()
             raise
@@ -9401,6 +9395,46 @@ def self_test():
             "Content-Type": "application/x-www-form-urlencoded",
             "Origin": "https://example.com:17748",
         }
+        captured_node_action_args = []
+        node_action_functions = {
+            name: globals()[name]
+            for name in (
+                "node_selectable_set", "node_rate_add", "node_rate_cancel",
+                "node_set_default", "node_disable",
+            )
+        }
+
+        def capture_node_action(name):
+            def captured(*arguments):
+                captured_node_action_args.append((name, len(arguments)))
+                raise ValueError("captured node action")
+            return captured
+
+        try:
+            for name in node_action_functions:
+                globals()[name] = capture_node_action(name)
+            future_value = datetime.datetime.fromtimestamp(
+                now_ts() + 600, BEIJING_TZ
+            ).strftime("%Y-%m-%dT%H:%M:%S")
+            for operation, fields in (
+                ("selectable", {"selectable": "1"}),
+                ("rate-add", {"multiplier": "4.3", "effective_at": future_value}),
+                ("rate-cancel", {"effective_at": str(now_ts() + 600)}),
+                ("default", {}),
+                ("disable", {}),
+            ):
+                public_request(
+                    "POST", f"/admin/node/admin-node/{operation}",
+                    urllib.parse.urlencode({"csrf": csrf, **fields}),
+                    action_headers,
+                )
+        finally:
+            globals().update(node_action_functions)
+        assert captured_node_action_args == [
+            ("node_selectable_set", 3), ("node_rate_add", 4),
+            ("node_rate_cancel", 3), ("node_set_default", 2),
+            ("node_disable", 2),
+        ]
         metadata_body = urllib.parse.urlencode({
             "csrf": csrf, "display_name": "Admin Purple",
             "line_description": "Base route", "accent_token": "gold",
@@ -9663,12 +9697,13 @@ def self_test():
                 "SELECT id FROM nodes WHERE active = 1"
             ).fetchone()[0] == "admin-node"
             switch_time = now_ts()
+            versions_before_switch = dict(db.execute(
+                "SELECT id, config_version FROM nodes WHERE enabled = 1"
+            ))
             test_agent = {
                 **admin_node_agent,
                 "checked_at": switch_time,
-                "cache_config_version": db.execute(
-                    "SELECT config_version FROM nodes WHERE id = 'test-node'"
-                ).fetchone()[0],
+                "cache_config_version": versions_before_switch["test-node"],
                 "last_sync_at": switch_time,
                 "last_report_at": switch_time,
             }
@@ -9681,6 +9716,17 @@ def self_test():
                 ),
             )
         node_set_default(db_path, "test-node", switch_time)
+        with closing(db_connect(db_path)) as db:
+            assert dict(db.execute(
+                "SELECT id, config_version FROM nodes WHERE enabled = 1"
+            )) == versions_before_switch
+            switched_node = db.execute(
+                """SELECT id, active, enabled, selectable, config_version,
+                          last_seen_at, health_json
+                     FROM nodes WHERE id = 'test-node'"""
+            ).fetchone()
+            assert switched_node["active"] == 1
+            assert node_availability(switched_node, switch_time, False)["available"]
         public_request(
             "POST", "/admin/node/admin-node/selectable",
             urllib.parse.urlencode({"csrf": csrf, "selectable": "0"}),
