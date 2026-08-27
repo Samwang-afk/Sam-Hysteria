@@ -2670,8 +2670,12 @@ fn profile_candidate(
     Some(candidate)
 }
 
-fn clear_stale_profile_error(update_required: bool, error: &mut String) {
-    if !update_required {
+fn clear_stale_profile_error(
+    previous_access_error: Option<&str>,
+    update_required: bool,
+    error: &mut String,
+) {
+    if !update_required && previous_access_error.is_some_and(|previous| error == previous) {
         error.clear();
     }
 }
@@ -2692,6 +2696,7 @@ fn commit_quiet_profile(app: &AppHandle, expected_session: &Session, response: V
         let Some(current) = runtime.session.as_ref() else {
             return;
         };
+        let previous_access_error = session_error(current).map(str::to_owned);
         let Some(candidate) = profile_candidate(current, expected_session, response) else {
             return;
         };
@@ -2700,7 +2705,11 @@ fn commit_quiet_profile(app: &AppHandle, expected_session: &Session, response: V
         }
         let denied = session_error(&candidate).map(|error| (error.to_owned(), candidate.clone()));
         runtime.session = Some(candidate);
-        clear_stale_profile_error(runtime.update_required, &mut runtime.error);
+        clear_stale_profile_error(
+            previous_access_error.as_deref(),
+            runtime.update_required,
+            &mut runtime.error,
+        );
         denied
     };
     if let Some((error, committed_session)) = denied {
@@ -4339,11 +4348,14 @@ mod tests {
 
     #[test]
     fn successful_profile_refresh_clears_only_stale_errors() {
-        let mut error = "old profile error".to_string();
-        clear_stale_profile_error(false, &mut error);
+        let mut error = "本月流量已用完".to_string();
+        clear_stale_profile_error(Some("本月流量已用完"), false, &mut error);
         assert!(error.is_empty());
+        error = "VPN Core 已退出，请重连".into();
+        clear_stale_profile_error(Some("本月流量已用完"), false, &mut error);
+        assert_eq!(error, "VPN Core 已退出，请重连");
         error = CLIENT_UPDATE_MESSAGE.into();
-        clear_stale_profile_error(true, &mut error);
+        clear_stale_profile_error(Some(CLIENT_UPDATE_MESSAGE), true, &mut error);
         assert_eq!(error, CLIENT_UPDATE_MESSAGE);
     }
 
