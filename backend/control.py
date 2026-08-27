@@ -6092,7 +6092,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
+                "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
                 "base-uri 'none'; form-action 'none'",
             )
             self.end_headers()
@@ -11398,6 +11398,7 @@ def self_test():
                 "GET", "/macos/", host=download_host
             )
             assert status == 200 and headers["cache-control"] == "no-store"
+            assert "img-src data:" in headers["content-security-policy"]
             assert file_sha256(macos_path).encode() in macos_page
             assert MACOS_RELEASE_FILENAME.encode() in macos_page
             assert macos_page.count(b"<svg") == 3
