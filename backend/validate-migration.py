@@ -46,6 +46,10 @@ EXPECTED_NODE_COLUMNS = {
     "key_ref", "probe_credential_hash", "probe_device_id", "last_seen_at",
     "health_status", "health_json", "required_auth_revision",
 }
+EXPECTED_NODE_USAGE_RATE_COLUMNS = {
+    "node_id", "effective_at", "multiplier_tenths", "created_at",
+    "first_applied_at", "cancelled_at",
+}
 EXPECTED_NODE_STATE_TRIGGERS = {
     "nodes_valid_state_insert", "nodes_valid_state_update",
 }
@@ -237,13 +241,26 @@ def activation_state(db):
 def preservation_plan(db, policy_already_applied):
     plan = {}
     for table in user_tables(db):
-        if table == "meta":
+        if table in {"meta", "node_usage_rates"}:
             continue
         columns = table_columns(db, table)
         if not policy_already_applied and table in {"accounts", "activation_codes"}:
             columns = [column for column in columns if column != "quota_bytes"]
         plan[table] = columns
     return plan
+
+
+def node_rate_state(db):
+    if "node_usage_rates" not in user_tables(db):
+        return {}
+    return {
+        (row[0], row[1]): tuple(row[2:])
+        for row in db.execute(
+            """SELECT node_id, effective_at, multiplier_tenths, created_at,
+                      first_applied_at, cancelled_at
+                 FROM node_usage_rates ORDER BY node_id, effective_at"""
+        )
+    }
 
 
 def preserved_digest(db, plan, original_meta):
@@ -318,6 +335,20 @@ def verify_metered_schema(
     require(
         set(table_columns(db, "nodes")) == EXPECTED_NODE_COLUMNS,
         "nodes schema is not current",
+    )
+    require(
+        set(table_columns(db, "node_usage_rates"))
+        == EXPECTED_NODE_USAGE_RATE_COLUMNS,
+        "node usage rate schema is not current",
+    )
+    require(
+        [
+            row[1] for row in sorted(
+                db.execute("PRAGMA table_info(node_usage_rates)"),
+                key=lambda item: item[5] or 99,
+            ) if row[5]
+        ] == ["node_id", "effective_at"],
+        "node usage rate primary key is invalid",
     )
     uid_index = next(
         (
@@ -418,6 +449,42 @@ def verify_metered_schema(
     )
     require(
         not db.execute(
+            """SELECT 1 FROM node_usage_rates
+                 WHERE typeof(effective_at) != 'integer' OR effective_at < 0
+                    OR typeof(multiplier_tenths) != 'integer'
+                    OR multiplier_tenths NOT BETWEEN 1 AND 1000
+                    OR typeof(created_at) != 'integer' OR created_at < 0
+                    OR (first_applied_at IS NOT NULL AND (
+                      typeof(first_applied_at) != 'integer' OR first_applied_at < 0
+                    ))
+                    OR (cancelled_at IS NOT NULL AND (
+                      typeof(cancelled_at) != 'integer' OR cancelled_at < 0
+                    ))
+                    OR (first_applied_at IS NOT NULL AND cancelled_at IS NOT NULL)
+                 LIMIT 1"""
+        ).fetchone(),
+        "node usage rate state is invalid",
+    )
+    require(
+        not db.execute(
+            """SELECT 1 FROM nodes n
+            LEFT JOIN node_usage_rates r
+                   ON r.node_id = n.id
+                  AND r.effective_at = n.usage_multiplier_effective_at
+                WHERE n.usage_multiplier_effective_at IS NOT NULL
+                  AND (
+                    r.node_id IS NULL
+                    OR r.multiplier_tenths != n.usage_multiplier_tenths
+                    OR (n.usage_multiplier_locked_at IS NOT NULL
+                        AND r.first_applied_at IS NOT n.usage_multiplier_locked_at)
+                    OR r.cancelled_at IS NOT NULL
+                  )
+                LIMIT 1"""
+        ).fetchone(),
+        "legacy node usage rate was not seeded exactly",
+    )
+    require(
+        not db.execute(
             """SELECT 1
                  FROM (
                    SELECT n.device_id, n.hour,
@@ -448,6 +515,7 @@ def verify_metered_schema(
         "account_uids": count_rows(db, "accounts"),
         "auth_revision": revision,
         "charged_rows": count_rows(db, "usage_monthly"),
+        "node_rate_rows": count_rows(db, "node_usage_rates"),
         "node_hourly_rows": count_rows(db, "usage_hourly_nodes"),
         "historical_domain_rows": db.execute(
             "SELECT count(*) FROM domain_observations WHERE node_id = ''"
@@ -482,6 +550,22 @@ def validate(source_path):
             admin_existed = validate_admin_meta(original_meta, False)
             policy_existed = "quota_policy_200gb_v1" in original_meta
             plan = preservation_plan(before, policy_existed)
+            before_node_rates = node_rate_state(before)
+            before_legacy_rates = {}
+            if "nodes" in tables and {
+                "usage_multiplier_tenths", "usage_multiplier_effective_at",
+                "usage_multiplier_locked_at",
+            }.issubset(table_columns(before, "nodes")):
+                before_legacy_rates = {
+                    (row[0], row[2]): (row[1], row[3])
+                    for row in before.execute(
+                        """SELECT id, usage_multiplier_tenths,
+                                  usage_multiplier_effective_at,
+                                  usage_multiplier_locked_at
+                             FROM nodes
+                            WHERE usage_multiplier_effective_at IS NOT NULL"""
+                    )
+                }
             before_digest = preserved_digest(before, plan, original_meta)
             counts = {
                 table: count_rows(before, table) if table in tables else 0
@@ -528,6 +612,21 @@ def validate(source_path):
                     "activation code state changed during migration")
             require(usage_totals(after) == before_usage,
                     "usage totals changed during migration")
+            expected_node_rates = dict(before_node_rates)
+            for key, (multiplier, locked_at) in before_legacy_rates.items():
+                existing = expected_node_rates.get(key)
+                if existing is None:
+                    expected_node_rates[key] = (
+                        multiplier, key[1], locked_at, None,
+                    )
+                elif existing[2] is None and locked_at is not None:
+                    expected_node_rates[key] = (
+                        existing[0], existing[1], locked_at, existing[3],
+                    )
+            require(
+                node_rate_state(after) == expected_node_rates,
+                "node usage rate rows changed unexpectedly during migration",
+            )
             if used_code_quota_digest is not None:
                 require(row_digest(
                     after, "activation_codes", ["code_hash", "quota_bytes"],
@@ -668,6 +767,7 @@ def self_test():
             "account_uids": 2,
             "auth_revision": 2,
             "charged_rows": 1,
+            "node_rate_rows": 0,
             "node_hourly_rows": 0,
             "historical_domain_rows": 1,
             "active_selectable": 1,
@@ -700,6 +800,7 @@ def self_test():
             "account_uids": 2,
             "auth_revision": 1,
             "charged_rows": 0,
+            "node_rate_rows": 0,
             "node_hourly_rows": 0,
             "historical_domain_rows": 0,
             "active_selectable": 0,
@@ -707,6 +808,55 @@ def self_test():
             "triggers": ["nodes_valid_state_insert", "nodes_valid_state_update"],
         }
         assert current_result["idempotent"] is True
+        legacy_rate_path = os.path.join(temporary, "legacy-rate.db")
+        with closing(sqlite3.connect(current_path)) as source, closing(
+            sqlite3.connect(legacy_rate_path)
+        ) as target:
+            source.backup(target)
+            target.execute(
+                """INSERT INTO nodes
+                          (id, display_name, server_host, port_start, port_end,
+                           sni, priority, active, enabled, selectable,
+                           line_description, accent_token,
+                           usage_multiplier_tenths,
+                           usage_multiplier_effective_at,
+                           usage_multiplier_locked_at, config_version, key_ref)
+                     VALUES ('legacy-rate', 'Legacy rate', '192.0.2.8', 17729,
+                             17749, 'legacy.example.test', 1, 0, 1, 0, '',
+                             'gold', 22, 100, 150, 1,
+                             '/tmp/legacy-rate.key')"""
+            )
+            target.execute("DROP TABLE node_usage_rates")
+            target.commit()
+        legacy_rate_result = validate(legacy_rate_path)
+        assert legacy_rate_result["metered_schema"]["node_rate_rows"] == 1
+        migrated_rate_path = os.path.join(temporary, "migrated-rate.db")
+        with closing(sqlite3.connect(legacy_rate_path)) as source, closing(
+            sqlite3.connect(migrated_rate_path)
+        ) as target:
+            source.backup(target)
+        control.init_db(migrated_rate_path)
+        with closing(sqlite3.connect(migrated_rate_path)) as db:
+            assert db.execute(
+                """SELECT multiplier_tenths, first_applied_at
+                     FROM node_usage_rates
+                    WHERE node_id = 'legacy-rate' AND effective_at = 100"""
+            ).fetchone() == (22, 150)
+        conflicting_rate_path = os.path.join(temporary, "conflicting-rate.db")
+        with closing(sqlite3.connect(migrated_rate_path)) as source, closing(
+            sqlite3.connect(conflicting_rate_path)
+        ) as target:
+            source.backup(target)
+            target.execute(
+                """UPDATE node_usage_rates SET multiplier_tenths = 23
+                    WHERE node_id = 'legacy-rate' AND effective_at = 100"""
+            )
+            target.commit()
+        try:
+            validate(conflicting_rate_path)
+            raise AssertionError("conflicting legacy rate passed validation")
+        except sqlite3.IntegrityError as error:
+            assert str(error) == "conflicting legacy node usage rate"
         for invalid in (None, "", "0", "01", "-1", "1.0",
                         str(control.MAX_SQLITE_INTEGER + 1)):
             try:

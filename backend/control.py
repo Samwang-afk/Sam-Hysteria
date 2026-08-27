@@ -74,6 +74,7 @@ NODE_MAX_BODY = 1024 * 1024
 NODE_SIGNATURE_WINDOW_SECONDS = 60
 NODE_EVENT_RETENTION_SECONDS = 300
 NODE_HEARTBEAT_FRESH_SECONDS = 45
+NODE_RATE_MIN_NOTICE_SECONDS = 300
 THIRD_PARTY_PORT = 17744
 MAX_SQLITE_INTEGER = (1 << 63) - 1
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -147,6 +148,16 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS nodes_one_active
   ON nodes(active) WHERE active = 1;
+CREATE TABLE IF NOT EXISTS node_usage_rates (
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  effective_at INTEGER NOT NULL CHECK (effective_at >= 0),
+  multiplier_tenths INTEGER NOT NULL
+    CHECK (multiplier_tenths BETWEEN 1 AND 1000),
+  created_at INTEGER NOT NULL,
+  first_applied_at INTEGER,
+  cancelled_at INTEGER,
+  PRIMARY KEY (node_id, effective_at)
+);
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -519,6 +530,54 @@ def execute_schema(db):
             db.execute(statement)
 
 
+def seed_legacy_node_usage_rates(db):
+    for row in db.execute(
+        """SELECT id, usage_multiplier_tenths,
+                  usage_multiplier_effective_at, usage_multiplier_locked_at
+             FROM nodes WHERE usage_multiplier_effective_at IS NOT NULL"""
+    ):
+        existing = db.execute(
+            """SELECT multiplier_tenths, first_applied_at, cancelled_at
+                 FROM node_usage_rates
+                WHERE node_id = ? AND effective_at = ?""",
+            (row["id"], row["usage_multiplier_effective_at"]),
+        ).fetchone()
+        if existing is None:
+            db.execute(
+                """INSERT INTO node_usage_rates
+                          (node_id, effective_at, multiplier_tenths, created_at,
+                           first_applied_at)
+                     VALUES (?, ?, ?, ?, ?)""",
+                (
+                    row["id"], row["usage_multiplier_effective_at"],
+                    row["usage_multiplier_tenths"],
+                    row["usage_multiplier_effective_at"],
+                    row["usage_multiplier_locked_at"],
+                ),
+            )
+        elif (
+            existing["multiplier_tenths"] != row["usage_multiplier_tenths"]
+            or existing["cancelled_at"] is not None
+            or row["usage_multiplier_locked_at"] is not None
+            and existing["first_applied_at"] not in {
+                None, row["usage_multiplier_locked_at"]
+            }
+        ):
+            raise sqlite3.IntegrityError("conflicting legacy node usage rate")
+        elif (
+            row["usage_multiplier_locked_at"] is not None
+            and existing["first_applied_at"] is None
+        ):
+            db.execute(
+                """UPDATE node_usage_rates SET first_applied_at = ?
+                    WHERE node_id = ? AND effective_at = ?""",
+                (
+                    row["usage_multiplier_locked_at"], row["id"],
+                    row["usage_multiplier_effective_at"],
+                ),
+            )
+
+
 def apply_current_schema(db):
     execute_schema(db)
     account_columns = table_columns(db, "accounts")
@@ -584,6 +643,7 @@ def apply_current_schema(db):
     for name, statement in node_additions.items():
         if name not in node_columns:
             db.execute(statement)
+    seed_legacy_node_usage_rates(db)
     db.execute("UPDATE nodes SET selectable = 1 WHERE active = 1")
     for row in db.execute(
         "SELECT id FROM accounts WHERE account_uid IS NULL OR account_uid = ''"
@@ -3672,6 +3732,51 @@ def node_availability(node, timestamp, maintenance):
     }
 
 
+def node_usage_rate(db, node_id, sampled_at, first_applied_at=None):
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or not bounded_int(sampled_at, 0, MAX_SQLITE_INTEGER)
+        or first_applied_at is not None
+        and not bounded_int(first_applied_at, 0, MAX_SQLITE_INTEGER)
+    ):
+        raise ValueError("invalid node usage rate lookup")
+    row = db.execute(
+        """SELECT node_id, effective_at, multiplier_tenths, created_at,
+                  first_applied_at, cancelled_at
+             FROM node_usage_rates
+            WHERE node_id = ? AND effective_at <= ? AND cancelled_at IS NULL
+         ORDER BY effective_at DESC LIMIT 1""",
+        (node_id, sampled_at),
+    ).fetchone()
+    if row is not None and first_applied_at is not None:
+        db.execute(
+            """UPDATE node_usage_rates
+                  SET first_applied_at = COALESCE(first_applied_at, ?)
+                WHERE node_id = ? AND effective_at = ?""",
+            (first_applied_at, node_id, row["effective_at"]),
+        )
+    return row
+
+
+def usage_multiplier_text(multiplier_tenths):
+    if not bounded_int(multiplier_tenths, 1, 1000):
+        raise ValueError("invalid usage multiplier")
+    return f"{multiplier_tenths // 10}.{multiplier_tenths % 10}×"
+
+
+def public_line_description(base_description, multiplier_tenths):
+    if not isinstance(base_description, str):
+        raise ValueError("invalid line description")
+    base_description = re.sub(
+        r"(?:\s*·\s*)?[0-9]{1,3}\.[0-9]× 用量\s*$", "", base_description
+    ).rstrip()
+    if multiplier_tenths == 10:
+        return base_description
+    suffix = f"{usage_multiplier_text(multiplier_tenths)} 用量"
+    return f"{base_description} · {suffix}" if base_description else suffix
+
+
 def v2_node_directory(db_path, token, timestamp=None, client_version=None):
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
@@ -3679,13 +3784,20 @@ def v2_node_directory(db_path, token, timestamp=None, client_version=None):
         try:
             client_session(db, token, timestamp, client_version)
             maintenance = maintenance_enabled(db)
-            rows = list(db.execute(
+            rows = []
+            for row in db.execute(
                 """SELECT id, display_name, line_description, accent_token,
-                          usage_multiplier_tenths, active, enabled, selectable,
-                          config_version, last_seen_at, health_json
+                          active, enabled, selectable, config_version,
+                          last_seen_at, health_json
                      FROM nodes WHERE enabled = 1
                  ORDER BY priority, display_name"""
-            ))
+            ):
+                item = dict(row)
+                rate = node_usage_rate(db, row["id"], timestamp)
+                item["current_multiplier_tenths"] = (
+                    10 if rate is None else rate["multiplier_tenths"]
+                )
+                rows.append(item)
             db.commit()
         except Exception:
             db.rollback()
@@ -3696,9 +3808,11 @@ def v2_node_directory(db_path, token, timestamp=None, client_version=None):
         nodes.append({
             "node_id": row["id"],
             "display_name": row["display_name"],
-            "line_description": row["line_description"],
+            "line_description": public_line_description(
+                row["line_description"], row["current_multiplier_tenths"]
+            ),
             "accent_token": row["accent_token"],
-            "usage_multiplier_tenths": row["usage_multiplier_tenths"],
+            "usage_multiplier_tenths": row["current_multiplier_tenths"],
             "default": bool(row["active"]),
             "selectable": bool(row["selectable"]),
             **availability,
@@ -3862,7 +3976,6 @@ def record_probe_status(db_path, node_id, status, checked_at=None):
 def node_payload(db, node_id, path, data, timestamp, runtime):
     node = db.execute(
         """SELECT config_version, probe_device_id, health_json,
-                  usage_multiplier_tenths, usage_multiplier_effective_at,
                   required_auth_revision
              FROM nodes WHERE id = ? AND enabled = 1""",
         (node_id,),
@@ -3877,22 +3990,11 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
         sampled_at, interval, traffic, online = validate_traffic_event(
             data, timestamp, node["probe_device_id"]
         )
-        effective = (
-            node["usage_multiplier_effective_at"] is not None
-            and sampled_at >= node["usage_multiplier_effective_at"]
-        )
-        multiplier = node["usage_multiplier_tenths"] if effective else 10
+        rate = node_usage_rate(db, node_id, sampled_at, timestamp)
+        multiplier = 10 if rate is None else rate["multiplier_tenths"]
         blocked = _record_stats(
             db, traffic, online, sampled_at, interval, timestamp, multiplier, node_id
         )
-        if effective:
-            db.execute(
-                """UPDATE nodes
-                      SET usage_multiplier_locked_at =
-                            COALESCE(usage_multiplier_locked_at, ?)
-                    WHERE id = ?""",
-                (timestamp, node_id),
-            )
         return 200, {"ok": True, "blocked_device_ids": sorted(blocked)}, None
     if path == "/internal/v1/domains":
         bucket_start, observations = validate_domain_event(
@@ -4318,6 +4420,33 @@ def format_cn_time(timestamp):
     return datetime.datetime.fromtimestamp(timestamp, BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
 
 
+def parse_usage_multiplier(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"(?:0\.[1-9]|[1-9][0-9]?(?:\.[0-9])?|100(?:\.0)?)", value
+    ):
+        raise ValueError("invalid usage multiplier")
+    whole, separator, decimal_part = value.partition(".")
+    multiplier = int(whole) * 10 + (int(decimal_part) if separator else 0)
+    if not bounded_int(multiplier, 1, 1000):
+        raise ValueError("invalid usage multiplier")
+    return multiplier
+
+
+def parse_cn_datetime(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?",
+        value,
+    ):
+        raise ValueError("invalid UTC+8 time")
+    parsed = datetime.datetime.fromisoformat(value)
+    if parsed.tzinfo is not None:
+        raise ValueError("invalid UTC+8 time")
+    timestamp = int(parsed.replace(tzinfo=BEIJING_TZ).timestamp())
+    if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER):
+        raise ValueError("invalid UTC+8 time")
+    return timestamp
+
+
 def account_admin_view(row, period_start, timestamp):
     item = dict(row)
     item["charged_decibytes"] = item.get("charged_decibytes", 0)
@@ -4376,13 +4505,34 @@ def admin_overview(db_path, timestamp=None):
                  FROM usage_hourly WHERE hour >= ?""",
             (hour_start,),
         ).fetchone()
-        node_rows = list(db.execute(
+        node_rows = []
+        for row in db.execute(
             """SELECT id, display_name, line_description, accent_token,
-                      usage_multiplier_tenths, usage_multiplier_effective_at,
                       active, enabled, selectable, config_version, last_seen_at,
-                      health_status, health_json
+                      health_status, health_json, drain_started_at,
+                      required_auth_revision
                  FROM nodes WHERE enabled = 1 ORDER BY priority, display_name"""
-        ))
+        ):
+            item = dict(row)
+            current_rate = node_usage_rate(db, row["id"], timestamp)
+            next_rate = db.execute(
+                """SELECT effective_at, multiplier_tenths, created_at,
+                          first_applied_at, cancelled_at
+                     FROM node_usage_rates
+                    WHERE node_id = ? AND effective_at > ?
+                      AND cancelled_at IS NULL
+                 ORDER BY effective_at LIMIT 1""",
+                (row["id"], timestamp),
+            ).fetchone()
+            item["current_rate"] = (
+                {
+                    "effective_at": None, "multiplier_tenths": 10,
+                    "created_at": None, "first_applied_at": None,
+                }
+                if current_rate is None else dict(current_rate)
+            )
+            item["next_rate"] = None if next_rate is None else dict(next_rate)
+            node_rows.append(item)
     accounts = [account_admin_view(row, period_start, timestamp) for row in rows]
     for item in accounts:
         if item["password_set_at"] is None:
@@ -4399,10 +4549,11 @@ def admin_overview(db_path, timestamp=None):
             agent = {}
         availability = node_availability(row, timestamp, maintenance)
         nodes.append({
-            **dict(row),
+            **row,
             **availability,
             "agent_version": agent.get("agent_version") if isinstance(agent, dict) else None,
             "mode": agent.get("mode") if isinstance(agent, dict) else None,
+            "drain_ready": node_drain_ready(row, timestamp),
         })
     stats_fresh = last_stats >= timestamp - 120
     return {
@@ -4577,8 +4728,8 @@ ADMIN_CSS = """
 @font-face{font-family:Manrope;src:url('/admin/static/manrope-v20-latin.woff2') format('woff2');font-style:normal;font-weight:200 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 :root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#536057;--accent:#164f36;--accent2:#eef4ec;--line:#d7ddd7;--field:#fff;--danger:#9d2929;--good:#17683f}
 @media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent2:#1b261e;--line:#36423a;--field:#182019;--danger:#ff9c9c;--good:#8bd4a5}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Manrope,system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1180px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800;letter-spacing:.02em}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}.account-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:.22em}.account-title>span:first-child{min-width:0;overflow-wrap:anywhere}.account-tag{white-space:nowrap;font-family:Manrope,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--muted);font-weight:650}.title-status{white-space:nowrap;font-size:.34em;color:var(--muted);font-weight:750}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55;cursor:not-allowed}.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:18px;margin-bottom:16px}.section-head h2{margin:0}.search{width:min(280px,100%)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--field) 80%,transparent)}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--field)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.admin-status{font-weight:750}.admin-status.good{color:var(--good)}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px Manrope,system-ui,sans-serif}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.danger-panel{border-color:var(--danger)}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(620px,100%);margin:8vh auto 0}.login form{display:grid;gap:18px;margin-top:24px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
-@media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split{grid-template-columns:1fr}.section-head{align-items:stretch;flex-direction:column}.primary{color:var(--bg)}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Manrope,system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(1180px,100%);margin:auto;padding:38px 20px 64px}.brand{margin:0 0 8px;color:var(--accent);font-size:14px;font-weight:800;letter-spacing:.02em}h1{margin:0;font-size:clamp(32px,6vw,50px);line-height:1.15}.account-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:.22em}.account-title>span:first-child{min-width:0;overflow-wrap:anywhere}.account-tag{white-space:nowrap;font-family:Manrope,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--muted);font-weight:650}.title-status{white-space:nowrap;font-size:.34em;color:var(--muted);font-weight:750}h2{margin:0 0 16px;font-size:24px}h3{margin:28px 0 8px;font-size:18px}p{margin:0 0 14px}.lead{margin-top:13px;color:var(--muted);font-size:18px}.top{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px}.nav form{display:inline}.button,button{display:inline-flex;min-height:42px;align-items:center;justify-content:center;padding:0 15px;border:1px solid var(--accent);border-radius:7px;background:transparent;color:var(--accent);font:inherit;font-weight:750;text-decoration:none;cursor:pointer}.primary{background:var(--accent);color:var(--bg)}button:disabled{opacity:.55;cursor:not-allowed}.button:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:3px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:18px;margin-bottom:16px}.section-head h2{margin:0}.search{width:min(280px,100%)}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.metric{padding:18px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--field) 80%,transparent)}.metric strong{display:block;font-size:24px;line-height:1.25}.metric span,.hint{color:var(--muted);font-size:14px}.flash{margin-top:24px;padding:13px 15px;border-left:3px solid var(--good);background:var(--accent2);overflow-wrap:anywhere}.flash.error{border-color:var(--danger);color:var(--danger)}form.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;align-items:end;gap:12px}label{display:grid;gap:6px;font-weight:700}input,select{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--field)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}tr:last-child td{border-bottom:0}th{color:var(--muted);font-size:13px}.admin-status{font-weight:750}.admin-status.good{color:var(--good)}.node-controls{display:grid;grid-template-columns:minmax(180px,1fr) minmax(240px,2fr) minmax(150px,1fr) auto;align-items:end;gap:8px}.node-actions{display:flex;flex-wrap:wrap;gap:8px}.node-rate{display:grid;grid-template-columns:150px minmax(210px,1fr) auto;align-items:end;gap:8px;margin-top:10px}a{color:var(--accent)}code{padding:2px 5px;border-radius:4px;background:var(--accent2);font:14px Manrope,system-ui,sans-serif}.split{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{padding:18px;border:1px solid var(--line);border-radius:9px}.panel form{display:grid;gap:12px}.danger-panel{border-color:var(--danger)}.notice{padding:14px 16px;border-left:3px solid var(--accent);background:var(--accent2)}.login{width:min(620px,100%);margin:8vh auto 0}.login form{display:grid;gap:18px;margin-top:24px}.danger{border-color:var(--danger);color:var(--danger)}.empty{padding:24px;color:var(--muted)}footer{margin-top:38px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+@media(max-width:760px){main{padding-top:28px}.top{display:block}.nav{justify-content:flex-start;margin-top:20px}.metrics{grid-template-columns:1fr 1fr}form.grid,.split,.node-controls,.node-rate{grid-template-columns:1fr}.section-head{align-items:stretch;flex-direction:column}.primary{color:var(--bg)}}
 @media(max-width:430px){.metrics{grid-template-columns:1fr}.button,button{min-height:46px}}
 """
 
@@ -4677,34 +4828,72 @@ def admin_overview_page(data, csrf, flash=None):
             else reason_labels.get(node["unavailable_reason"], "不可用")
         )
         status_class = "admin-status good" if node["available"] else "admin-status"
-        rate = (
-            f"{node['usage_multiplier_tenths'] // 10}."
-            f"{node['usage_multiplier_tenths'] % 10}×"
-        )
+        current = node["current_rate"]
+        rate = usage_multiplier_text(current["multiplier_tenths"])
         effective = (
-            "未设置" if node["usage_multiplier_effective_at"] is None
-            else format_cn_time(node["usage_multiplier_effective_at"])
+            "默认 1.0×" if current["effective_at"] is None
+            else f"{format_cn_time(current['effective_at'])} / "
+                 f"{'未应用' if current['first_applied_at'] is None else '已应用 ' + format_cn_time(current['first_applied_at'])}"
+        )
+        pending = node["next_rate"]
+        pending_text = (
+            "无待生效计划" if pending is None
+            else f"下一档 {usage_multiplier_text(pending['multiplier_tenths'])} / "
+                 f"{format_cn_time(pending['effective_at'])}"
         )
         node_id = urllib.parse.quote(node["id"], safe="")
         target = 0 if node["selectable"] else 1
         button = "关闭" if node["selectable"] else "开放"
+        selected = {
+            token: " selected" if node["accent_token"] == token else ""
+            for token in ("gold", "blue", "orange")
+        }
+        disabled = "" if node["drain_ready"] else " disabled"
+        cancel = ""
+        if pending is not None:
+            cancel = (
+                f"<form action=\"/admin/node/{node_id}/rate-cancel\" method=\"post\">"
+                f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+                f"<input type=\"hidden\" name=\"effective_at\" value=\"{pending['effective_at']}\">"
+                f"<button type=\"submit\"{disabled}>取消倍率计划</button></form>"
+            )
         node_rows.append(
             f"<tr><td><strong>{html.escape(node['display_name'])}</strong><br>"
             f"<span class=\"hint\">{html.escape(node['line_description'] or '—')}</span></td>"
-            f"<td>{html.escape(node['accent_token'])}</td><td>{rate}</td><td>{effective}</td>"
+            f"<td>{'紫色（兼容）' if node['accent_token'] == 'gold' else html.escape(node['accent_token'])}</td>"
+            f"<td>{rate}<br><span class=\"hint\">{effective}<br>{pending_text}</span></td>"
             f"<td class=\"{status_class}\">{availability}<br><span class=\"hint\">{status}</span></td>"
-            f"<td>{'主节点' if node['active'] else '备用'} / {html.escape(node['mode'] or '—')}</td>"
+            f"<td>{'主节点' if node['active'] else '备用'} / {html.escape(node['mode'] or '—')}<br>"
+            f"<span class=\"hint\">{'已排空' if node['drain_ready'] else '未排空'}</span></td>"
             f"<td>{html.escape(node['agent_version'] or '—')} / v{node['config_version']}<br>"
             f"<span class=\"hint\">{format_cn_time(node['last_seen_at']) if node['last_seen_at'] else '从未'}</span></td>"
-            f"<td><form action=\"/admin/node/{node_id}/selectable\" method=\"post\">"
+            f"<td><div class=\"node-actions\"><form action=\"/admin/node/{node_id}/selectable\" method=\"post\">"
             f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
             f"<input type=\"hidden\" name=\"selectable\" value=\"{target}\">"
-            f"<button type=\"submit\">{button}</button></form></td></tr>"
+            f"<button type=\"submit\">{button}</button></form>"
+            f"<form action=\"/admin/node/{node_id}/default\" method=\"post\">"
+            f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+            f"<button type=\"submit\"{' disabled' if node['active'] or not node['available'] else ''}>设为默认</button></form>"
+            f"<form action=\"/admin/node/{node_id}/disable\" method=\"post\">"
+            f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+            f"<button class=\"danger\" type=\"submit\"{disabled}>停用节点</button></form>{cancel}</div></td></tr>"
+            f"<tr><td colspan=\"7\"><form class=\"node-controls\" action=\"/admin/node/{node_id}/metadata\" method=\"post\">"
+            f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+            f"<label>显示名称<input name=\"display_name\" required maxlength=\"64\" value=\"{html.escape(node['display_name'], quote=True)}\"></label>"
+            f"<label>线路说明（不含倍率）<input name=\"line_description\" maxlength=\"128\" value=\"{html.escape(node['line_description'], quote=True)}\"></label>"
+            f"<label>主题<select name=\"accent_token\"><option value=\"gold\"{selected['gold']}>紫色（兼容）</option>"
+            f"<option value=\"blue\"{selected['blue']}>蓝色</option><option value=\"orange\"{selected['orange']}>橙色</option></select></label>"
+            f"<button type=\"submit\">保存线路说明</button></form>"
+            f"<form class=\"node-rate\" action=\"/admin/node/{node_id}/rate-add\" method=\"post\">"
+            f"<input type=\"hidden\" name=\"csrf\" value=\"{csrf_value}\">"
+            f"<label>新倍率<input name=\"multiplier\" type=\"number\" min=\"0.1\" max=\"100\" step=\"0.1\" value=\"{current['multiplier_tenths'] / 10:.1f}\" required></label>"
+            f"<label>生效时间（UTC+8）<input name=\"effective_at\" type=\"datetime-local\" required></label>"
+            f"<button type=\"submit\"{disabled}>安排倍率</button></form></td></tr>"
         )
     if not node_rows:
-        node_rows.append('<tr><td colspan="8" class="empty">尚未登记节点</td></tr>')
+        node_rows.append('<tr><td colspan="7" class="empty">尚未登记节点</td></tr>')
     content = f"""
-<section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>线路</th><th>色彩</th><th>计费倍率</th><th>生效时间</th><th>客户端可选</th><th>角色 / 模式</th><th>Agent / 配置</th><th>操作</th></tr></thead>
+<section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>线路</th><th>色彩</th><th>计费倍率</th><th>客户端可选</th><th>角色 / 模式</th><th>Agent / 配置</th><th>操作</th></tr></thead>
 <tbody>{''.join(node_rows)}</tbody></table></div></section>
 <section><h2>服务概况</h2><div class="metrics">
 <div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
@@ -5481,7 +5670,8 @@ def make_handler(cfg, master_key, public, runtime=None):
                 r"/admin/device/([A-Za-z0-9_-]{16,128})/revoke", target.path
             )
             node_action = re.fullmatch(
-                r"/admin/node/([a-z0-9][a-z0-9_-]{0,63})/selectable",
+                r"/admin/node/([a-z0-9][a-z0-9_-]{0,63})/"
+                r"(selectable|metadata|rate-add|rate-cancel|default|disable)",
                 target.path,
             )
             if (
@@ -5607,18 +5797,52 @@ def make_handler(cfg, master_key, public, runtime=None):
                     action_target = account_id
                 elif node_action:
                     node_id = node_action.group(1)
-                    if form.get("selectable") not in {"0", "1"}:
-                        raise ValueError("invalid node selection state")
-                    selectable = form["selectable"] == "1"
-                    node_selectable_set(
-                        cfg["db"], node_id, selectable, timestamp
-                    )
-                    admin_state.set_flash(
-                        token, "success",
-                        "线路已开放给客户端" if selectable else "线路已停止新选择",
-                    )
+                    node_operation = node_action.group(2)
+                    if node_operation == "selectable":
+                        if form.get("selectable") not in {"0", "1"}:
+                            raise ValueError("invalid node selection state")
+                        selectable = form["selectable"] == "1"
+                        node_selectable_set(
+                            cfg["db"], node_id, selectable, timestamp
+                        )
+                        message = (
+                            "线路已开放给客户端"
+                            if selectable else "线路已停止新选择"
+                        )
+                    elif node_operation == "metadata":
+                        node_metadata_set(
+                            cfg["db"], node_id, form.get("display_name", ""),
+                            form.get("line_description", ""),
+                            form.get("accent_token", ""),
+                        )
+                        message = "线路说明已更新"
+                    elif node_operation == "rate-add":
+                        multiplier = parse_usage_multiplier(
+                            form.get("multiplier", "")
+                        )
+                        effective_at = parse_cn_datetime(
+                            form.get("effective_at", "")
+                        )
+                        node_rate_add(
+                            cfg["db"], node_id, multiplier, effective_at,
+                            timestamp,
+                        )
+                        message = "新倍率计划已安排"
+                    elif node_operation == "rate-cancel":
+                        effective_at = int(form.get("effective_at", ""))
+                        node_rate_cancel(
+                            cfg["db"], node_id, effective_at, timestamp
+                        )
+                        message = "倍率计划已取消"
+                    elif node_operation == "default":
+                        node_set_default(cfg["db"], node_id, timestamp)
+                        message = "默认线路已切换"
+                    else:
+                        node_disable(cfg["db"], node_id, timestamp)
+                        message = "节点已停用"
+                    admin_state.set_flash(token, "success", message)
                     redirect = "/admin/"
-                    action_name = "node-selectable"
+                    action_name = f"node-{node_operation}"
                     action_target = node_id
                 else:
                     device_id = urllib.parse.unquote(device_action.group(1))
@@ -6381,7 +6605,6 @@ def validate_node_config(
 
 def node_metadata_set(
     db_path, node_id, display_name, line_description, accent_token,
-    usage_multiplier_tenths, usage_multiplier_effective_at,
 ):
     if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
         raise ValueError("invalid node id")
@@ -6392,6 +6615,7 @@ def node_metadata_set(
         or not isinstance(line_description, str)
         or len(line_description) > 128
         or line_description != "" and not line_description.isprintable()
+        or "× 用量" in line_description
     ):
         raise ValueError("invalid node metadata")
     if (
@@ -6399,41 +6623,122 @@ def node_metadata_set(
         or accent_token not in {"gold", "blue", "orange"}
     ):
         raise ValueError("invalid node accent")
-    if not bounded_int(usage_multiplier_tenths, 1, 1000) or not bounded_int(
-        usage_multiplier_effective_at, 0, MAX_SQLITE_INTEGER
-    ):
-        raise ValueError("invalid node usage multiplier")
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
             row = db.execute(
-                """SELECT usage_multiplier_tenths,
-                          usage_multiplier_effective_at,
-                          usage_multiplier_locked_at
-                     FROM nodes WHERE id = ?""",
+                "SELECT 1 FROM nodes WHERE id = ?",
                 (node_id,),
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
-            if row["usage_multiplier_locked_at"] is not None and (
-                row["usage_multiplier_tenths"] != usage_multiplier_tenths
-                or row["usage_multiplier_effective_at"]
-                != usage_multiplier_effective_at
-            ):
-                raise ValueError("node usage multiplier is locked")
             db.execute(
                 """UPDATE nodes
-                      SET display_name = ?, line_description = ?, accent_token = ?,
-                          usage_multiplier_tenths = ?,
-                          usage_multiplier_effective_at = ?
+                      SET display_name = ?, line_description = ?, accent_token = ?
                     WHERE id = ?""",
-                (
-                    display_name, line_description, accent_token,
-                    usage_multiplier_tenths, usage_multiplier_effective_at,
-                    node_id,
-                ),
+                (display_name, line_description, accent_token, node_id),
             )
             db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_rate_add(
+    db_path, node_id, multiplier_tenths, effective_at, timestamp=None,
+):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or not bounded_int(multiplier_tenths, 1, 1000)
+        or not bounded_int(effective_at, 0, MAX_SQLITE_INTEGER)
+        or not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER)
+        or effective_at < timestamp + NODE_RATE_MIN_NOTICE_SECONDS
+    ):
+        raise ValueError("invalid node usage rate")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            node = db.execute(
+                """SELECT active, enabled, selectable, drain_started_at,
+                          last_seen_at, health_json
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not node or not node["enabled"]:
+                raise ValueError("node not found or disabled")
+            if not node_drain_ready(node, timestamp):
+                raise ValueError("node must be inactive, closed, and drained")
+            latest = db.execute(
+                "SELECT MAX(effective_at) FROM node_usage_rates WHERE node_id = ?",
+                (node_id,),
+            ).fetchone()[0]
+            if latest is not None and effective_at <= latest:
+                raise ValueError("new rate must follow the existing schedule")
+            if db.execute(
+                """SELECT 1 FROM node_usage_rates
+                    WHERE node_id = ? AND effective_at > ?
+                      AND cancelled_at IS NULL LIMIT 1""",
+                (node_id, timestamp),
+            ).fetchone():
+                raise ValueError("node already has a future rate")
+            db.execute(
+                """INSERT INTO node_usage_rates
+                          (node_id, effective_at, multiplier_tenths, created_at)
+                     VALUES (?, ?, ?, ?)""",
+                (node_id, effective_at, multiplier_tenths, timestamp),
+            )
+            db.commit()
+            return effective_at
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_rate_cancel(db_path, node_id, effective_at, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or not bounded_int(effective_at, 0, MAX_SQLITE_INTEGER)
+        or not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER)
+        or effective_at < timestamp + NODE_RATE_MIN_NOTICE_SECONDS
+    ):
+        raise ValueError("invalid node usage rate cancellation")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            node = db.execute(
+                """SELECT active, enabled, selectable, drain_started_at,
+                          last_seen_at, health_json
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not node or not node["enabled"] or not node_drain_ready(
+                node, timestamp
+            ):
+                raise ValueError("node must be inactive, closed, and drained")
+            rate = db.execute(
+                """SELECT first_applied_at, cancelled_at
+                     FROM node_usage_rates
+                    WHERE node_id = ? AND effective_at = ?""",
+                (node_id, effective_at),
+            ).fetchone()
+            if (
+                not rate
+                or rate["first_applied_at"] is not None
+                or rate["cancelled_at"] is not None
+            ):
+                raise ValueError("node usage rate cannot be cancelled")
+            db.execute(
+                """UPDATE node_usage_rates SET cancelled_at = ?
+                    WHERE node_id = ? AND effective_at = ?
+                      AND first_applied_at IS NULL AND cancelled_at IS NULL""",
+                (timestamp, node_id, effective_at),
+            )
+            db.commit()
+            return effective_at
         except Exception:
             db.rollback()
             raise
@@ -6463,6 +6768,18 @@ def node_selectable_set(db_path, node_id, selectable, timestamp=None):
             if selectable:
                 if row["required_auth_revision"] is not None:
                     raise ValueError("node auth snapshot is not confirmed")
+                pending_rate = db.execute(
+                    """SELECT 1 FROM node_usage_rates
+                        WHERE node_id = ? AND cancelled_at IS NULL
+                          AND effective_at > ? LIMIT 1""",
+                    (node_id, timestamp),
+                ).fetchone()
+                current_rate = node_usage_rate(db, node_id, timestamp)
+                if pending_rate or (
+                    current_rate is not None
+                    and current_rate["first_applied_at"] is None
+                ):
+                    raise ValueError("node usage rate is not applied")
                 candidate = dict(row)
                 candidate["selectable"] = 1
                 availability = node_availability(
@@ -6488,6 +6805,49 @@ def node_selectable_set(db_path, node_id, selectable, timestamp=None):
                 )
             db.commit()
             return selectable
+        except Exception:
+            db.rollback()
+            raise
+
+
+def node_set_default(db_path, node_id, timestamp=None):
+    timestamp = now_ts() if timestamp is None else timestamp
+    if (
+        not isinstance(node_id, str)
+        or not NODE_ID_RE.fullmatch(node_id)
+        or not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER)
+    ):
+        raise ValueError("invalid default node")
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            node = db.execute(
+                """SELECT id, active, enabled, selectable, config_version,
+                          last_seen_at, health_json, required_auth_revision
+                     FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not node or node["required_auth_revision"] is not None:
+                raise ValueError("node is not ready")
+            if not node_availability(
+                node, timestamp, maintenance_enabled(db)
+            )["available"]:
+                raise ValueError("node is unavailable")
+            if node["active"]:
+                db.commit()
+                return node["config_version"]
+            version = next_node_config_version(db)
+            db.execute(
+                "UPDATE nodes SET active = 0, config_version = ? WHERE active = 1",
+                (version,),
+            )
+            if db.execute(
+                "UPDATE nodes SET active = 1, config_version = ? WHERE id = ?",
+                (version, node_id),
+            ).rowcount != 1:
+                raise ValueError("node not found")
+            db.commit()
+            return version
         except Exception:
             db.rollback()
             raise
@@ -6661,9 +7021,12 @@ def node_config_set(
             raise
 
 
-def node_disable(db_path, node_id):
+def node_disable(db_path, node_id, timestamp=None):
     if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
         raise ValueError("invalid node id")
+    timestamp = now_ts() if timestamp is None else timestamp
+    if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER):
+        raise ValueError("invalid timestamp")
     with closing(db_connect(db_path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -6676,7 +7039,7 @@ def node_disable(db_path, node_id):
             ).fetchone()
             if not row:
                 raise ValueError("node not found")
-            if not node_drain_ready(row):
+            if not node_drain_ready(row, timestamp):
                 raise ValueError("node must be inactive, closed, and drained")
             version = next_node_config_version(db)
             db.execute(
@@ -6851,7 +7214,7 @@ def self_test():
             ).fetchone()) == (3, 4, 5)
             assert {
                 "account_sessions", "migration_codes", "nodes", "node_events",
-                "legacy_stats_baseline",
+                "legacy_stats_baseline", "node_usage_rates",
             }.issubset({
                 row["name"] for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
@@ -7009,6 +7372,72 @@ def self_test():
             except sqlite3.IntegrityError:
                 pass
             assert not db.execute("PRAGMA foreign_key_check").fetchone()
+
+        legacy_rate_path = os.path.join(tmp, "legacy-rate.db")
+        with closing(db_connect(partial_path)) as source, closing(
+            db_connect(legacy_rate_path)
+        ) as target:
+            source.backup(target)
+            target.execute("DROP TABLE node_usage_rates")
+            target.execute(
+                """UPDATE nodes
+                      SET usage_multiplier_tenths = 22,
+                          usage_multiplier_effective_at = 100,
+                          usage_multiplier_locked_at = 150
+                    WHERE id = 'partial-active'"""
+            )
+            target.execute(
+                """UPDATE nodes
+                      SET usage_multiplier_tenths = 43,
+                          usage_multiplier_effective_at = 200,
+                          usage_multiplier_locked_at = NULL
+                    WHERE id = 'partial-standby'"""
+            )
+        conflicting_rate_path = os.path.join(tmp, "conflicting-rate.db")
+        with closing(db_connect(legacy_rate_path)) as source, closing(
+            db_connect(conflicting_rate_path)
+        ) as target:
+            source.backup(target)
+            target.execute(
+                """CREATE TABLE node_usage_rates (
+                     node_id TEXT NOT NULL REFERENCES nodes(id),
+                     effective_at INTEGER NOT NULL CHECK (effective_at >= 0),
+                     multiplier_tenths INTEGER NOT NULL
+                       CHECK (multiplier_tenths BETWEEN 1 AND 1000),
+                     created_at INTEGER NOT NULL,
+                     first_applied_at INTEGER,
+                     cancelled_at INTEGER,
+                     PRIMARY KEY (node_id, effective_at))"""
+            )
+            target.execute(
+                "INSERT INTO node_usage_rates VALUES "
+                "('partial-active', 100, 23, 100, 150, NULL)"
+            )
+        try:
+            migrate_db(conflicting_rate_path)
+            raise AssertionError("conflicting legacy node rate was migrated")
+        except sqlite3.IntegrityError as error:
+            assert str(error) == "conflicting legacy node usage rate"
+        migrate_db(legacy_rate_path)
+        with closing(db_connect(legacy_rate_path)) as db:
+            assert [tuple(row) for row in db.execute(
+                """SELECT node_id, effective_at, multiplier_tenths,
+                          created_at, first_applied_at, cancelled_at
+                     FROM node_usage_rates ORDER BY node_id"""
+            )] == [
+                ("partial-active", 100, 22, 100, 150, None),
+                ("partial-standby", 200, 43, 200, None, None),
+            ]
+            db.execute(
+                """UPDATE node_usage_rates SET first_applied_at = 250
+                    WHERE node_id = 'partial-standby' AND effective_at = 200"""
+            )
+        migrate_db(legacy_rate_path)
+        with closing(db_connect(legacy_rate_path)) as db:
+            assert db.execute(
+                """SELECT first_applied_at FROM node_usage_rates
+                    WHERE node_id = 'partial-standby' AND effective_at = 200"""
+            ).fetchone()[0] == 250
         try:
             migrate_db(corrupt_modern_path)
             raise AssertionError("corrupt modern database was accepted")
@@ -8792,12 +9221,11 @@ def self_test():
             db.execute(
                 """INSERT INTO nodes
                        (id, display_name, line_description, accent_token,
-                        usage_multiplier_tenths, usage_multiplier_effective_at,
                         server_host, port_start, port_end, sni, priority,
                         active, enabled, selectable, config_version, key_ref)
                      VALUES ('admin-node', 'Admin test line', 'Ready for clients',
-                             'blue', 10, 0, 'admin-node.example.test', 17729,
-                             17749, 'admin-node.example.test', 50, 0, 1, 0, 4,
+                             'blue', 'admin-node.example.test', 17729, 17749,
+                             'admin-node.example.test', 50, 0, 1, 0, 4,
                              '/run/admin-node.key')"""
             )
         try:
@@ -8964,6 +9392,8 @@ def self_test():
         assert all(value in overview_text for value in (
             "Admin test line", "Ready for clients", "1.0×",
             "/admin/node/admin-node/selectable", "客户端可选",
+            "/admin/node/admin-node/metadata", "datetime-local",
+            "紫色（兼容）",
         ))
         csrf = re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"', overview_text).group(1)
         action_headers = {
@@ -8971,6 +9401,50 @@ def self_test():
             "Content-Type": "application/x-www-form-urlencoded",
             "Origin": "https://example.com:17748",
         }
+        metadata_body = urllib.parse.urlencode({
+            "csrf": csrf, "display_name": "Admin Purple",
+            "line_description": "Base route", "accent_token": "gold",
+        })
+        status, headers, _ = public_request(
+            "POST", "/admin/node/admin-node/metadata", metadata_body,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert status == 303 and headers["Location"] == "/admin/login"
+        assert public_request(
+            "POST", "/admin/node/admin-node/metadata", metadata_body,
+            {**action_headers, "Origin": "https://wrong.example"},
+        )[0] == 403
+        assert public_request(
+            "POST", "/admin/node/admin-node/metadata",
+            urllib.parse.urlencode({
+                "csrf": "wrong", "display_name": "Changed",
+                "line_description": "Changed", "accent_token": "blue",
+            }),
+            action_headers,
+        )[0] == 403
+        status, headers, _ = public_request(
+            "POST", "/admin/node/admin-node/metadata", metadata_body,
+            action_headers,
+        )
+        assert status == 303 and headers["Location"] == "/admin/"
+        with closing(db_connect(db_path)) as db:
+            assert tuple(db.execute(
+                """SELECT display_name, line_description, accent_token
+                     FROM nodes WHERE id = 'admin-node'"""
+            ).fetchone()) == ("Admin Purple", "Base route", "gold")
+        public_request(
+            "POST", "/admin/node/admin-node/metadata",
+            urllib.parse.urlencode({
+                "csrf": csrf, "display_name": "Bad metadata",
+                "line_description": "Base route · 4.3× 用量",
+                "accent_token": "gold",
+            }),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT line_description FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == "Base route"
         status, headers, _ = public_request(
             "POST",
             "/admin/node/admin-node/selectable",
@@ -8995,6 +9469,99 @@ def self_test():
                 "SELECT drain_started_at FROM nodes WHERE id = 'admin-node'"
             ).fetchone()[0]
             assert drain_started_at is not None
+            drained_agent = {
+                **admin_node_agent,
+                "checked_at": drain_started_at,
+                "last_sync_at": drain_started_at,
+                "last_report_at": drain_started_at,
+                "drain": {
+                    "ordinary_online_devices": 0,
+                    "ordinary_online_zero_since": drain_started_at,
+                    "pending_events": 0,
+                    "last_traffic_sample_acked_at": drain_started_at,
+                },
+            }
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE id = 'admin-node'""",
+                (
+                    drain_started_at,
+                    json.dumps({"agent": drained_agent}, separators=(",", ":")),
+                ),
+            )
+        invalid_rate_time = datetime.datetime.fromtimestamp(
+            now_ts() + 120, BEIJING_TZ
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        public_request(
+            "POST", "/admin/node/admin-node/rate-add",
+            urllib.parse.urlencode({
+                "csrf": csrf, "multiplier": "4.3",
+                "effective_at": invalid_rate_time,
+            }),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute(
+                "SELECT 1 FROM node_usage_rates WHERE node_id = 'admin-node'"
+            ).fetchone()
+        planned_at = now_ts() + 600
+        planned_value = datetime.datetime.fromtimestamp(
+            planned_at, BEIJING_TZ
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        status, _, _ = public_request(
+            "POST", "/admin/node/admin-node/rate-add",
+            urllib.parse.urlencode({
+                "csrf": csrf, "multiplier": "4.3",
+                "effective_at": planned_value,
+            }),
+            action_headers,
+        )
+        assert status == 303
+        with closing(db_connect(db_path)) as db:
+            scheduled = db.execute(
+                """SELECT effective_at, multiplier_tenths, first_applied_at,
+                          cancelled_at FROM node_usage_rates
+                     WHERE node_id = 'admin-node'"""
+            ).fetchone()
+            assert tuple(scheduled) == (planned_at, 43, None, None)
+        public_request(
+            "POST", "/admin/node/admin-node/rate-add",
+            urllib.parse.urlencode({
+                "csrf": csrf, "multiplier": "5.0",
+                "effective_at": datetime.datetime.fromtimestamp(
+                    planned_at + 60, BEIJING_TZ
+                ).strftime("%Y-%m-%dT%H:%M:%S"),
+            }),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                """SELECT COUNT(*) FROM node_usage_rates
+                    WHERE node_id = 'admin-node' AND cancelled_at IS NULL"""
+            ).fetchone()[0] == 1
+        public_request(
+            "POST", "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "1"}),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT selectable FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 0
+        status, _, _ = public_request(
+            "POST", "/admin/node/admin-node/rate-cancel",
+            urllib.parse.urlencode({
+                "csrf": csrf, "effective_at": str(planned_at),
+            }),
+            action_headers,
+        )
+        assert status == 303
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                """SELECT cancelled_at FROM node_usage_rates
+                    WHERE node_id = 'admin-node' AND effective_at = ?""",
+                (planned_at,),
+            ).fetchone()[0] is not None
         node_selectable_set(
             db_path, "admin-node", False, drain_started_at + 10
         )
@@ -9013,6 +9580,147 @@ def self_test():
             assert db.execute(
                 "SELECT selectable FROM nodes WHERE id = 'test-node'"
             ).fetchone()[0] == 1
+            db.execute(
+                "UPDATE nodes SET required_auth_revision = 1 "
+                "WHERE id = 'admin-node'"
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "1"}),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT selectable FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 0
+            db.execute(
+                "UPDATE nodes SET required_auth_revision = NULL, last_seen_at = 0 "
+                "WHERE id = 'admin-node'"
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "1"}),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT selectable FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 0
+            refreshed_at = now_ts()
+            refreshed_agent = {
+                **admin_node_agent,
+                "checked_at": refreshed_at,
+                "last_sync_at": refreshed_at,
+                "last_report_at": refreshed_at,
+            }
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE id = 'admin-node'""",
+                (
+                    refreshed_at,
+                    json.dumps({"agent": refreshed_agent}, separators=(",", ":")),
+                ),
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "1"}),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT selectable FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 1
+            db.execute(
+                "UPDATE nodes SET last_seen_at = 0 WHERE id = 'admin-node'"
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/default",
+            urllib.parse.urlencode({"csrf": csrf}), action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT id FROM nodes WHERE active = 1"
+            ).fetchone()[0] == "test-node"
+            db.execute(
+                "UPDATE nodes SET last_seen_at = ? WHERE id = 'admin-node'",
+                (refreshed_at,),
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/disable",
+            urllib.parse.urlencode({"csrf": csrf}), action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT enabled FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 1
+        status, _, _ = public_request(
+            "POST", "/admin/node/admin-node/default",
+            urllib.parse.urlencode({"csrf": csrf}), action_headers,
+        )
+        assert status == 303
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT id FROM nodes WHERE active = 1"
+            ).fetchone()[0] == "admin-node"
+            switch_time = now_ts()
+            test_agent = {
+                **admin_node_agent,
+                "checked_at": switch_time,
+                "cache_config_version": db.execute(
+                    "SELECT config_version FROM nodes WHERE id = 'test-node'"
+                ).fetchone()[0],
+                "last_sync_at": switch_time,
+                "last_report_at": switch_time,
+            }
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE id = 'test-node'""",
+                (
+                    switch_time,
+                    json.dumps({"agent": test_agent}, separators=(",", ":")),
+                ),
+            )
+        node_set_default(db_path, "test-node", switch_time)
+        public_request(
+            "POST", "/admin/node/admin-node/selectable",
+            urllib.parse.urlencode({"csrf": csrf, "selectable": "0"}),
+            action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            final_drain_start = db.execute(
+                "SELECT drain_started_at FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0]
+            final_agent = {
+                **refreshed_agent,
+                "checked_at": final_drain_start,
+                "last_sync_at": final_drain_start,
+                "last_report_at": final_drain_start,
+                "drain": {
+                    "ordinary_online_devices": 0,
+                    "ordinary_online_zero_since": final_drain_start,
+                    "pending_events": 0,
+                    "last_traffic_sample_acked_at": final_drain_start,
+                },
+            }
+            db.execute(
+                """UPDATE nodes SET last_seen_at = ?, health_json = ?
+                     WHERE id = 'admin-node'""",
+                (
+                    final_drain_start,
+                    json.dumps({"agent": final_agent}, separators=(",", ":")),
+                ),
+            )
+        public_request(
+            "POST", "/admin/node/admin-node/disable",
+            urllib.parse.urlencode({"csrf": csrf}), action_headers,
+        )
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT enabled FROM nodes WHERE id = 'admin-node'"
+            ).fetchone()[0] == 0
+            db.execute(
+                "UPDATE nodes SET config_version = 3 WHERE id = 'test-node'"
+            )
         status, _, account_page = public_request(
             "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
         )
@@ -10021,22 +10729,88 @@ def self_test():
                      WHERE id = 'node-a'""",
                 (drain_time, ready_node["health_json"]),
             )
+        for invalid_effective in (drain_time + 299, drain_time + 300):
+            try:
+                node_rate_add(
+                    central_path,
+                    "node-b" if invalid_effective == drain_time + 300 else "node-a",
+                    43, invalid_effective, drain_time,
+                )
+                raise AssertionError("unsafe node rate was scheduled")
+            except ValueError:
+                pass
+        first_future_rate = drain_time + 300
+        assert node_rate_add(
+            central_path, "node-a", 43, first_future_rate, drain_time
+        ) == first_future_rate
+        try:
+            node_rate_add(
+                central_path, "node-a", 44, first_future_rate + 1, drain_time
+            )
+            raise AssertionError("second future node rate was scheduled")
+        except ValueError:
+            pass
+        assert node_rate_cancel(
+            central_path, "node-a", first_future_rate, drain_time
+        ) == first_future_rate
+        try:
+            node_rate_cancel(
+                central_path, "node-a", first_future_rate, drain_time
+            )
+            raise AssertionError("cancelled node rate was cancelled twice")
+        except ValueError:
+            pass
+        applied_future_rate = first_future_rate + 300
+        node_rate_add(
+            central_path, "node-a", 50, applied_future_rate, drain_time
+        )
+        with closing(db_connect(central_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            node_usage_rate(
+                db, "node-a", applied_future_rate, applied_future_rate
+            )
+            db.commit()
+        try:
+            node_rate_cancel(
+                central_path, "node-a", applied_future_rate, drain_time
+            )
+            raise AssertionError("applied node rate was cancelled")
+        except ValueError:
+            pass
+        with closing(db_connect(central_path)) as db:
+            db.execute(
+                """DELETE FROM node_usage_rates
+                    WHERE node_id = 'node-a' AND effective_at = ?""",
+                (applied_future_rate,),
+            )
         node_versions.append(node_disable(central_path, "node-a"))
         node_metadata_set(
             central_path, "node-a", "Osaka,Japan", "SoftBank 普通线路",
-            "orange", 10, 0,
+            "orange",
         )
         parsed_metadata = build_parser().parse_args([
             "node-metadata-set", "node-a", "Osaka,Japan",
-            "SoftBank 普通线路", "orange", "10", "0",
+            "SoftBank 普通线路", "orange",
         ])
-        assert parsed_metadata.usage_multiplier_tenths == 10
+        assert parsed_metadata.accent_token == "orange"
+        assert public_line_description(
+            "CN2 GIA 高速跨国专线 · 2.2× 用量", 43
+        ) == "CN2 GIA 高速跨国专线 · 4.3× 用量"
+        assert public_line_description(
+            "CN2 GIA 高速跨国专线 · 2.2× 用量", 10
+        ) == "CN2 GIA 高速跨国专线"
+        assert parse_usage_multiplier("4.3") == 43
+        for invalid_multiplier in ("0", "0.0", "4.31", "100.1", "101"):
+            try:
+                parse_usage_multiplier(invalid_multiplier)
+                raise AssertionError("invalid human multiplier was accepted")
+            except ValueError:
+                pass
         for invalid_metadata in (
-            ("Bad\nName", "line", "orange", 10, 0),
-            ("Node", "bad\nline", "orange", 10, 0),
-            ("Node", "line", "purple", 10, 0),
-            ("Node", "line", "orange", 0, 0),
-            ("Node", "line", "orange", 10, -1),
+            ("Bad\nName", "line", "orange"),
+            ("Node", "bad\nline", "orange"),
+            ("Node", "line", "purple"),
+            ("Node", "line · 4.3× 用量", "gold"),
         ):
             try:
                 node_metadata_set(
@@ -10896,10 +11670,20 @@ def self_test():
                 pass
             with closing(db_connect(central_path)) as db:
                 db.execute("UPDATE accounts SET expires_at = NULL WHERE id = 2")
+                db.execute(
+                    """INSERT INTO node_usage_rates
+                              (node_id, effective_at, multiplier_tenths, created_at)
+                         VALUES ('node-b', ?, 22, ?), ('node-b', ?, 43, ?)""",
+                    (
+                        multiplier_effective_at,
+                        multiplier_effective_at - 100,
+                        multiplier_effective_at + 2,
+                        multiplier_effective_at - 50,
+                    ),
+                )
             node_metadata_set(
                 central_path, "node-b", "Kumpur,Malaysia",
-                "CN2 GIA 高速跨国专线 · 2.2× 用量", "gold", 22,
-                multiplier_effective_at,
+                "CN2 GIA 高速跨国专线", "gold",
             )
             node_a_instance = "mixed_node_a_0001"
             node_a_traffic = {
@@ -10933,7 +11717,9 @@ def self_test():
             assert_signed(before_response, before_canonical, 13)
             with closing(db_connect(central_path)) as db:
                 assert db.execute(
-                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                    """SELECT first_applied_at FROM node_usage_rates
+                        WHERE node_id = 'node-b' AND effective_at = ?""",
+                    (multiplier_effective_at,),
                 ).fetchone()[0] is None
 
             at_effective = {
@@ -10952,7 +11738,9 @@ def self_test():
             assert_signed(at_response, at_canonical, 14)
             with closing(db_connect(central_path)) as db:
                 locked_at = db.execute(
-                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                    """SELECT first_applied_at FROM node_usage_rates
+                        WHERE node_id = 'node-b' AND effective_at = ?""",
+                    (multiplier_effective_at,),
                 ).fetchone()[0]
                 assert lock_request_before <= locked_at <= lock_request_after
 
@@ -10974,26 +11762,34 @@ def self_test():
             )
             assert retry_after == after_response
             assert_signed(retry_after, retry_after_canonical, 15)
-            for locked_rate, locked_effective in (
-                (23, multiplier_effective_at),
-                (22, multiplier_effective_at + 1),
-            ):
-                try:
-                    node_metadata_set(
-                        central_path, "node-b", "Kumpur,Malaysia",
-                        "CN2 GIA 高速跨国专线 · 2.2× 用量", "gold",
-                        locked_rate, locked_effective,
-                    )
-                    raise AssertionError("locked node rate was changed")
-                except ValueError:
-                    pass
+            second_rate = {
+                "sampled_at": multiplier_effective_at + 2,
+                "interval_seconds": 5,
+                "traffic": {central_device_2: {"tx": 50, "rx": 0}},
+                "online": {},
+            }
+            rate_boundary_instance = "rate_boundary_0001"
+            second_response, second_canonical, _ = node_http(
+                "/internal/v1/traffic", second_rate, 0,
+                instance=rate_boundary_instance,
+                request_time=mixed_request_time,
+            )
+            assert second_response[0] == 200
+            assert_signed(
+                second_response, second_canonical, 0, rate_boundary_instance
+            )
+            assert node_http(
+                "/internal/v1/traffic", second_rate, 0,
+                instance=rate_boundary_instance,
+                request_time=mixed_request_time,
+            )[0] == second_response
             node_metadata_set(
                 central_path, "node-a", "Osaka test", "Temporary label",
-                "orange", 10, 0,
+                "orange",
             )
             node_metadata_set(
                 central_path, "node-a", "Osaka,Japan", "SoftBank 普通线路",
-                "orange", 10, 0,
+                "orange",
             )
 
             period_start, next_period_start = month_bounds(mixed_request_time)
@@ -11003,22 +11799,29 @@ def self_test():
                     """SELECT tx + rx, charged_decibytes FROM usage_monthly
                          WHERE account_id = 2 AND period_start = ?""",
                     (period_start,),
-                ).fetchone()) == (220, 2800)
+                ).fetchone()) == (270, 4950)
                 assert db.execute(
-                    "SELECT usage_multiplier_locked_at FROM nodes WHERE id = 'node-b'"
+                    """SELECT first_applied_at FROM node_usage_rates
+                        WHERE node_id = 'node-b' AND effective_at = ?""",
+                    (multiplier_effective_at,),
                 ).fetchone()[0] == locked_at
+                assert db.execute(
+                    """SELECT first_applied_at FROM node_usage_rates
+                        WHERE node_id = 'node-b' AND effective_at = ?""",
+                    (multiplier_effective_at + 2,),
+                ).fetchone()[0] is not None
                 assert db.execute(
                     """SELECT COALESCE(SUM(tx + rx), 0) FROM usage_hourly h
                          JOIN devices d ON d.id = h.device_id
                         WHERE d.account_id = 2"""
-                ).fetchone()[0] == 220
+                ).fetchone()[0] == 270
                 assert [tuple(item) for item in db.execute(
                     """SELECT h.node_id, SUM(h.tx + h.rx)
                          FROM usage_hourly_nodes h
                          JOIN devices d ON d.id = h.device_id
                         WHERE d.account_id = 2
                      GROUP BY h.node_id ORDER BY h.node_id"""
-                )] == [("node-a", 120), ("node-b", 100)]
+                )] == [("node-a", 120), ("node-b", 150)]
                 db.execute(
                     "INSERT INTO account_sessions VALUES (?, 2, ?, ?, ?)",
                     (
@@ -11035,16 +11838,16 @@ def self_test():
 
             assert profile(
                 central_path, "central-credential-two", mixed_request_time
-            )["subscription"]["used_bytes"] == 280
+            )["subscription"]["used_bytes"] == 495
             billed_subscription = subscription_info(
                 central_path, "central-credential-two", mixed_request_time
             )
             assert billed_subscription["upload"] == 0
-            assert billed_subscription["download"] == 280
+            assert billed_subscription["download"] == 495
             billed_v2 = v2_profile(
                 central_path, session_token, mixed_request_time
             )
-            assert billed_v2["subscription"]["used_bytes"] == 280
+            assert billed_v2["subscription"]["used_bytes"] == 495
             assert billed_v2["access"] == {"allowed": True, "reason": None}
             overview_account = next(
                 item for item in admin_overview(
@@ -11054,7 +11857,7 @@ def self_test():
             detail_account = admin_account_detail(
                 central_path, 2, mixed_request_time
             )["account"]
-            assert overview_account["used"] == detail_account["used"] == 280
+            assert overview_account["used"] == detail_account["used"] == 495
             assert overview_account["status"] == detail_account["status"] == "正常"
             detail = admin_account_detail(central_path, 2, mixed_request_time)
             detail_by_hour = {}
@@ -11179,6 +11982,12 @@ def self_test():
                 node_a_version = db.execute(
                     "SELECT config_version FROM nodes WHERE id = 'node-a'"
                 ).fetchone()[0]
+                db.execute(
+                    """INSERT INTO node_usage_rates
+                              (node_id, effective_at, multiplier_tenths, created_at)
+                         VALUES ('node-b', ?, 50, ?)""",
+                    (directory_time + 1000, directory_time),
+                )
             node_a_heartbeat = {
                 "checked_at": directory_time,
                 "agent_version": "0.2.0",
@@ -11425,10 +12234,17 @@ def self_test():
                 ),),
             )[0] == 401
             directory_status, _, directory_raw = central_http(
-                "GET", "/api/v2/nodes", extra_headers=authorization
+                "GET", "/api/v2/nodes",
+                extra_headers=authorization + (("X-Sam-Client-Version", "0.2.3"),),
             )
             directory = json.loads(directory_raw)
             assert directory_status == 200
+            status_024, _, directory_raw_024 = central_http(
+                "GET", "/api/v2/nodes",
+                extra_headers=authorization + (("X-Sam-Client-Version", "0.2.4"),),
+            )
+            assert status_024 == 200
+            assert json.loads(directory_raw_024)["nodes"] == directory["nodes"]
             assert all(set(item) == {
                 "node_id", "display_name", "line_description", "accent_token",
                 "usage_multiplier_tenths", "default", "selectable",
@@ -11450,6 +12266,10 @@ def self_test():
                 "unavailable_reason": None,
             }
             assert directory_nodes["node-b"]["default"] is True
+            assert directory_nodes["node-b"]["line_description"] == (
+                "CN2 GIA 高速跨国专线 · 4.3× 用量"
+            )
+            assert directory_nodes["node-b"]["usage_multiplier_tenths"] == 43
             assert directory_nodes["node-b"]["available"] is False
             assert directory_nodes["node-b"]["unavailable_reason"] == "stale"
             assert all(secret not in directory_raw for secret in (
@@ -12246,8 +13066,13 @@ def build_parser():
     node_metadata.add_argument("display_name")
     node_metadata.add_argument("line_description")
     node_metadata.add_argument("accent_token")
-    node_metadata.add_argument("usage_multiplier_tenths", type=int)
-    node_metadata.add_argument("usage_multiplier_effective_at", type=int)
+    node_rate = sub.add_parser("node-rate-add")
+    node_rate.add_argument("node_id")
+    node_rate.add_argument("multiplier")
+    node_rate.add_argument("effective_at")
+    node_rate_cancel_parser = sub.add_parser("node-rate-cancel")
+    node_rate_cancel_parser.add_argument("node_id")
+    node_rate_cancel_parser.add_argument("effective_at")
     node_disable_parser = sub.add_parser("node-disable")
     node_disable_parser.add_argument("node_id")
     probe_reset = sub.add_parser("node-probe-reset")
@@ -12354,8 +13179,15 @@ def main():
         node_metadata_set(
             cfg["db"], args.node_id, args.display_name,
             args.line_description, args.accent_token,
-            args.usage_multiplier_tenths,
-            args.usage_multiplier_effective_at,
+        )
+    elif args.command == "node-rate-add":
+        node_rate_add(
+            cfg["db"], args.node_id, parse_usage_multiplier(args.multiplier),
+            parse_cn_datetime(args.effective_at),
+        )
+    elif args.command == "node-rate-cancel":
+        node_rate_cancel(
+            cfg["db"], args.node_id, parse_cn_datetime(args.effective_at)
         )
     elif args.command == "node-disable":
         node_disable(cfg["db"], args.node_id)
