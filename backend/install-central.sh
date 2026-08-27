@@ -22,26 +22,28 @@ STATUS_SOURCE_DIR=${STATUS_SOURCE_DIR:-$SOURCE_DIR/../sites/sams-system-status}
 ARTIFACT_DIR=${ARTIFACT_DIR:-$SOURCE_DIR/artifacts}
 PROBE_CONFIG_SOURCE=${PROBE_CONFIG_SOURCE:-}
 
-ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.5-arm64.apk}
-ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.5-source.zip}
-ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.4-arm64.apk}
-ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.4-source.zip}
+ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.6-arm64.apk}
+ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.6-source.zip}
+ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.5-arm64.apk}
+ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.5-source.zip}
 WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.5-x64-setup.exe}
 WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.4-x64-setup.exe}
 MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.2.5-universal.dmg}
 MACOS_PREVIOUS=${MACOS_PREVIOUS:-Sam-Hysteria2-macOS-0.1.2-universal.dmg}
 DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.5}
-ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-11}
+ANDROID_VERSION=${ANDROID_VERSION:-0.2.6}
+ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-12}
 MINIMUM_SUPPORTED_VERSION=${MINIMUM_SUPPORTED_VERSION:-0.2.3}
 RELEASE_MANIFEST=$DOWNLOAD_DIR/release.json
 [ "$DOWNLOAD_VERSION" = 0.2.5 ] || { echo "DOWNLOAD_VERSION must be 0.2.5" >&2; exit 1; }
-[ "$ANDROID_VERSION_CODE" = 11 ] || { echo "ANDROID_VERSION_CODE must be 11" >&2; exit 1; }
+[ "$ANDROID_VERSION" = 0.2.6 ] || { echo "ANDROID_VERSION must be 0.2.6" >&2; exit 1; }
+[ "$ANDROID_VERSION_CODE" = 12 ] || { echo "ANDROID_VERSION_CODE must be 12" >&2; exit 1; }
 [ "$MINIMUM_SUPPORTED_VERSION" = 0.2.3 ] || { echo "MINIMUM_SUPPORTED_VERSION must be 0.2.3" >&2; exit 1; }
-[ "$ANDROID_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-arm64.apk" ] || {
-  echo "ANDROID_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+[ "$ANDROID_CURRENT" = "Sam-Hysteria-$ANDROID_VERSION-arm64.apk" ] || {
+  echo "ANDROID_CURRENT does not match ANDROID_VERSION" >&2; exit 1;
 }
-[ "$ANDROID_SOURCE_CURRENT" = "Sam-Hysteria-$DOWNLOAD_VERSION-source.zip" ] || {
-  echo "ANDROID_SOURCE_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
+[ "$ANDROID_SOURCE_CURRENT" = "Sam-Hysteria-$ANDROID_VERSION-source.zip" ] || {
+  echo "ANDROID_SOURCE_CURRENT does not match ANDROID_VERSION" >&2; exit 1;
 }
 [ "$WINDOWS_CURRENT" = "Sam-Hysteria2-Windows-$DOWNLOAD_VERSION-x64-setup.exe" ] || {
   echo "WINDOWS_CURRENT does not match DOWNLOAD_VERSION" >&2; exit 1;
@@ -192,6 +194,12 @@ EOF
   grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json"' \
     "$SOURCE_DIR/install-central.sh" >/dev/null || \
     fail "database check does not run as the service user"
+  [ "$DOWNLOAD_VERSION" != "$ANDROID_VERSION" ] && \
+    grep -F '"version": desktop_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
+    grep -F '"version": android_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
+    grep -F '"download_android_version": sys.argv[15]' \
+      "$SOURCE_DIR/install-central.sh" >/dev/null || \
+    fail "Android and desktop release versions are not independently published"
   grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$DATABASE" "$stage/control.db"' \
     "$SOURCE_DIR/backup-control.sh" >/dev/null || \
     fail "database backup does not run as the service user"
@@ -225,11 +233,14 @@ verify_immutable_destination() {
 validate_release_manifest() {
   manifest=$1
   /usr/bin/python3 - "$manifest" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
-    "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
+    "$ANDROID_VERSION" "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
     "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
 import datetime, hashlib, json, os, sys
 
-manifest, host, version, minimum, version_code, android_path, windows_path = sys.argv[1:]
+(
+    manifest, host, desktop_version, android_version, minimum, version_code,
+    android_path, windows_path,
+) = sys.argv[1:]
 with open(manifest, encoding="utf-8") as source:
     data = json.load(source)
 if set(data) != {"schemaVersion", "publishedAt", "platforms"} or data["schemaVersion"] != 1:
@@ -252,7 +263,7 @@ def digest(path):
             result.update(chunk)
     return result.hexdigest()
 
-def check(name, path, android=False):
+def check(name, path, version, android=False):
     entry = platforms[name]
     keys = {"version", "minimumSupported", "mandatory", "url", "sha256", "notes"}
     if android:
@@ -273,19 +284,22 @@ def check(name, path, android=False):
     if android and entry["versionCode"] != int(version_code):
         raise SystemExit("release manifest Android version code mismatch")
 
-check("android-arm64", android_path, True)
-check("windows-x64", windows_path)
+check("android-arm64", android_path, android_version, True)
+check("windows-x64", windows_path, desktop_version)
 PY
 }
 
 publish_release_manifest() {
   manifest_tmp=$(mktemp "$DOWNLOAD_DIR/.release.json.XXXXXX")
   /usr/bin/python3 - "$manifest_tmp" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
-    "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
+    "$ANDROID_VERSION" "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
     "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
 import datetime, hashlib, json, os, sys
 
-output, host, version, minimum, version_code, android_path, windows_path = sys.argv[1:]
+(
+    output, host, desktop_version, android_version, minimum, version_code,
+    android_path, windows_path,
+) = sys.argv[1:]
 
 def digest(path):
     result = hashlib.sha256()
@@ -300,7 +314,7 @@ data = {
     "publishedAt": published.isoformat().replace("+00:00", "Z"),
     "platforms": {
         "windows-x64": {
-            "version": version,
+            "version": desktop_version,
             "minimumSupported": minimum,
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(windows_path)}",
@@ -308,13 +322,13 @@ data = {
             "notes": "统一 Montserrat 字体并改进客户端兼容性。",
         },
         "android-arm64": {
-            "version": version,
+            "version": android_version,
             "versionCode": int(version_code),
             "minimumSupported": minimum,
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(android_path)}",
             "sha256": digest(android_path),
-            "notes": "统一 Montserrat 字体并改进客户端兼容性。",
+            "notes": "恢复 Manrope 字体显示，保留现有账号迁移与线路功能。",
         },
     },
 }
@@ -368,10 +382,12 @@ check_installation() {
   printf '%s  %s\n' "$HYSTERIA_SHA256" "$HYSTERIA_BINARY" | sha256sum -c --status
   runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json" /var/lib/samutcheck-monitor/public/status.json \
     "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
+    "$ANDROID_VERSION" \
     "$ANDROID_CURRENT" "$ANDROID_SOURCE_CURRENT" "$WINDOWS_CURRENT" <<'PY'
 import hashlib, json, os, sqlite3, sys
 (
-    config_path, status_path, api, admin, download, version,
+    config_path, status_path, api, admin, download, desktop_version,
+    android_version,
     android, android_source, windows,
 ) = sys.argv[1:]
 with open(config_path, encoding="utf-8") as source:
@@ -384,7 +400,8 @@ expected = {
     "download_host": download,
     "admin_origin": f"https://{admin}",
     "node_key_dir": "/etc/sam-control/node-keys",
-    "download_version": version,
+    "download_version": desktop_version,
+    "download_android_version": android_version,
     "download_apk": f"/srv/sam-download/{android}",
     "download_source": f"/srv/sam-download/{android_source}",
     "download_windows": f"/srv/sam-download/{windows}",
@@ -665,7 +682,8 @@ trap 'exit 1' HUP INT TERM
 /usr/bin/python3 - "$CONFIG_DIR/config.json" "$config_tmp" \
   "$API_HOST" "$ADMIN_HOST" "$DOWNLOAD_HOST" "$LEGACY_SERVER" "$LEGACY_SNI" \
   "$ANDROID_CURRENT" "$apk_sha" "$ANDROID_SOURCE_CURRENT" "$source_sha" \
-  "$WINDOWS_CURRENT" "$windows_sha" "$DOWNLOAD_VERSION" <<'PY'
+  "$WINDOWS_CURRENT" "$windows_sha" "$DOWNLOAD_VERSION" \
+  "$ANDROID_VERSION" <<'PY'
 import json, os, sys
 config = {
     "db": "/var/lib/sam-control/control.db",
@@ -686,6 +704,7 @@ config = {
     "download_windows": f"/srv/sam-download/{sys.argv[12]}",
     "download_windows_sha256": sys.argv[13],
     "download_version": sys.argv[14],
+    "download_android_version": sys.argv[15],
 }
 if os.path.exists(sys.argv[1]):
     with open(sys.argv[1], encoding="utf-8") as source:
@@ -694,10 +713,16 @@ if os.path.exists(sys.argv[1]):
         "download_apk", "download_apk_sha256", "download_source",
         "download_source_sha256", "download_windows",
         "download_windows_sha256", "download_version",
+        "download_android_version",
     }
+    windows_optional = {"download_windows", "download_windows_sha256"}
+    android_version_optional = {"download_android_version"}
     compatible_keys = {
-        frozenset(config),
-        frozenset(config) - {"download_windows", "download_windows_sha256"},
+        frozenset(config) - missing
+        for missing in (
+            set(), windows_optional, android_version_optional,
+            windows_optional | android_version_optional,
+        )
     }
     if frozenset(current) not in compatible_keys or any(
         current[key] != value

@@ -93,6 +93,7 @@ MINIMUM_CLIENT_VERSION_META = {
 }
 MINIMUM_NODE_AGENT_VERSION = (0, 2, 0)
 CLIENT_RELEASE_VERSION = "0.2.5"
+ANDROID_RELEASE_VERSION = "0.2.6"
 MACOS_RELEASE_FILENAME = (
     f"Sam-Hysteria2-macOS-{CLIENT_RELEASE_VERSION}-universal.dmg"
 )
@@ -469,20 +470,29 @@ def verified_sidecar_sha256(path):
 
 
 def validate_download_artifacts(cfg, require_windows=False):
-    version = cfg.get("download_version")
-    if version != CLIENT_RELEASE_VERSION:
+    desktop_version = cfg.get("download_version")
+    if desktop_version != CLIENT_RELEASE_VERSION:
         raise ValueError("download version is not the coordinated client release")
+    android_version = cfg.get("download_android_version", desktop_version)
+    if (
+        "download_android_version" in cfg
+        and android_version != ANDROID_RELEASE_VERSION
+    ):
+        raise ValueError("Android download version is not supported")
     expected = (
-        ("download_apk", "download_apk_sha256", f"Sam-Hysteria-{version}-arm64.apk"),
+        (
+            "download_apk", "download_apk_sha256",
+            f"Sam-Hysteria-{android_version}-arm64.apk",
+        ),
         (
             "download_source", "download_source_sha256",
-            f"Sam-Hysteria-{version}-source.zip",
+            f"Sam-Hysteria-{android_version}-source.zip",
         ),
     )
     if require_windows:
         expected += ((
             "download_windows", "download_windows_sha256",
-            f"Sam-Hysteria2-Windows-{version}-x64-setup.exe",
+            f"Sam-Hysteria2-Windows-{desktop_version}-x64-setup.exe",
         ),)
     for path_key, hash_key, filename in expected:
         path = cfg.get(path_key)
@@ -5968,6 +5978,9 @@ def make_handler(cfg, master_key, public, runtime=None):
             apk_name = os.path.basename(cfg["download_apk"])
             source_name = os.path.basename(cfg["download_source"])
             windows_name = os.path.basename(cfg.get("download_windows", ""))
+            android_version = cfg.get(
+                "download_android_version", cfg["download_version"]
+            )
             try:
                 apk_size = os.path.getsize(cfg["download_apk"]) / 1024 ** 2
                 if not os.path.isfile(cfg["download_source"]):
@@ -6003,7 +6016,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <header><p class="brand">Sam’s Hysteria2</p><h1>下载 Sam’s Hysteria2 VPN Client</h1>
 <p class="lead">Android、Windows 和 macOS 版现已提供；iPhone 和 iPad 可使用 Hiddify 或 Shadowrocket。</p>
 <a class="download" href="{file_prefix}/{apk_name}">下载 Android 安装包</a>
-<p class="meta">版本 {cfg['download_version']}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
+<p class="meta">版本 {android_version}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
 <section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
@@ -7994,8 +8007,14 @@ def self_test():
             )
             db.commit()
         master = secrets.token_bytes(32)
-        apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-arm64.apk")
-        source_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-source.zip")
+        apk_path = os.path.join(
+            tmp, f"Sam-Hysteria-{ANDROID_RELEASE_VERSION}-arm64.apk"
+        )
+        source_path = os.path.join(
+            tmp, f"Sam-Hysteria-{ANDROID_RELEASE_VERSION}-source.zip"
+        )
+        legacy_apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-arm64.apk")
+        legacy_source_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-source.zip")
         windows_path = os.path.join(
             tmp, "Sam-Hysteria2-Windows-0.2.5-x64-setup.exe"
         )
@@ -8007,6 +8026,10 @@ def self_test():
         with open(apk_path, "wb") as artifact:
             artifact.write(apk_data)
         with open(source_path, "wb") as artifact:
+            artifact.write(source_data)
+        with open(legacy_apk_path, "wb") as artifact:
+            artifact.write(apk_data)
+        with open(legacy_source_path, "wb") as artifact:
             artifact.write(source_data)
         with open(windows_path, "wb") as artifact:
             artifact.write(windows_data)
@@ -8025,11 +8048,23 @@ def self_test():
             "download_windows": windows_path,
             "download_windows_sha256": file_sha256(windows_path),
             "download_version": CLIENT_RELEASE_VERSION,
+            "download_android_version": ANDROID_RELEASE_VERSION,
         }
         validate_download_artifacts(cfg)
         validate_download_artifacts(cfg, require_windows=True)
+        legacy_cfg = {
+            **cfg,
+            "download_apk": legacy_apk_path,
+            "download_apk_sha256": file_sha256(legacy_apk_path),
+            "download_source": legacy_source_path,
+            "download_source_sha256": file_sha256(legacy_source_path),
+        }
+        legacy_cfg.pop("download_android_version")
+        validate_download_artifacts(legacy_cfg, require_windows=True)
         for invalid_artifacts in (
             {**cfg, "download_version": "0.2.2"},
+            {**cfg, "download_android_version": CLIENT_RELEASE_VERSION},
+            {**cfg, "download_android_version": "0.2.7"},
             {**cfg, "download_apk_sha256": "0" * 64},
             {**cfg, "download_windows": source_path},
         ):
@@ -11257,6 +11292,7 @@ def self_test():
             "download_windows": cfg["download_windows"],
             "download_windows_sha256": cfg["download_windows_sha256"],
             "download_version": cfg["download_version"],
+            "download_android_version": cfg["download_android_version"],
         }
         try:
             central_server({**central_cfg, "central_listen": "0.0.0.0"})
@@ -11376,6 +11412,7 @@ def self_test():
             assert f'/files/{os.path.basename(cfg["download_windows"])}'.encode() in download_page
             assert f'/files/{MACOS_RELEASE_FILENAME}'.encode() in download_page
             assert b'/macos/' in download_page and b'ad-hoc' in download_page
+            assert f"版本 {ANDROID_RELEASE_VERSION}".encode() in download_page
             assert f"版本 {CLIENT_RELEASE_VERSION}".encode() in download_page
             assert all(
                 phrase.encode() in download_page
