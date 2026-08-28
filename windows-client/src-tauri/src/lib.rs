@@ -667,17 +667,26 @@ fn store_session(data_dir: &Path, session: &Session) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn load_session(_data_dir: &Path) -> Option<Session> {
-    get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+fn load_session(data_dir: &Path) -> Option<Session> {
+    let path = data_dir.join("session.json");
+    if let Some(session) = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    {
+        return Some(session);
+    }
+    let bytes = get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?;
+    let session = serde_json::from_slice(&bytes).ok()?;
+    let _ = atomic_private_write(&path, &bytes);
+    Some(session)
 }
 
 #[cfg(target_os = "macos")]
-fn store_session(_data_dir: &Path, session: &Session) -> Result<(), String> {
+fn store_session(data_dir: &Path, session: &Session) -> Result<(), String> {
     let secret = serde_json::to_vec(session).map_err(|error| error.to_string())?;
-    set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &secret)
-        .map_err(|error| format!("无法保存登录凭据：{error}"))
+    atomic_private_write(&data_dir.join("session.json"), &secret)?;
+    let _ = set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &secret);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -764,7 +773,8 @@ fn clear_stored_session(data_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn clear_stored_session(_data_dir: &Path) -> Result<(), String> {
+fn clear_stored_session(data_dir: &Path) -> Result<(), String> {
+    remove_file_if_exists(&data_dir.join("session.json"))?;
     delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
         .map_err(|error| format!("无法回滚登录凭据：{error}"))
 }
@@ -4404,6 +4414,28 @@ mod tests {
 
         fs::remove_file(not_directory).unwrap();
         fs::remove_file(root.join("session.bin")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_session_survives_without_keychain_access() {
+        let root =
+            std::env::temp_dir().join(format!("sam-session-test-{}", random_hex(8).unwrap()));
+        fs::create_dir(&root).unwrap();
+        let session = test_session("local-fallback");
+        atomic_private_write(
+            &root.join("session.json"),
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_session(&root).unwrap().connection.auth,
+            "local-fallback"
+        );
+
+        fs::remove_file(root.join("session.json")).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
