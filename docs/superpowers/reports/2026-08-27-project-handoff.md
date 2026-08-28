@@ -9,9 +9,10 @@ and status page. All operational times and billing periods use UTC+8. No
 password, private key, device credential, session token, or private endpoint is
 recorded here.
 
-- Canonical branch: `codex/clients-0.2.5-macos-fonts`.
-- Release source tip before this handoff update: `df9a13d`.
-- Public client tags: `clients-v0.2.5` and `macos-v0.2.5`.
+- Canonical branch: `codex/android-0.2.6-manrope`.
+- Android 0.2.6 release source tip: `9f0d04d`.
+- Public client tags: `clients-v0.2.5`, `macos-v0.2.5`, and
+  `android-v0.2.6`.
 - Do not force-push or publish this work to `origin/main`.
 - The proposed cross-border data-transfer agreement was cancelled. It has no
   production UI, API, or database implementation.
@@ -49,6 +50,9 @@ Future standalone deployments must either place that tree at
   `/var/backups/sam-control/pre-0.2.5-20260827T120440Z.tar.gz`, SHA-256
   `8CD0ACFD10C661A039275257EEC669D06EA0A5645A49319D94B30AEDD1613465`.
 - The final installer backup is `/var/backups/sam-control/20260827T122647Z`.
+- The verified pre-0.2.6 backup is
+  `/var/backups/sam-control/20260828T033244Z`; the 0.2.6 installer backup is
+  `/var/backups/sam-control/20260828T033320Z`.
 - The status-source mapping backup is
   `/var/backups/samutcheck-monitor/config-pre-0.2.5-fallback-source.json`.
 - The one-time plaintext initial-administrator copy was removed after
@@ -101,10 +105,37 @@ Authenticode-signed. macOS is ad-hoc signed and not Apple-notarized. Android API
 24/25 instrumentation compiled but was not run because no emulator/ADB device
 was available.
 
+## Android-only release 0.2.6
+
+Android 0.2.6 restores the earlier Manrope presentation without changing the
+account registration, first-login migration, device, node-selection, VPN-core,
+or updater flows. Windows and macOS remain at 0.2.5.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `Sam-Hysteria-0.2.6-arm64.apk` | 76,199,744 B | `A96AD5D15197B806FF848EC770526543E1F58AFB9487FAEA543AD64A8CAC7101` |
+| `Sam-Hysteria-0.2.6-source.zip` | 24,703,765 B | `2ACEF35BF144DC301EA8B3B3E24830DAB421595F261FF038FF715569EA8CC3C2` |
+
+- Android versionName is 0.2.6 and versionCode is 12; it remains arm64-v8a
+  only and uses the same signer as 0.2.5.
+- All 25 JVM tests, lint, release packaging, debug instrumentation compilation,
+  APK v2 signature verification, embedded-font verification, backend tests,
+  migration tests, and installer self-tests passed. Instrumentation compiled
+  but was not run because no emulator/ADB device was available.
+- Production `release.json` publishes Android 0.2.6 as an optional update while
+  Windows remains 0.2.5 and the minimum supported version remains 0.2.3.
+- Both public files, their sidecars, HTTP HEAD, HTTP 206 byte ranges, and full
+  public re-download hashes were verified. The GitHub release contains the same
+  four assets and is published as a stable, non-draft release.
+- The accepted customer topology was rechecked after deployment. HK, MY, and JP
+  are the only subscription nodes, HK is the sole default, Malaysia's currently
+  effective rate is 4.3×, and fallback is monitored but not selectable. The
+  status page reports all 8 components operational.
+
 ## Production end-to-end acceptance
 
-- `release.json` publishes Android and Windows 0.2.5, minimum 0.2.3,
-  `mandatory=false`, and Android versionCode 11.
+- `release.json` publishes Android 0.2.6 and Windows 0.2.5, minimum 0.2.3,
+  `mandatory=false`, and Android versionCode 12.
 - `/`, `/ios/`, `/macos/`, `status.json`, and Auth status return HTTP 200;
   `/macos` redirects to `/macos/`.
 - A disposable iOS activation exercised the real public subscription endpoint.
@@ -138,6 +169,7 @@ and domain views retain the source node ID rather than mixing node data.
 - Administrator: `https://admin.samutcheck.pro/`
 - Client release: `https://github.com/Samwang-afk/Sam-Hysteria/releases/tag/clients-v0.2.5`
 - macOS release: `https://github.com/Samwang-afk/Sam-Hysteria/releases/tag/macos-v0.2.5`
+- Android release: `https://github.com/Samwang-afk/Sam-Hysteria/releases/tag/android-v0.2.6`
 
 Operational follow-ups that do not block 0.2.5:
 
