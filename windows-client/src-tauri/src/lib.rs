@@ -4244,7 +4244,7 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         ));
         assert!(root.join(UPDATE_REQUIRED_MARKER).exists());
-        assert!(!load_update_required_marker_for_version(&root, "0.2.6"));
+        assert!(!load_update_required_marker_for_version(&root, "0.2.7"));
         assert!(!root.join(UPDATE_REQUIRED_MARKER).exists());
         fs::remove_dir(root).unwrap();
     }
@@ -4255,7 +4255,7 @@ mod tests {
             std::env::temp_dir().join(format!("sam-update-notice-{}", random_hex(8).unwrap()));
         fs::create_dir(&root).unwrap();
         let notice = UpdateNotice {
-            version: "0.2.6".into(),
+            version: "0.2.7".into(),
             mandatory: true,
             notes: "Required release".into(),
             url: "https://download.samutcheck.pro/files/update.exe".into(),
@@ -4515,7 +4515,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.5");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.6");
     }
 
     #[test]
