@@ -322,7 +322,8 @@ def verify_quota_policy(db, enforce_defaults):
         ).fetchone(), "a non-owner quota is not 200 GB")
         require(not db.execute(
             """SELECT 1 FROM activation_codes
-                 WHERE used_at IS NULL AND quota_bytes != ? LIMIT 1""",
+                 WHERE used_at IS NULL AND account_id IS NULL
+                   AND quota_bytes != ? LIMIT 1""",
             (control.DEFAULT_QUOTA_BYTES,),
         ).fetchone(), "an unused activation code quota is not 200 GB")
     return {"owner": owner, "others": others, "unused_codes": unused_codes}
@@ -797,16 +798,28 @@ def self_test():
                         "0" * 32, None, None,
                     ),
                     (
-                        2, "alice", "0001", control.DEFAULT_QUOTA_BYTES + 1024 ** 3, 0,
+                        2, "alice", "0001", control.DEFAULT_QUOTA_BYTES, 0,
                         "1" * 32, 1, 1,
                     ),
                 ),
             )
-            db.execute(
+            db.executemany(
                 """INSERT INTO activation_codes
                           (code_hash, account_id, quota_bytes, expires_at)
-                     VALUES (?, NULL, ?, 9999)""",
-                (bytes.fromhex("22" * 32), 1024 ** 3),
+                     VALUES (?, ?, ?, 9999)""",
+                (
+                    (bytes.fromhex("22" * 32), None, control.DEFAULT_QUOTA_BYTES),
+                    (bytes.fromhex("33" * 32), 1, control.OWNER_QUOTA_BYTES),
+                ),
+            )
+            assert verify_quota_policy(db, True)["unused_codes"] == 2
+            db.execute(
+                "UPDATE accounts SET quota_bytes = ? WHERE id = 2",
+                (control.DEFAULT_QUOTA_BYTES + 1024 ** 3,),
+            )
+            db.execute(
+                "UPDATE activation_codes SET quota_bytes = ? WHERE account_id IS NULL",
+                (1024 ** 3,),
             )
             db.commit()
         current_result = validate(current_path)
