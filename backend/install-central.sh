@@ -321,7 +321,7 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(windows_path)}",
             "sha256": digest(windows_path),
-            "notes": "统一 Montserrat 字体并改进客户端兼容性。",
+            "notes": "新增激活码注册账号，后续使用账号密码登录。",
         },
         "android-arm64": {
             "version": android_version,
@@ -330,7 +330,7 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(android_path)}",
             "sha256": digest(android_path),
-            "notes": "恢复 Manrope 字体显示，保留现有账号迁移与线路功能。",
+            "notes": "新增激活码注册账号，并修复 VPN Core 异常退出后的自动恢复。",
         },
     },
 }
