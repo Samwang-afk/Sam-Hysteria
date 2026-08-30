@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$WorkDirectory,
     [string]$Revision = 'HEAD',
-    [string]$Version = '0.2.6'
+    [string]$Version = '0.2.7'
 )
 
 Set-StrictMode -Version Latest

@@ -31,6 +31,7 @@ from contextlib import closing, contextmanager
 
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+ACCOUNT_TAG_RE = re.compile(r"^[A-Za-z0-9]{4}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 DEVICE_AUTH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 CLIENT_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
@@ -92,8 +93,8 @@ MINIMUM_CLIENT_VERSION_META = {
     "windows": "minimum_client_version_windows",
 }
 MINIMUM_NODE_AGENT_VERSION = (0, 2, 0)
-CLIENT_RELEASE_VERSION = "0.2.5"
-ANDROID_RELEASE_VERSION = "0.2.6"
+CLIENT_RELEASE_VERSION = "0.2.7"
+ANDROID_RELEASE_VERSION = "0.2.7"
 MACOS_RELEASE_FILENAME = (
     f"Sam-Hysteria2-macOS-{CLIENT_RELEASE_VERSION}-universal.dmg"
 )
@@ -1345,6 +1346,16 @@ def validate_activation(data):
     return account_name, code, device_id, platform, client_version
 
 
+def validate_registration(data):
+    values = (data.get("tag"), data.get("password"), data.get("device_auth"))
+    if all(value is None for value in values):
+        return None
+    tag, password, device_auth = values
+    if not isinstance(tag, str) or not ACCOUNT_TAG_RE.fullmatch(tag):
+        raise ActivationError
+    return tag, validate_new_password(password), validate_device_auth(device_auth)
+
+
 def parse_identity(value):
     if not isinstance(value, str) or "#" not in value:
         raise ActivationError
@@ -1621,17 +1632,18 @@ def subscription_document(db_path, credential, timestamp=None):
 
 def activate(db_path, master_key, cfg, data, timestamp=None):
     account_name, code, device_id, platform, client_version = validate_activation(data)
+    registration = validate_registration(data)
     timestamp = now_ts() if timestamp is None else timestamp
     code_hash = secret_hash(code)
     credential = derive_credential(master_key, account_name, code, device_id, platform)
-    credential_hash = secret_hash(credential)
     db = db_connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
         require_minimum_client_version(db, platform, client_version)
         row = db.execute(
             """SELECT c.expires_at, c.used_at, c.device_id, c.account_id,
-                      c.quota_bytes, a.name, a.enabled AS account_enabled
+                      c.quota_bytes, a.name, a.tag, a.enabled AS account_enabled,
+                      a.password_salt, a.password_hash, a.password_set_at
                  FROM activation_codes c
             LEFT JOIN accounts a ON a.id = c.account_id
                 WHERE c.code_hash = ?""",
@@ -1644,12 +1656,29 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
                 "SELECT account_id, platform, credential_hash, enabled FROM devices WHERE id = ?",
                 (device_id,),
             ).fetchone()
+            expected_credential = credential if registration is None else registration[2]
             if (row["device_id"] != device_id or row["name"] != account_name
                     or not row["account_enabled"] or not device or not device["enabled"]
                     or device["account_id"] != row["account_id"] or device["platform"] != platform):
                 raise ActivationError
-            if not hmac.compare_digest(device["credential_hash"], credential_hash):
+            if not hmac.compare_digest(
+                device["credential_hash"], secret_hash(expected_credential)
+            ):
                 raise ActivationError
+            if registration is not None:
+                tag, password, _ = registration
+                if row["tag"] != tag:
+                    raise ActivationError
+                try:
+                    candidate = password_digest(password, bytes(row["password_salt"]))
+                    valid_password = hmac.compare_digest(
+                        candidate, bytes(row["password_hash"])
+                    )
+                except TypeError:
+                    valid_password = False
+                if not valid_password:
+                    raise ActivationError
+                claimed = True
             account_id = row["account_id"]
             if client_version is not None:
                 db.execute(
@@ -1661,22 +1690,54 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
                 raise ActivationError
             if db.execute("SELECT 1 FROM devices WHERE id = ?", (device_id,)).fetchone():
                 raise ActivationError
-            tag = allocate_tag(db)
-            account_id = db.execute(
-                """INSERT INTO accounts
-                       (name, tag, account_uid, quota_bytes, enabled,
-                        created_at, expires_at)
-                     VALUES (?, ?, ?, ?, 1, ?, ?)""",
-                (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
-                 timestamp + ACCOUNT_TERM_SECONDS),
-            ).lastrowid
+            if registration is None:
+                if row["account_id"] is not None:
+                    raise ActivationError
+                tag = allocate_tag(db)
+                account_id = db.execute(
+                    """INSERT INTO accounts
+                           (name, tag, account_uid, quota_bytes, enabled,
+                            created_at, expires_at)
+                         VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                    (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
+                     timestamp + ACCOUNT_TERM_SECONDS),
+                ).lastrowid
+                device_credential = credential
+                claimed = False
+            else:
+                tag, password, device_credential = registration
+                if row["account_id"] is None:
+                    if db.execute("SELECT 1 FROM accounts WHERE tag = ?", (tag,)).fetchone():
+                        raise ActivationError
+                    account_id = db.execute(
+                        """INSERT INTO accounts
+                               (name, tag, account_uid, quota_bytes, enabled,
+                                created_at, expires_at)
+                             VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                        (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
+                         timestamp + ACCOUNT_TERM_SECONDS),
+                    ).lastrowid
+                else:
+                    if (
+                        not row["account_enabled"]
+                        or row["name"] != account_name
+                        or row["tag"] != tag
+                        or any(row[column] is not None for column in (
+                            "password_salt", "password_hash", "password_set_at"
+                        ))
+                    ):
+                        raise ActivationError
+                    account_id = row["account_id"]
+                salt, digest = password_record(password)
+                store_account_password(db, account_id, salt, digest, timestamp, True)
+                claimed = True
             db.execute(
                 """INSERT INTO devices
                        (id, account_id, platform, credential_hash, activated_at,
                         client_version)
                      VALUES (?, ?, ?, ?, ?, ?)""",
                 (
-                    device_id, account_id, platform, credential_hash, timestamp,
+                    device_id, account_id, platform, secret_hash(device_credential), timestamp,
                     client_version,
                 ),
             )
@@ -1688,19 +1749,25 @@ def activate(db_path, master_key, cfg, data, timestamp=None):
             ).rowcount
             if changed != 1:
                 raise ActivationError
-        result = account_payload(db, account_id, timestamp)
+        if registration is None:
+            result = account_payload(db, account_id, timestamp)
+        else:
+            result = v2_session_result(db, account_id, device_id, timestamp, claimed)
         db.commit()
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
-    result["connection"] = {
-        "server": cfg["server"],
-        "auth": credential,
-        "tls": {"sni": cfg["sni"]},
-        "config_version": 2,
-    }
+    if registration is None:
+        result["connection"] = {
+            "server": cfg["server"],
+            "auth": credential,
+            "tls": {"sni": cfg["sni"]},
+            "config_version": 2,
+        }
+    else:
+        result["connection"]["auth"] = registration[2]
     return result
 
 
@@ -2306,6 +2373,82 @@ def account_delete(db_path, account_id, account_uid, runtime=None, timestamp=Non
     if runtime is not None:
         runtime.forget_devices(device_ids, revision)
     return {"account_id": account_id, "auth_revision": revision}
+
+
+def account_cleanup_for_registration(
+    db_path, account_id, account_uid, runtime=None, timestamp=None
+):
+    if (
+        not bounded_int(account_id, 1, MAX_SQLITE_INTEGER)
+        or not isinstance(account_uid, str)
+        or not 1 <= len(account_uid) <= 128
+    ):
+        raise ValueError("account cannot be cleaned")
+    timestamp = now_ts() if timestamp is None else timestamp
+    with closing(db_connect(db_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            account = db.execute(
+                """SELECT id, account_uid, quota_bytes
+                     FROM accounts WHERE id = ?""",
+                (account_id,),
+            ).fetchone()
+            if (
+                not account
+                or not hmac.compare_digest(account["account_uid"], account_uid)
+            ):
+                raise ValueError("account cannot be cleaned")
+            device_ids = [
+                row["id"] for row in db.execute(
+                    "SELECT id FROM devices WHERE account_id = ?", (account_id,)
+                )
+            ]
+            revision = next_auth_revision(db)
+            db.execute(
+                """UPDATE accounts
+                      SET enabled = 1, disabled_at = NULL, disabled_revision = NULL,
+                          password_salt = NULL, password_hash = NULL,
+                          password_set_at = NULL
+                    WHERE id = ?""",
+                (account_id,),
+            )
+            db.execute("UPDATE devices SET enabled = 0 WHERE account_id = ?", (account_id,))
+            db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
+            db.execute("DELETE FROM migration_codes WHERE account_id = ?", (account_id,))
+            db.execute(
+                "DELETE FROM activation_codes WHERE account_id = ? AND used_at IS NULL",
+                (account_id,),
+            )
+            for _ in range(10):
+                code = "hy2_" + secrets.token_urlsafe(12)
+                try:
+                    db.execute(
+                        """INSERT INTO activation_codes
+                               (code_hash, account_id, quota_bytes, expires_at)
+                             VALUES (?, ?, ?, ?)""",
+                        (
+                            secret_hash(code), account_id, account["quota_bytes"],
+                            timestamp + 24 * 3600,
+                        ),
+                    )
+                    break
+                except sqlite3.IntegrityError:
+                    continue
+            else:
+                raise sqlite3.IntegrityError("unable to allocate activation code")
+            db.execute(
+                """UPDATE node_events
+                      SET response_status = 409, response_body = ?
+                    WHERE path = '/internal/v1/auth/snapshot'""",
+                (b'{"error":"snapshot_superseded"}',),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if runtime is not None:
+        runtime.forget_devices(device_ids, revision)
+    return {"code": code, "auth_revision": revision}
 
 
 def code_create(
@@ -5096,11 +5239,14 @@ def admin_account_page(data, csrf, flash=None):
 <div class="metric"><strong>{format_bytes(account['used'])}</strong><span>本月已用</span></div>
 <div class="metric"><strong>{format_bytes(account['remaining'])}</strong><span>本月剩余</span></div></div>
 <p class="hint">状态：{account['status']} · 到期：{format_cn_time(account['expires_at'])}</p></section>
-<section><h2>迁移与登录</h2><div class="notice">状态：{migration_state} · {code_state}。迁移码和重置密码只在操作成功后显示一次。</div>
+<section><h2>迁移与登录</h2><div class="notice">状态：{migration_state} · {code_state}。迁移码、重置密码和重新激活码只在操作成功后显示一次。</div>
 <div class="split"><div class="panel"><form action="/admin/account/{account['id']}/migration-code" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><button class="primary" type="submit">生成迁移码</button></form></div>
 <div class="panel"><form action="/admin/account/{account['id']}/password-reset" method="post" onsubmit="return confirm('确认重置账号密码并注销现有登录会话？')">
-<input type="hidden" name="csrf" value="{csrf_value}"><button class="danger" type="submit">重置账号密码</button></form></div></div></section>
+<input type="hidden" name="csrf" value="{csrf_value}"><button class="danger" type="submit">重置账号密码</button></form></div>
+<div class="panel"><form action="/admin/account/{account['id']}/cleanup" method="post" onsubmit="return confirm('确认清理旧登录？现有设备会全部退出，但额度和审计记录会保留。')">
+<input type="hidden" name="csrf" value="{csrf_value}"><input type="hidden" name="account_uid" value="{html.escape(account['account_uid'], quote=True)}">
+<button class="danger" type="submit">清理旧账号登录</button></form></div></div></section>
 <section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/quota" method="post">
 <input type="hidden" name="csrf" value="{csrf_value}"><label>基础月额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="{account['quota_bytes'] // 1024 ** 3}" required></label>
 <button class="primary" type="submit">保存基础额度</button></form></div><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
@@ -5742,7 +5888,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 "/admin/codes",
             }
             account_action = re.fullmatch(
-                r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset|delete)",
+                r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset|cleanup|delete)",
                 target.path,
             )
             device_action = re.fullmatch(
@@ -5863,6 +6009,18 @@ def make_handler(cfg, master_key, public, runtime=None):
                     admin_state.set_flash(token, "success", f"新账号密码（仅显示一次）：{password}")
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-password-reset"
+                    action_target = account_id
+                elif account_action and account_action.group(2) == "cleanup":
+                    account_id = int(account_action.group(1))
+                    result = account_cleanup_for_registration(
+                        cfg["db"], account_id, form.get("account_uid", ""), runtime
+                    )
+                    admin_state.set_flash(
+                        token, "success",
+                        f"旧登录已清理；24 小时内使用重新激活码：{result['code']}",
+                    )
+                    redirect = f"/admin/account/{account_id}"
+                    action_name = "account-cleanup"
                     action_target = account_id
                 elif account_action and account_action.group(2) == "delete":
                     account_id = int(account_action.group(1))
@@ -6122,17 +6280,18 @@ def make_handler(cfg, master_key, public, runtime=None):
 </style></head><body><main>
 <header><p class="brand">Sam’s Hysteria2</p><h1>iOS 激活与导入</h1><p class="lead">激活一次，然后选择 Hiddify 或 Shadowrocket。订阅包含当前可用线路，香港排在第一位。</p></header>
 <section><h2>安装客户端</h2><div class="stores"><a class="store" href="https://apps.apple.com/us/app/hiddify-proxy-vpn/id6596777532">App Store · Hiddify</a><a class="store" href="https://apps.apple.com/us/app/shadowrocket/id932747118">App Store · Shadowrocket</a></div><p class="hint">Hiddify 需要 iOS 15 或以上；Shadowrocket 需要 iOS 13 或以上。能否下载取决于 Apple ID 所在商店，请只从官方 App Store 安装。</p></section>
-<section><h2>激活这台设备</h2><form id="activate"><label>激活码<input id="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_\\-]{16,128}" autocomplete="off" spellcheck="false"></label><label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false"><span class="hint">1–32 位英文字母、数字、点、下划线或连字符</span></label><button class="button primary" type="submit">激活并生成订阅</button><p id="message" class="message" role="status" aria-live="polite"></p></form></section>
+<section><h2>创建账号并激活</h2><form id="activate"><label>激活码<input id="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_\\-]{16,128}" autocomplete="off" spellcheck="false"></label><label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false"><span class="hint">1–32 位英文字母、数字、点、下划线或连字符</span></label><label>自选 tag<input id="tag" required minlength="4" maxlength="4" pattern="[A-Za-z0-9]{4}" spellcheck="false"><span class="hint">4 位英文字母或数字；完整账号为 name#tag</span></label><label>密码<input id="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label><button class="button primary" type="submit">创建账号并生成订阅</button><p id="message" class="message" role="status" aria-live="polite"></p></form></section>
 <section id="result" class="result" hidden><h2 id="identity"></h2><p id="quota"></p><div class="actions"><a id="hiddify" class="button primary" href="#">导入 Hiddify</a><button id="copy-hiddify" class="button" type="button">复制 Hiddify 订阅</button><button id="copy-shadowrocket" class="button" type="button">复制 Shadowrocket 订阅</button></div><ol class="steps"><li>Hiddify 可直接点击导入；失败时复制订阅，在首页选择“+”和“Add from clipboard”。</li><li>Shadowrocket 选择右上角“+”，类型选“Subscribe”，粘贴订阅 URL 后完成。</li><li>线路变更后刷新原订阅即可，无需重新激活；第三方客户端可能保留你上次选择的线路。</li></ol><p class="secret">订阅地址等同密码，请勿分享。两个客户端二选一即可。</p></section>
 <footer><a href="/download/">返回下载页</a></footer>
 <script>
 const form=document.querySelector("#activate"),message=document.querySelector("#message"),result=document.querySelector("#result"),identity=document.querySelector("#identity"),quota=document.querySelector("#quota"),hiddify=document.querySelector("#hiddify"),copyHiddify=document.querySelector("#copy-hiddify"),copyShadowrocket=document.querySelector("#copy-shadowrocket");
 let hiddifyUrl="",shadowrocketUrl="";
 function deviceId(){let value=localStorage.getItem("sam-ios-device-id");if(value&&/^[a-f0-9]{32}$/.test(value))return value;const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);value=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");localStorage.setItem("sam-ios-device-id",value);return value}
+function deviceAuth(){let value=localStorage.getItem("sam-ios-device-auth");if(value&&/^[A-Za-z0-9_-]{43}$/.test(value))return value;const bytes=new Uint8Array(32);crypto.getRandomValues(bytes);value=btoa(String.fromCharCode(...bytes)).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");localStorage.setItem("sam-ios-device-auth",value);return value}
 function formatBytes(value){return(value/1073741824).toFixed(value>=1073741824?0:1)+" GB"}
 async function copy(value){try{await navigator.clipboard.writeText(value);message.textContent="订阅已复制"}catch(_){window.prompt("请长按复制订阅地址",value)}}
 copyHiddify.addEventListener("click",()=>copy(hiddifyUrl));copyShadowrocket.addEventListener("click",()=>copy(shadowrocketUrl));
-form.addEventListener("submit",async event=>{event.preventDefault();message.textContent="正在激活…";result.hidden=true;const submit=form.querySelector("button");submit.disabled=true;try{const response=await fetch("/v1/activate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.querySelector("#code").value.trim(),account_name:document.querySelector("#account").value.trim(),device_id:deviceId(),platform:"ios"})});if(!response.ok)throw new Error("activation");const data=await response.json();const base=location.origin+"/v1/sub/"+encodeURIComponent(data.connection.auth);hiddifyUrl=base;shadowrocketUrl=base+"?format=base64";hiddify.href="hiddify://import/"+base+"#Sam-Hysteria2";identity.textContent=data.account.display_name;quota.textContent="本月 "+formatBytes(data.subscription.used_bytes)+" / "+formatBytes(data.subscription.quota_bytes);document.querySelector("#code").value="";result.hidden=false;message.textContent="激活成功"}catch(_){message.textContent="激活失败，请检查网络、激活码和账号名后重试"}finally{submit.disabled=false}});
+form.addEventListener("submit",async event=>{event.preventDefault();message.textContent="正在创建账号…";result.hidden=true;const submit=form.querySelector("button");submit.disabled=true;try{const response=await fetch("/v1/activate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.querySelector("#code").value.trim(),account_name:document.querySelector("#account").value.trim(),tag:document.querySelector("#tag").value.trim(),password:document.querySelector("#password").value,device_id:deviceId(),device_auth:deviceAuth(),platform:"ios"})});if(!response.ok)throw new Error("activation");const data=await response.json();const base=location.origin+"/v1/sub/"+encodeURIComponent(data.connection.auth);hiddifyUrl=base;shadowrocketUrl=base+"?format=base64";hiddify.href="hiddify://import/"+base+"#Sam-Hysteria2";identity.textContent=data.account.display_name;quota.textContent="本月 "+formatBytes(data.subscription.used_bytes)+" / "+formatBytes(data.subscription.quota_bytes);document.querySelector("#code").value="";result.hidden=false;message.textContent="账号已创建"}catch(_){message.textContent="创建失败，请检查激活码、账号、tag 和密码后重试"}finally{submit.disabled=false}});
 </script></main></body></html>""".encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -8013,10 +8172,8 @@ def self_test():
         source_path = os.path.join(
             tmp, f"Sam-Hysteria-{ANDROID_RELEASE_VERSION}-source.zip"
         )
-        legacy_apk_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-arm64.apk")
-        legacy_source_path = os.path.join(tmp, "Sam-Hysteria-0.2.5-source.zip")
         windows_path = os.path.join(
-            tmp, "Sam-Hysteria2-Windows-0.2.5-x64-setup.exe"
+            tmp, f"Sam-Hysteria2-Windows-{CLIENT_RELEASE_VERSION}-x64-setup.exe"
         )
         macos_path = os.path.join(tmp, MACOS_RELEASE_FILENAME)
         apk_data = b"signed-apk-test"
@@ -8026,10 +8183,6 @@ def self_test():
         with open(apk_path, "wb") as artifact:
             artifact.write(apk_data)
         with open(source_path, "wb") as artifact:
-            artifact.write(source_data)
-        with open(legacy_apk_path, "wb") as artifact:
-            artifact.write(apk_data)
-        with open(legacy_source_path, "wb") as artifact:
             artifact.write(source_data)
         with open(windows_path, "wb") as artifact:
             artifact.write(windows_data)
@@ -8052,19 +8205,12 @@ def self_test():
         }
         validate_download_artifacts(cfg)
         validate_download_artifacts(cfg, require_windows=True)
-        legacy_cfg = {
-            **cfg,
-            "download_apk": legacy_apk_path,
-            "download_apk_sha256": file_sha256(legacy_apk_path),
-            "download_source": legacy_source_path,
-            "download_source_sha256": file_sha256(legacy_source_path),
-        }
+        legacy_cfg = dict(cfg)
         legacy_cfg.pop("download_android_version")
         validate_download_artifacts(legacy_cfg, require_windows=True)
         for invalid_artifacts in (
             {**cfg, "download_version": "0.2.2"},
-            {**cfg, "download_android_version": CLIENT_RELEASE_VERSION},
-            {**cfg, "download_android_version": "0.2.7"},
+            {**cfg, "download_android_version": "0.2.8"},
             {**cfg, "download_apk_sha256": "0" * 64},
             {**cfg, "download_windows": source_path},
         ):
@@ -8116,6 +8262,128 @@ def self_test():
         assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
         assert authenticate(db_path, credential, 1_003) == request["device_id"]
         assert profile(db_path, credential, 1_004)["account"] == first["account"]
+
+        registration_code = code_create(db_path, timestamp=1_010)
+        registration_auth = secrets.token_urlsafe(32)
+        registration = activate(
+            db_path,
+            master,
+            cfg,
+            {
+                "account_name": "registered",
+                "tag": "A123",
+                "password": "register-password",
+                "code": registration_code,
+                "device_id": "registered_device_01",
+                "device_auth": registration_auth,
+                "platform": "android",
+                "client_version": "0.2.6",
+            },
+            1_011,
+        )
+        assert registration["account"]["display_name"] == "registered #A123"
+        assert registration["migration"]["claimed"] is True
+        assert registration["connection"]["auth"] == registration_auth
+        assert activate(
+            db_path,
+            master,
+            cfg,
+            {
+                "account_name": "registered",
+                "tag": "A123",
+                "password": "register-password",
+                "code": registration_code,
+                "device_id": "registered_device_01",
+                "device_auth": registration_auth,
+                "platform": "android",
+                "client_version": "0.2.6",
+            },
+            1_012,
+        )["account"]["display_name"] == "registered #A123"
+        assert verify_account_password(
+            db_path, "registered", "A123", "register-password"
+        ) is not None
+        collision_code = code_create(db_path, timestamp=1_012)
+        try:
+            activate(
+                db_path,
+                master,
+                cfg,
+                {
+                    "account_name": "collision",
+                    "tag": "A123",
+                    "password": "collision-password",
+                    "code": collision_code,
+                    "device_id": "collision_device_01",
+                    "device_auth": secrets.token_urlsafe(32),
+                    "platform": "windows",
+                    "client_version": "0.2.6",
+                },
+                1_013,
+            )
+            raise AssertionError("duplicate tag was accepted")
+        except ActivationError:
+            pass
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT used_at FROM activation_codes WHERE code_hash = ?",
+                (secret_hash(collision_code),),
+            ).fetchone()["used_at"] is None
+            registered = db.execute(
+                "SELECT id, account_uid FROM accounts WHERE tag = 'A123'"
+            ).fetchone()
+            registered_id = registered["id"]
+            period_start, _ = month_bounds(1_014)
+            db.execute(
+                """INSERT INTO usage_monthly
+                       (account_id, period_start, tx, rx, charged_decibytes)
+                     VALUES (?, ?, 10, 20, 300)""",
+                (registered_id, period_start),
+            )
+            db.execute(
+                """INSERT INTO domain_observations
+                       (account_id, bucket_start, hostname, observed_seconds)
+                     VALUES (?, ?, 'example.test', 5)""",
+                (registered_id, 1_000),
+            )
+        cleaned = account_cleanup_for_registration(
+            db_path, registered_id, registered["account_uid"], timestamp=1_015
+        )
+        assert authenticate(db_path, registration_auth, 1_016) is None
+        with closing(db_connect(db_path)) as db:
+            retained = db.execute(
+                """SELECT password_hash,
+                          (SELECT COUNT(*) FROM usage_monthly WHERE account_id = a.id) AS usage,
+                          (SELECT COUNT(*) FROM domain_observations WHERE account_id = a.id) AS domains
+                     FROM accounts a WHERE id = ?""",
+                (registered_id,),
+            ).fetchone()
+            assert tuple(retained) == (None, 1, 1)
+        restored_auth = secrets.token_urlsafe(32)
+        restored = activate(
+            db_path,
+            master,
+            cfg,
+            {
+                "account_name": "registered",
+                "tag": "A123",
+                "password": "restored-password",
+                "code": cleaned["code"],
+                "device_id": "registered_device_02",
+                "device_auth": restored_auth,
+                "platform": "windows",
+                "client_version": "0.2.6",
+            },
+            1_016,
+        )
+        assert restored["account"]["display_name"] == "registered #A123"
+        assert verify_account_password(
+            db_path, "registered", "A123", "restored-password"
+        ) == registered_id
+        with closing(db_connect(db_path)) as db:
+            assert db.execute(
+                "SELECT COUNT(*) FROM accounts WHERE tag = 'A123'"
+            ).fetchone()[0] == 1
         session_hash = secret_hash("alice-api-session")
         unused_migration_hash = secret_hash("alice-unused-migration")
         used_migration_hash = secret_hash("alice-used-migration")
@@ -9973,6 +10241,7 @@ def self_test():
         assert status == 200 and "域名观测" in account_text
         assert "current-connections" in account_text and "5000" in account_text
         assert "最近 48 小时流量审计" in account_text and "迁移与登录" in account_text
+        assert "清理旧账号登录" in account_text
         assert "account-title" in account_text and "永久删除账号" not in account_text
         status, headers, _ = public_request(
             "GET", f"/admin/account/{bob_id}/connections"
@@ -10658,7 +10927,7 @@ def self_test():
             assert os.path.basename(apk_path) in page
             assert "下载 Sam’s Hysteria2 VPN Client" in page
             assert all(platform in page for platform in ("Windows", "macOS", "iOS"))
-            assert "Sam-Hysteria2-Windows-0.2.5-x64-setup.exe" in page
+            assert f"Sam-Hysteria2-Windows-{CLIENT_RELEASE_VERSION}-x64-setup.exe" in page
             assert MACOS_RELEASE_FILENAME in page
             assert "github.com/Samwang-afk/Sam-Hysteria/releases" in page
             assert "未加密 DNS" in page and "明文 HTTP" in page

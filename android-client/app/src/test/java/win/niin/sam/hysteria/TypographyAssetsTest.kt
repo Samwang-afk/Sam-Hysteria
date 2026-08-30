@@ -8,8 +8,8 @@ import java.security.MessageDigest
 class TypographyAssetsTest {
     @Test
     fun releaseUsesPinnedManropeAssets() {
-        assertEquals("0.2.6", BuildConfig.VERSION_NAME)
-        assertEquals(12, BuildConfig.VERSION_CODE)
+        assertEquals("0.2.7", BuildConfig.VERSION_NAME)
+        assertEquals(13, BuildConfig.VERSION_CODE)
         assertEquals(
             "d0639be45d0af36e798172419d7bd173c4bd4f29e2b76cbb69db1d11bf8b0a40",
             sha256(File("src/main/res/font/manrope_variable.ttf")),

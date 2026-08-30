@@ -11,6 +11,13 @@ import java.net.SocketTimeoutException
 
 class ConnectionUiStateTest {
     @Test
+    fun coreRecoveryOnlyRunsForUnexpectedConnectedStop() {
+        assertTrue(shouldRecoverCore(stopping = false, connected = true))
+        assertFalse(shouldRecoverCore(stopping = true, connected = true))
+        assertFalse(shouldRecoverCore(stopping = false, connected = false))
+    }
+
+    @Test
     fun connectionValuesFollowState() {
         assertEquals("已连接", ConnectionUiState(TunnelStatus.CONNECTED).statusText)
         assertEquals("断开", ConnectionUiState(TunnelStatus.CONNECTED).action)

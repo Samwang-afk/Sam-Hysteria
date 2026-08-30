@@ -9,21 +9,21 @@ import org.junit.Test
 class ClientUpdateTest {
     @Test
     fun parsesOptionalOfficialAndroidRelease() {
-        val notice = parseAndroidReleaseManifest(manifest(), "0.2.5", 11)
+        val notice = parseAndroidReleaseManifest(manifest(), "0.2.6", 12)
 
         requireNotNull(notice)
-        assertEquals("0.2.6", notice.version)
+        assertEquals("0.2.7", notice.version)
         assertEquals("Android fixes", notice.notes)
-        assertEquals("https://download.samutcheck.pro/files/Sam-Hysteria-0.2.6-arm64.apk", notice.downloadUrl)
+        assertEquals("https://download.samutcheck.pro/files/Sam-Hysteria-0.2.7-arm64.apk", notice.downloadUrl)
         assertFalse(notice.mandatory)
     }
 
     @Test
     fun minimumSupportedVersionMakesNoticeMandatory() {
         val notice = parseAndroidReleaseManifest(
-            manifest(minimumSupported = "0.2.6"),
-            "0.2.5",
-            11,
+            manifest(minimumSupported = "0.2.7"),
+            "0.2.6",
+            12,
         )
 
         assertTrue(requireNotNull(notice).mandatory)
@@ -31,12 +31,12 @@ class ClientUpdateTest {
 
     @Test
     fun currentOrOlderReleaseDoesNotPrompt() {
-        assertNull(parseAndroidReleaseManifest(manifest(), "0.2.6", 12))
+        assertNull(parseAndroidReleaseManifest(manifest(), "0.2.7", 13))
         assertNull(
             parseAndroidReleaseManifest(
                 manifest(version = "0.2.5", versionCode = 11),
-                "0.2.6",
-                12,
+                "0.2.7",
+                13,
             ),
         )
     }
@@ -93,10 +93,10 @@ class ClientUpdateTest {
     }
 
     private fun manifest(
-        version: String = "0.2.6",
-        versionCode: Int = 12,
+        version: String = "0.2.7",
+        versionCode: Int = 13,
         minimumSupported: String = "0.2.0",
-        url: String = "https://download.samutcheck.pro/files/Sam-Hysteria-0.2.6-arm64.apk",
+        url: String = "https://download.samutcheck.pro/files/Sam-Hysteria-0.2.7-arm64.apk",
         extraAndroidField: String = "",
     ) = """
         {

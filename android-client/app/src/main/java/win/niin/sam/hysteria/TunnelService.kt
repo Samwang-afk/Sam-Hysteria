@@ -71,6 +71,8 @@ class SamApplication : Application() {
 
 internal enum class TunnelStatus { STOPPED, STARTING, CONNECTED }
 
+internal fun shouldRecoverCore(stopping: Boolean, connected: Boolean) = !stopping && connected
+
 internal enum class ActiveCore { TARGET, OLD, NONE }
 
 internal data class SwitchTransactionResult(
@@ -186,7 +188,7 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             }, "vpn-start").start()
         }
-        return Service.START_NOT_STICKY
+        return Service.START_STICKY
     }
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
@@ -677,8 +679,9 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun sendNotification(notification: Notification) = Unit
 
     override fun serviceStop() {
-        if (stopping || !connected) return
+        if (!shouldRecoverCore(stopping, connected)) return
         connected = false
+        TunnelRuntime.update(TunnelStatus.STARTING, "连接中断，正在重连")
         Thread({
             synchronized(lifecycleLock) { recoverAfterCoreStopLocked() }
         }, "vpn-core-recover").start()
@@ -690,18 +693,30 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
             if (ClientUpdateRuntime.isRequired()) throw UpdateRequiredException()
             val store = SessionStore(this)
             val current = store.load() ?: error("missing session")
-            val refreshed = refreshSessionLocked(store, current)
-            sessionAccessError(refreshed)?.let {
+            sessionAccessError(current)?.let {
                 stopTunnelLocked(it)
                 return
             }
-            if (stopping || !hasNewConnection(current, refreshed)) {
-                error("no newer node")
+            try {
+                startCoreLocked(current)
+            } catch (firstError: Exception) {
+                closeCoreLocked()
+                val refreshed = refreshSessionLocked(store, current)
+                if (!hasNewConnection(current, refreshed)) throw firstError
+                sessionAccessError(refreshed)?.let {
+                    stopTunnelLocked(it)
+                    return
+                }
+                startCoreLocked(refreshed)
             }
-            startCoreLocked(refreshed)
+            val active = store.load() ?: current
+            getSystemService(NotificationManager::class.java).notify(
+                NOTIFICATION_ID,
+                notification("${active.connection.nodeId.ifEmpty { "当前节点" }} · 已连接"),
+            )
             TunnelRuntime.update(
                 TunnelStatus.CONNECTED,
-                activeNodeId = refreshed.connection.nodeId,
+                activeNodeId = active.connection.nodeId,
             )
         } catch (error: UpdateRequiredException) {
             if (!stopping) stopTunnelLocked(error.message)

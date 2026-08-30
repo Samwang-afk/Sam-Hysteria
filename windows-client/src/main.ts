@@ -132,9 +132,17 @@ function renderActivation(message = activationError): void {
     <section class="activation">
       <img class="avatar activation-avatar" src="${avatar}" alt="" />
       <p class="eyebrow">DESKTOP CLIENT</p>
-      <h1>登录 Sam's Hysteria2</h1>
-      <p class="activation-copy">使用完整账号（如 sammod#7702）和密码登录。本机会获得独立的设备凭据。</p>
+      <h1>创建或登录账号</h1>
+      <p class="activation-copy">激活码仅用于首次注册；之后使用完整账号和密码登录。</p>
       ${updateNoticePanel()}
+      <form id="activation-form">
+        <label>激活码<input id="code" required minlength="16" maxlength="128" autocomplete="off" spellcheck="false" /></label>
+        <label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false" /><small>1–32 位英文字母、数字、点、下划线或连字符</small></label>
+        <label>自选 tag<input id="tag" required minlength="4" maxlength="4" pattern="[A-Za-z0-9]{4}" spellcheck="false" /><small>4 位英文字母或数字；完整账号为 name#tag</small></label>
+        <label>密码<input id="register-password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" /></label>
+        <button class="primary wide" type="submit">创建账号</button>
+      </form>
+      <p class="eyebrow">已有账号</p>
       <form id="login-form">
         <label>账号<input id="login-identity" required maxlength="37" autocomplete="username" spellcheck="false" placeholder="name#0000" /></label>
         <label>密码<input id="login-password" type="password" required minlength="8" maxlength="128" autocomplete="current-password" /></label>
@@ -142,13 +150,6 @@ function renderActivation(message = activationError): void {
       </form>
       <p class="error" role="status">${message}</p>
       ${canRecover ? '<button id="recovery-button" class="soft wide" type="button">恢复系统代理</button>' : ""}
-      <details class="alternative"><summary>使用一次性激活码</summary>
-        <form id="activation-form">
-          <label>激活码<input id="code" required minlength="16" maxlength="128" autocomplete="off" spellcheck="false" /></label>
-          <label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false" /><small>1–32 位英文字母、数字、点、下划线或连字符</small></label>
-          <button class="soft wide" type="submit">激活</button>
-        </form>
-      </details>
       <details class="alternative"><summary>使用管理员迁移码</summary>${migrationForm("activation")}</details>
     </section>`;
   document.querySelector<HTMLFormElement>("#login-form")!.addEventListener("submit", loginAccount);
@@ -377,8 +378,10 @@ async function activate(event: SubmitEvent): Promise<void> {
   busy = true;
   const code = document.querySelector<HTMLInputElement>("#code")!.value.trim();
   const accountName = document.querySelector<HTMLInputElement>("#account")!.value.trim();
+  const tag = document.querySelector<HTMLInputElement>("#tag")!.value.trim();
+  const password = document.querySelector<HTMLInputElement>("#register-password")!.value;
   try {
-    state = await call<ClientState>("activate", { code, accountName });
+    state = await call<ClientState>("activate", { code, accountName, tag, password });
     activationError = "";
     renderMain();
   } catch (error) {

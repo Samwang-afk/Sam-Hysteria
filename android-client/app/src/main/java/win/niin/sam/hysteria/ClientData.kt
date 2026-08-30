@@ -591,20 +591,25 @@ internal class SessionStore(context: Context) {
 internal object ControlApi {
     private const val BASE_URL = "https://samutcheck.pro"
 
-    suspend fun activate(code: String, accountName: String, deviceId: String): ClientSession =
+    suspend fun register(
+        code: String,
+        accountName: String,
+        tag: String,
+        password: String,
+        device: PendingDevice,
+    ): ClientSession =
         withContext(Dispatchers.IO) {
             val body = JSONObject()
                 .put("code", code)
                 .put("account_name", accountName)
-                .put("device_id", deviceId)
+                .put("tag", tag)
+                .put("password", password)
+                .put("device_id", device.id)
+                .put("device_auth", device.auth)
                 .put("platform", "android")
                 .put("client_version", BuildConfig.VERSION_NAME)
             val response = request(BASE_URL, "POST", "/v1/activate", body = body)
-            ClientSession(
-                response.getJSONObject("account").toAccount(),
-                response.getJSONObject("subscription").toSubscription(),
-                response.getJSONObject("connection").toConnection(),
-            )
+            ClientSession.fromV2(response, device.auth)
         }
 
     suspend fun legacyProfile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {

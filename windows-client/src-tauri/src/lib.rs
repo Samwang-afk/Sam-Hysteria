@@ -1098,14 +1098,20 @@ fn require_supported(
 fn activate_request(
     code: &str,
     account_name: &str,
+    tag: &str,
+    password: &str,
     device_id: &str,
-) -> Result<Session, AccountApiError> {
+    device_auth: &str,
+) -> Result<V2Payload, AccountApiError> {
     let response = api_client()?
         .post(format!("{ACCOUNT_API}/v1/activate"))
         .json(&json!({
             "code": code,
             "account_name": account_name,
+            "tag": tag,
+            "password": password,
             "device_id": device_id,
+            "device_auth": device_auth,
             "platform": PLATFORM,
             "client_version": env!("CARGO_PKG_VERSION"),
         }))
@@ -3370,25 +3376,43 @@ fn dismiss_update(app: AppHandle) -> Result<ClientState, String> {
 }
 
 #[tauri::command]
-fn activate(code: String, account_name: String, app: AppHandle) -> Result<ClientState, String> {
+fn activate(
+    code: String,
+    account_name: String,
+    tag: String,
+    password: String,
+    app: AppHandle,
+) -> Result<ClientState, String> {
     let gate = app.state::<LifecycleGate>();
     let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
-    let (device_id, settings, data_dir) = {
+    let (mut settings, data_dir) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
         if runtime.session.is_some() {
             return Err("客户端已经激活".into());
         }
-        (
-            runtime.settings.device_id.clone(),
-            runtime.settings.clone(),
-            runtime.data_dir.clone(),
-        )
+        (runtime.settings.clone(), runtime.data_dir.clone())
     };
-    let session = account_api_serialized(
+    let (device_id, device_auth) = pending_credentials(&data_dir, &mut settings)?;
+    let response = account_api_serialized(
         &app,
-        activate_request(code.trim(), account_name.trim(), &device_id),
+        activate_request(
+            code.trim(),
+            account_name.trim(),
+            tag.trim(),
+            &password,
+            &device_id,
+            &device_auth,
+        ),
     )?;
+    let session = merge_v2(
+        None,
+        &device_auth,
+        response,
+        "",
+        &settings.known_node_configs,
+    )?;
+    remember_node(&mut settings, &session.connection);
     persist_session_settings(&data_dir, None, &session, &settings)?;
     clear_pending_auth(&data_dir);
     let runtime_state = app.state::<Mutex<Runtime>>();
@@ -4244,7 +4268,7 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         ));
         assert!(root.join(UPDATE_REQUIRED_MARKER).exists());
-        assert!(!load_update_required_marker_for_version(&root, "0.2.7"));
+        assert!(!load_update_required_marker_for_version(&root, "0.2.8"));
         assert!(!root.join(UPDATE_REQUIRED_MARKER).exists());
         fs::remove_dir(root).unwrap();
     }
@@ -4255,7 +4279,7 @@ mod tests {
             std::env::temp_dir().join(format!("sam-update-notice-{}", random_hex(8).unwrap()));
         fs::create_dir(&root).unwrap();
         let notice = UpdateNotice {
-            version: "0.2.7".into(),
+            version: "0.2.8".into(),
             mandatory: true,
             notes: "Required release".into(),
             url: "https://download.samutcheck.pro/files/update.exe".into(),
@@ -4515,7 +4539,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.6");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.7");
     }
 
     #[test]

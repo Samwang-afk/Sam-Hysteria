@@ -318,13 +318,16 @@ fun SamHysteriaApp() {
                         },
                     )
                 } else {
-                    ActivationScreen(
+                    RegistrationScreen(
                         onShowLogin = { showAccountEntry = true },
-                    ) { code, accountName, onResult ->
+                    ) { code, accountName, tag, password, onResult ->
                         scope.launch {
                             try {
-                                val activated = ControlApi.activate(code, accountName, store.deviceId())
-                                val committed = store.save(activated)
+                                val device = store.pendingDevice()
+                                val activated = ControlApi.register(
+                                    code, accountName, tag, password, device,
+                                )
+                                val committed = store.save(activated, device.id)
                                 tip = store.tipForLaunch()
                                 session = committed
                                 onResult(null)
@@ -498,33 +501,38 @@ fun SamHysteriaApp() {
 }
 
 @Composable
-private fun ActivationScreen(
+private fun RegistrationScreen(
     onShowLogin: () -> Unit,
-    onActivate: (String, String, (String?) -> Unit) -> Unit,
+    onRegister: (String, String, String, String, (String?) -> Unit) -> Unit,
 ) {
     var code by remember { mutableStateOf("") }
     var account by remember { mutableStateOf("") }
+    var tag by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun submit() {
         if (loading) return
         if (!Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$").matches(account) ||
-            !Regex("^[A-Za-z0-9_-]{16,128}$").matches(code)
+            !Regex("^[A-Za-z0-9_-]{16,128}$").matches(code) ||
+            !Regex("^[A-Za-z0-9]{4}$").matches(tag) ||
+            password.length !in 8..128
         ) {
-            error = "请检查账号名和激活码"
+            error = "请检查激活码、账号、tag 和密码"
             return
         }
         loading = true
         error = null
-        onActivate(code, account) { message ->
+        onRegister(code, account, tag, password) { message ->
             loading = false
             error = message
         }
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 28.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
+            .navigationBarsPadding().padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
         Image(
@@ -534,9 +542,9 @@ private fun ActivationScreen(
             modifier = Modifier.size(72.dp).clip(CircleShape).border(8.dp, Color(0xFFE2EDDD), CircleShape),
         )
         Spacer(Modifier.height(24.dp))
-        Text("激活 Sam's Hysteria2", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
+        Text("创建 Sam's Hysteria2 账号", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(8.dp))
-        Text("输入一次性激活码和账号名。流量额度以账号套餐为准。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Text("激活码仅在注册时使用，之后使用完整账号和密码登录。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(28.dp))
         OutlinedTextField(
             value = code,
@@ -555,6 +563,26 @@ private fun ActivationScreen(
             label = { Text("账号名") },
             supportingText = { Text("1–32 位英文字母、数字、点、下划线或连字符") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        )
+        Spacer(Modifier.height(14.dp))
+        OutlinedTextField(
+            value = tag,
+            onValueChange = { tag = it.trim().take(4) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("自选 tag") },
+            supportingText = { Text("4 位英文字母或数字；完整账号为 name#tag") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        )
+        Spacer(Modifier.height(14.dp))
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("密码（至少 8 位）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }),
         )
@@ -572,7 +600,7 @@ private fun ActivationScreen(
             if (loading) {
                 CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
             } else {
-                Text("激活", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text("创建账号", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
         }
         TextButton(onClick = onShowLogin, modifier = Modifier.align(Alignment.CenterHorizontally)) {
@@ -664,7 +692,7 @@ private fun AccountEntryScreen(
             else Text(if (migrationCode.isEmpty()) "登录" else "使用迁移码", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
         TextButton(onClick = onBack, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-            Text("返回激活")
+            Text("返回创建账号")
         }
     }
 }
