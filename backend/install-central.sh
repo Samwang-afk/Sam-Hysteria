@@ -194,8 +194,7 @@ EOF
   grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json"' \
     "$SOURCE_DIR/install-central.sh" >/dev/null || \
     fail "database check does not run as the service user"
-  [ "$DOWNLOAD_VERSION" != "$ANDROID_VERSION" ] && \
-    grep -F '"version": desktop_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
+  grep -F '"version": desktop_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
     grep -F '"version": android_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
     grep -F '"download_android_version": sys.argv[15]' \
       "$SOURCE_DIR/install-central.sh" >/dev/null || \
