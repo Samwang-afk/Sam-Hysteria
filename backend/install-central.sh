@@ -194,6 +194,9 @@ EOF
   grep -F 'runuser -u "$SERVICE_USER" -- /usr/bin/python3 - "$CONFIG_DIR/config.json"' \
     "$SOURCE_DIR/install-central.sh" >/dev/null || \
     fail "database check does not run as the service user"
+  grep -F 'install_atomic "$SOURCE_DIR/validate-migration.py" "$APP_DIR/validate-migration.py" 0755 root root' \
+    "$SOURCE_DIR/install-central.sh" >/dev/null || \
+    fail "migration validator is not installed with the control plane"
   grep -F '"version": desktop_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
     grep -F '"version": android_version' "$SOURCE_DIR/install-central.sh" >/dev/null && \
     grep -F '"download_android_version": sys.argv[15]' \
@@ -785,6 +788,7 @@ fi
 
 install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
 install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
+install_atomic "$SOURCE_DIR/validate-migration.py" "$APP_DIR/validate-migration.py" 0755 root root
 install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root
 install_atomic "$SOURCE_DIR/static/admin/manrope-latin.woff2" "$APP_DIR/static/admin/manrope-latin.woff2" 0644 root root
 install_atomic "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" "$APP_DIR/THIRD-PARTY-NOTICES.md" 0644 root root
