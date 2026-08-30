@@ -4565,6 +4565,10 @@ class AdminState:
             self.failures_by_ip.setdefault(address, []).append(timestamp)
             self.global_failures.append(timestamp)
 
+    def clear_failures(self, address):
+        with self.lock:
+            self.failures_by_ip.pop(address, None)
+
     def create_session(self, version, timestamp):
         with self.lock:
             self._prune_sessions(timestamp)
@@ -5869,6 +5873,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                         print(f"admin login failed source={address}", file=sys.stderr, flush=True)
                         self.send_admin_html(401, admin_login_page("账号或密码错误"))
                         return True
+                    admin_state.clear_failures(address)
                     token, _ = admin_state.create_session(version, timestamp)
                     cookies = (
                         "sam_admin=; Path=/admin; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
@@ -10569,6 +10574,12 @@ def self_test():
         assert session_state.session(expired_token, 1, ADMIN_SESSION_SECONDS) is None
         tokens = [session_state.create_session(1, index)[0] for index in range(33)]
         assert session_state.session(tokens[0], 1, 34) is None
+        reset_state = AdminState()
+        for _ in range(5):
+            reset_state.record_failure("192.0.2.1", 100)
+        assert reset_state.rate_limited("192.0.2.1", 100)
+        reset_state.clear_failures("192.0.2.1")
+        assert not reset_state.rate_limited("192.0.2.1", 100)
         global_limit = AdminState()
         for index in range(30):
             global_limit.record_failure(f"192.0.2.{index}", 100)
