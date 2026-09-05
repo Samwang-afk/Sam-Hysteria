@@ -65,3 +65,13 @@ RTT 当前实现覆盖已部署的 IPv4 节点。CPU 数据由节点采样，超
 - 从生产 SQLite 在线备份新的隔离副本，包含 20 个账号、29 台设备、5 个节点。以实际 `sam-control` 用户、真实配置副本、真实候选产物运行 `control.py central-serve`，仅监听 `127.0.0.1:18929`。
 - Portal/Docs 全部静态资源、文档数据、未登录拒绝、测试账号登录、未挂载状态、挂载 200 GB、追加 50 GB 不延长到期日、订阅 HTTP 响应、Host 隔离与注销后会话失效通过；数据库完整性和外键检查通过。账号和额度操作只在副本执行，未验证真实隧道。
 - 首次演练因备份脚本未显式关闭 SQLite 连接而影响服务用户打开副本，已修正并重新演练通过。候选进程在检查后关闭；生产 `sam-control` 仍为 active。证据 `output/readiness-0.2.9/candidate-startup.json`，复验脚本 `stage-candidate-remote.py`。
+
+## 观测器服务权限与节点升级前检查
+
+- 使用 `sam-benchmark.service` 的实际权限与沙箱属性执行一次 transient systemd 任务，仅更换候选代码、配置和数据库路径。`PrivateTmp`、服务用户、只读系统及能力限制均保留。第一次将候选代码放在 `/var/tmp` 导致它被 PrivateTmp 隔离；随后放到独立 `/opt/sam-candidate-0.2.9` 并复验成功，没有放宽服务沙箱。
+- 五个节点的 RTT、网站响应、1 MiB 下载平均速率实测成功，记录写入候选 SQLite，Docs 数据方法读回五组结果。任务 21.748 秒完成，内存峰值 52.1 MiB，随后退出；未安装线上定时器。证据 `output/readiness-0.2.9/benchmark-service.json`。
+- 对四台可管理节点只读采样 `/proc/stat`，使用候选 Agent 的原始 CPU 函数和 15 秒间隔，结果范围 0–1%，均为有效整数。证据 `live-cpu.json`。这验证采样算法可在真实节点运行，不代表心跳摄取已部署。
+- 四台 Evoxt 节点的 Agent / Hysteria 均 active，现网 Agent 源码哈希相同。现网控制面的 `validate_heartbeat` 不接受 `cpu_percent`：必须先切换控制面，再更新 Agent；不能直接升级 Agent 后把鉴权检查成功当作心跳兼容证据。
+- 香港游戏节点 `221.128.248.74` 拒绝现有 SSH 密钥（仅提供 password 验证）。它的探针测速成功，但管理访问、Agent 更新与真实 CPU 验收仍缺访问条件；已向用户询问管理入口。
+- 当前 ADB 没有连接设备；OnePlus 真机问题仍待实际设备。旧 Windows 客户端和 sing-box 的 PID 仍为 71964 / 91444。
+- 找到发布脚本所需的现有独立 status 项目：`C:/Users/wangm/Documents/ChatGPT/Sam‘s Private Shadowsocks/sites/sams-system-status`。五个必需文件及已有 `dist/client/index.html` 均存在，可作为 `STATUS_SOURCE_DIR`；未将该独立项目擅自并入统一仓库，也未更改其页面或监测配置。
