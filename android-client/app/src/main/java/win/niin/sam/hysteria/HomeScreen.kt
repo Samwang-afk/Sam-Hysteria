@@ -76,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,6 +99,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import io.nekohasekai.libbox.Libbox
@@ -174,7 +177,10 @@ internal data class ConnectionUiState(
 fun SamHysteriaApp() {
     val context = LocalContext.current
     val store = remember { SessionStore(context) }
-    var session by remember { mutableStateOf(store.load()) }
+    var session by remember { mutableStateOf<ClientSession?>(null) }
+    var sessionLoaded by remember { mutableStateOf(false) }
+    var storageError by remember { mutableStateOf<String?>(null) }
+    var storageRetry by remember { mutableIntStateOf(0) }
     var showAccountEntry by remember { mutableStateOf(true) }
     var accountNotice by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -197,6 +203,7 @@ fun SamHysteriaApp() {
             nodes = ControlApi.nodes(current)
             nodeError = null
         } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             nodeError = error.message ?: "线路列表暂时无法加载"
         } finally {
             nodesLoading = false
@@ -204,16 +211,19 @@ fun SamHysteriaApp() {
     }
 
     suspend fun refreshStoppedSession(): ClientSession {
-        val expected = store.load() ?: throw IllegalStateException("需要重新登录")
-        val candidate = ControlApi.refresh(expected, store.deviceId())
+        val expected = withContext(Dispatchers.IO) { store.load() } ?: throw IllegalStateException("需要重新登录")
+        val candidate = ControlApi.refresh(expected)
         if (candidate.connection != expected.connection) {
             Libbox.checkConfig(SingBoxConfig.build(candidate.connection))
         }
-        return store.commitRefreshedSession(expected, candidate)
+        return withContext(Dispatchers.IO) { store.commitRefreshedSession(expected, candidate) }
     }
 
-    LaunchedEffect(sessionRevision) {
-        if (sessionRevision > 0) store.load()?.let { session = it }
+    LaunchedEffect(sessionRevision, storageRetry) {
+        withContext(Dispatchers.IO) { runCatching { store.load() } }
+            .onSuccess { session = it; storageError = null }
+            .onFailure { storageError = it.message }
+        sessionLoaded = true
     }
 
     LaunchedEffect(session?.accountSession?.token) {
@@ -227,7 +237,7 @@ fun SamHysteriaApp() {
     LaunchedEffect(session, tunnelStatus, updateRequired) {
         val denied = session?.let(::sessionAccessError)
         accountNotice = accountAccessNotice(session, updateRequired)
-        if (denied != null && tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop(context)
+        if (denied != null && tunnelStatus == TunnelStatus.CONNECTED) TunnelService.stop()
     }
 
     LaunchedEffect(tunnelStatus) {
@@ -280,20 +290,30 @@ fun SamHysteriaApp() {
 
     SamTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            if (activeSession == null) {
+            if (!sessionLoaded) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            } else if (storageError != null) {
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(24.dp),
+                    verticalArrangement = Arrangement.Center) {
+                    Text("账号暂时无法读取", style = MaterialTheme.typography.headlineSmall)
+                    Text(storageError.orEmpty(), modifier = Modifier.padding(vertical = 16.dp))
+                    Button(onClick = { storageRetry += 1 }) { Text("重试") }
+                }
+            } else if (activeSession == null) {
                 if (showAccountEntry) {
                     AccountEntryScreen(
                         onBack = { showAccountEntry = false },
                         onSubmit = { identity, password, onResult ->
                             scope.launch {
                                 try {
-                                    val device = store.pendingDevice()
+                                    val device = withContext(Dispatchers.IO) { store.pendingDevice() }
                                     val loggedIn = ControlApi.login(identity, password, device)
-                                    val committed = store.save(loggedIn, device.id)
+                                    val committed = withContext(Dispatchers.IO) { store.save(loggedIn, device.id) }
                                     accountNotice = null
                                     session = committed
                                     onResult(null)
                                 } catch (error: Exception) {
+                                    if (error is kotlinx.coroutines.CancellationException) throw error
                                     onResult(error.message ?: "登录失败，请重试")
                                 }
                             }
@@ -305,14 +325,15 @@ fun SamHysteriaApp() {
                     ) { code, accountName, tag, password, onResult ->
                         scope.launch {
                             try {
-                                val device = store.pendingDevice()
+                                val device = withContext(Dispatchers.IO) { store.pendingDevice() }
                                 val activated = ControlApi.register(
                                     code, accountName, tag, password, device,
                                 )
-                                val committed = store.save(activated, device.id)
+                                val committed = withContext(Dispatchers.IO) { store.save(activated, device.id) }
                                 session = committed
                                 onResult(null)
                             } catch (error: Exception) {
+                                if (error is kotlinx.coroutines.CancellationException) throw error
                                 onResult(error.message ?: "激活失败，请重试")
                             }
                         }
@@ -330,7 +351,7 @@ fun SamHysteriaApp() {
                             return@HomeScreen
                         }
                         if (tunnelStatus != TunnelStatus.STOPPED) {
-                            TunnelService.refresh(context)
+                            TunnelService.refresh()
                             onResult(null)
                             return@HomeScreen
                         }
@@ -341,6 +362,7 @@ fun SamHysteriaApp() {
                                 session = committed
                                 onResult(null)
                             } catch (error: Exception) {
+                                if (error is kotlinx.coroutines.CancellationException) throw error
                                 onResult(error.message ?: "同步失败，请重试")
                             }
                         }
@@ -348,13 +370,20 @@ fun SamHysteriaApp() {
                     onLogin = { password, onResult ->
                         scope.launch {
                             try {
-                                val committed = store.update {
-                                    ControlApi.login(it, store.deviceId(), password)
+                                val current = withContext(Dispatchers.IO) { store.load() }
+                                    ?: throw IllegalStateException("需要重新登录")
+                                val committed = if (current.accountSession == null || current.migration?.claimed != true) {
+                                    val device = withContext(Dispatchers.IO) { store.pendingDevice() }
+                                    val candidate = ControlApi.login(current.account.identity, password, device)
+                                    withContext(Dispatchers.IO) { store.commitLogin(current, candidate, device.id) }
+                                } else {
+                                    store.update { ControlApi.login(it, store.deviceId(), password) }
                                 }
                                 accountNotice = null
                                 session = committed
                                 onResult(null)
                             } catch (error: Exception) {
+                                if (error is kotlinx.coroutines.CancellationException) throw error
                                 onResult(error.message ?: "登录失败，请重试")
                             }
                         }
@@ -362,7 +391,7 @@ fun SamHysteriaApp() {
                     onToggle = {
                         when (tunnelStatus) {
                             TunnelStatus.STOPPED -> connect()
-                            TunnelStatus.CONNECTED -> TunnelService.stop(context)
+                            TunnelStatus.CONNECTED -> TunnelService.stop()
                             TunnelStatus.STARTING -> Unit
                         }
                     },
@@ -390,7 +419,7 @@ fun SamHysteriaApp() {
                     if (node.nodeId == currentId) {
                         showNodeSheet = false
                     } else if (tunnelStatus == TunnelStatus.CONNECTED) {
-                        TunnelService.switchNode(context, node.nodeId)
+                        TunnelService.switchNode(node.nodeId)
                         showNodeSheet = false
                     } else if (tunnelStatus == TunnelStatus.STARTING) {
                         nodeError = "请等待当前操作完成"
@@ -399,12 +428,13 @@ fun SamHysteriaApp() {
                             selectingNodeId = node.nodeId
                             nodeError = null
                             try {
-                                val expected = store.load() ?: throw IllegalStateException("需要重新登录")
+                                val expected = withContext(Dispatchers.IO) { store.load() } ?: throw IllegalStateException("需要重新登录")
                                 val target = ControlApi.nodeConfig(expected, node.nodeId)
                                 Libbox.checkConfig(SingBoxConfig.build(target))
-                                session = store.commitSelectedConnection(expected, target)
+                                session = withContext(Dispatchers.IO) { store.commitSelectedConnection(expected, target) }
                                 showNodeSheet = false
                             } catch (error: Exception) {
+                                if (error is kotlinx.coroutines.CancellationException) throw error
                                 nodeError = error.message ?: "切换线路失败"
                             } finally {
                                 selectingNodeId = null
@@ -656,7 +686,7 @@ private fun HomeScreen(
         ConnectionCard(connection, currentNode, premiumLine, error, onToggle, onOpenNodes)
         Spacer(Modifier.height(12.dp))
         TrafficCard(session)
-        if (session.migration?.claimed != true || accountNotice != null) {
+        if (accountLoginRequired(session) || accountNotice != null) {
             Spacer(Modifier.height(12.dp))
             AccountAccessCard(
                 session,

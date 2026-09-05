@@ -20,10 +20,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (TunnelRuntime.status == TunnelStatus.CONNECTED) TunnelService.refresh(this)
+        if (TunnelRuntime.status == TunnelStatus.CONNECTED) TunnelService.refresh()
         updateCheckJob?.cancel()
         updateCheckJob = lifecycleScope.launch {
-            ClientUpdateChecker(this@MainActivity).checkIfDue()?.let(ClientUpdateRuntime::publish)
+            try {
+                ClientUpdateChecker(this@MainActivity).checkIfDue()?.let(ClientUpdateRuntime::publish)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // A local update-check failure must not terminate the resumed Activity.
+            }
         }
         accountRefreshJob?.cancel()
         accountRefreshJob = lifecycleScope.launch {

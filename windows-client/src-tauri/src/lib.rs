@@ -51,7 +51,8 @@ use windows::{
 const ACCOUNT_API: &str = "https://samutcheck.pro";
 const RELEASE_MANIFEST_URL: &str = "https://download.samutcheck.pro/release.json";
 const DOWNLOAD_HOST: &str = "download.samutcheck.pro";
-const ACCOUNT_AUTH_ERROR: &str = "账号验证失败，旧连接已保留";
+const ACCOUNT_AUTH_ERROR: &str =
+    "账号登录已失效，请重新登录；未设置密码请前往 United Portal。账号资料已保留";
 const CLIENT_UPDATE_MESSAGE: &str =
     "当前客户端版本过低，必须更新后才能继续。请打开 https://download.samutcheck.pro/ 下载最新版。";
 const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -240,6 +241,7 @@ struct Settings {
 #[serde(rename_all = "camelCase")]
 struct ClientState {
     activated: bool,
+    reauth_required: bool,
     account: String,
     used_bytes: u64,
     quota_bytes: u64,
@@ -396,6 +398,7 @@ impl Drop for CoreProcess {
 }
 
 struct Runtime {
+    session_load_error: String,
     data_dir: PathBuf,
     settings: Settings,
     session: Option<Session>,
@@ -444,7 +447,10 @@ impl Runtime {
             settings.tip_seen = true;
             FIRST_TIP.to_string()
         };
-        let session = load_session(&data_dir);
+        let (session, session_load_error) = match load_session(&data_dir) {
+            Ok(session) => (session, String::new()),
+            Err(error) => (None, error),
+        };
         if let Some(session) = session.as_ref() {
             remember_node(&mut settings, &session.connection);
         }
@@ -469,6 +475,7 @@ impl Runtime {
             }
         };
         Ok(Self {
+            session_load_error,
             data_dir,
             settings,
             session,
@@ -503,6 +510,8 @@ impl Runtime {
             .unwrap_or_default();
         ClientState {
             activated: self.session.is_some(),
+            reauth_required: self.session.as_ref().is_some_and(account_login_required)
+                || self.migration_error == ACCOUNT_AUTH_ERROR,
             account,
             used_bytes: used,
             quota_bytes: quota,
@@ -650,12 +659,25 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn read_session_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("暂时无法读取已保存的账号，请重试；账号资料未删除".into()),
+    }
+}
+
+fn decode_saved_session(bytes: &[u8]) -> Result<Session, String> {
+    serde_json::from_slice(bytes).map_err(|_| "已保存的账号资料无法解析；原文件已保留".into())
+}
+
 #[cfg(target_os = "windows")]
-fn load_session(data_dir: &Path) -> Option<Session> {
-    fs::read(data_dir.join("session.bin"))
-        .ok()
-        .and_then(|bytes| unprotect(&bytes).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+fn load_session(data_dir: &Path) -> Result<Option<Session>, String> {
+    let Some(bytes) = read_session_file(&data_dir.join("session.bin"))? else {
+        return Ok(None);
+    };
+    let plain = unprotect(&bytes).map_err(|_| "暂时无法解锁已保存的账号，请重试".to_string())?;
+    decode_saved_session(&plain).map(Some)
 }
 
 #[cfg(target_os = "windows")]
@@ -665,26 +687,27 @@ fn store_session(data_dir: &Path, session: &Session) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn load_session(data_dir: &Path) -> Option<Session> {
+fn load_session(data_dir: &Path) -> Result<Option<Session>, String> {
     let path = data_dir.join("session.json");
-    if let Some(session) = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
-        return Some(session);
+    if let Some(bytes) = read_session_file(&path)? {
+        return decode_saved_session(&bytes).map(Some);
     }
-    let bytes = get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?;
-    let session = serde_json::from_slice(&bytes).ok()?;
-    let _ = atomic_private_write(&path, &bytes);
-    Some(session)
+    let bytes = match get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        Ok(bytes) => bytes,
+        Err(error) if error.code() == -25300 => return Ok(None), // errSecItemNotFound
+        Err(_) => return Err("无法访问 macOS 钥匙串，请解锁后重试；账号资料未删除".into()),
+    };
+    let session = decode_saved_session(&bytes)?;
+    atomic_private_write(&path, &bytes)?;
+    Ok(Some(session))
 }
 
 #[cfg(target_os = "macos")]
 fn store_session(data_dir: &Path, session: &Session) -> Result<(), String> {
     let secret = serde_json::to_vec(session).map_err(|error| error.to_string())?;
-    atomic_private_write(&data_dir.join("session.json"), &secret)?;
-    let _ = set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &secret);
-    Ok(())
+    // The private 0600 file is authoritative after importing older Keychain storage.
+    // Avoid a Keychain access prompt during every connection/profile save.
+    atomic_private_write(&data_dir.join("session.json"), &secret)
 }
 
 #[cfg(target_os = "windows")]
@@ -772,9 +795,12 @@ fn clear_stored_session(data_dir: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn clear_stored_session(data_dir: &Path) -> Result<(), String> {
-    remove_file_if_exists(&data_dir.join("session.json"))?;
-    delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|error| format!("无法回滚登录凭据：{error}"))
+    match delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        Ok(()) => {}
+        Err(error) if error.code() == -25300 => {}
+        Err(error) => return Err(format!("无法删除钥匙串凭据，账号资料已保留：{error}")),
+    }
+    remove_file_if_exists(&data_dir.join("session.json"))
 }
 
 fn store_settings(data_dir: &Path, settings: &Settings) -> Result<(), String> {
@@ -1141,19 +1167,6 @@ fn v2_response(request: reqwest::blocking::RequestBuilder) -> Result<V2Payload, 
         .map_err(|_| AccountApiError::Other("账号服务响应无效，旧连接已保留".into()))
 }
 
-fn upgrade_request(auth: &str, device_id: &str) -> Result<V2Payload, AccountApiError> {
-    v2_response(
-        api_client()?
-            .post(format!("{ACCOUNT_API}/api/v2/session/upgrade"))
-            .bearer_auth(auth)
-            .json(&json!({
-                "device_id": device_id,
-                "platform": PLATFORM,
-                "client_version": env!("CARGO_PKG_VERSION"),
-            })),
-    )
-}
-
 fn versioned_authenticated_request(
     request: reqwest::blocking::RequestBuilder,
     token: &str,
@@ -1251,40 +1264,6 @@ fn login_request(
                 "platform": PLATFORM,
                 "client_version": env!("CARGO_PKG_VERSION"),
             })),
-    )
-}
-
-fn claim_request(token: &str, password: &str) -> Result<V2Payload, AccountApiError> {
-    v2_response(
-        api_client()?
-            .post(format!("{ACCOUNT_API}/api/v2/account/claim"))
-            .bearer_auth(token)
-            .json(&json!({"password": password})),
-    )
-}
-
-fn migration_request(
-    identity: &str,
-    migration_code: &str,
-    password: &str,
-    device_id: &str,
-    device_auth: &str,
-) -> Result<V2Payload, AccountApiError> {
-    let mut body = json!({
-        "identity": normalize_identity(identity),
-        "migration_code": migration_code,
-        "device_id": device_id,
-        "device_auth": device_auth,
-        "platform": PLATFORM,
-        "client_version": env!("CARGO_PKG_VERSION"),
-    });
-    if !password.is_empty() {
-        body["password"] = json!(password);
-    }
-    v2_response(
-        api_client()?
-            .post(format!("{ACCOUNT_API}/api/v2/account/claim/migration"))
-            .json(&body),
     )
 }
 
@@ -1462,19 +1441,11 @@ fn merge_v2(
 
 fn refresh_candidate(
     session: &Session,
-    device_id: &str,
     selected_node_id: &str,
     known: &BTreeMap<String, KnownNodeConfig>,
 ) -> Result<Session, AccountApiError> {
-    let response = match session.account_session.as_ref() {
-        Some(account_session) => match v2_profile_request(&account_session.token) {
-            Err(error) if should_retry_upgrade(session, &error) => {
-                upgrade_request(&session.connection.auth, device_id)
-            }
-            result => result,
-        },
-        None => upgrade_request(&session.connection.auth, device_id),
-    }?;
+    let token = account_token(session).map_err(AccountApiError::Other)?;
+    let response = v2_profile_request(token)?;
     let candidate = merge_v2(
         Some(session),
         &session.connection.auth,
@@ -1516,9 +1487,32 @@ fn resolve_selected_connection(
         .map_err(AccountApiError::Other)
 }
 
-fn should_retry_upgrade(session: &Session, error: &AccountApiError) -> bool {
-    matches!(error, AccountApiError::Other(message) if message == ACCOUNT_AUTH_ERROR)
-        && !session.migration.claimed
+fn account_login_required(session: &Session) -> bool {
+    session.account_session.is_none() || !session.migration.claimed
+}
+
+fn account_token(session: &Session) -> Result<&str, String> {
+    if account_login_required(session) {
+        return Err(ACCOUNT_AUTH_ERROR.into());
+    }
+    Ok(&session
+        .account_session
+        .as_ref()
+        .expect("account checked above")
+        .token)
+}
+
+fn connection_after_refresh(
+    current: &Session,
+    result: Result<Session, AccountApiError>,
+) -> Result<Session, AccountApiError> {
+    account_token(current).map_err(AccountApiError::Other)?;
+    match result {
+        Err(AccountApiError::Other(message)) if message != ACCOUNT_AUTH_ERROR => {
+            Ok(current.clone())
+        }
+        result => result,
+    }
 }
 
 fn access_error(access: &Access) -> Option<&'static str> {
@@ -2756,7 +2750,7 @@ fn refresh_profile_quiet(app: &AppHandle) {
         let Some(session) = runtime.session.as_ref() else {
             return;
         };
-        if session.account_session.is_none() {
+        if account_login_required(session) {
             return;
         }
         session.clone()
@@ -2774,7 +2768,15 @@ fn refresh_profile_quiet(app: &AppHandle) {
                 mark_update_required_serialized(app);
             };
         }
-        Err(AccountApiError::Other(_)) => {}
+        Err(AccountApiError::Other(error)) => {
+            if error == ACCOUNT_AUTH_ERROR {
+                if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                    if same_session(runtime.session.as_ref(), Some(&expected_session)) {
+                        runtime.migration_error = error;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2983,28 +2985,32 @@ fn connect_serialized(app: &AppHandle) -> Result<ClientState, String> {
         if connection_is_pending(&runtime.status) {
             return Err("连接操作正在进行".into());
         }
-        let session = runtime.session.clone().ok_or("请先激活")?;
+        let session = runtime.session.clone().ok_or("请先登录")?;
         runtime.status = "authenticating".into();
         runtime.error.clear();
         (session, runtime.settings.clone(), runtime.data_dir.clone())
     };
     let _ = app.emit("runtime-updated", "authenticating");
 
-    let candidate = match refresh_candidate(
+    let refreshed = refresh_candidate(
         &old_session,
-        &old_settings.device_id,
         &old_settings.selected_node_id,
         &old_settings.known_node_configs,
-    ) {
-        Ok(candidate) => candidate,
-        Err(AccountApiError::UpdateRequired) => {
-            return Err(mark_update_required_serialized(app));
+    );
+    if let Err(AccountApiError::Other(error)) = &refreshed {
+        if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+            runtime.migration_error = error.clone();
         }
+    }
+    let candidate = match connection_after_refresh(&old_session, refreshed) {
+        Ok(candidate) => candidate,
+        Err(AccountApiError::UpdateRequired) => return Err(mark_update_required_serialized(app)),
         Err(AccountApiError::Other(error)) => {
             if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
-                runtime.migration_error = error;
+                runtime.status = "error".into();
+                runtime.error = error.clone();
             }
-            old_session.clone()
+            return Err(error);
         }
     };
     if let Some(error) = session_error(&candidate).map(str::to_string) {
@@ -3235,7 +3241,7 @@ fn refresh_account_serialized(app: &AppHandle) -> Result<ClientState, String> {
         let runtime_state = app.state::<Mutex<Runtime>>();
         let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
         (
-            runtime.session.clone().ok_or("请先激活或登录")?,
+            runtime.session.clone().ok_or("请先登录")?,
             runtime.settings.clone(),
             runtime.data_dir.clone(),
             runtime.core.is_some(),
@@ -3243,7 +3249,6 @@ fn refresh_account_serialized(app: &AppHandle) -> Result<ClientState, String> {
     };
     let candidate = match refresh_candidate(
         &current,
-        &settings.device_id,
         &settings.selected_node_id,
         &settings.known_node_configs,
     ) {
@@ -3294,12 +3299,7 @@ fn select_node_serialized(app: &AppHandle, requested: &str) -> Result<ClientStat
             runtime.settings.clone(),
         )
     };
-    let token = current
-        .account_session
-        .as_ref()
-        .ok_or("请先完成账号升级")?
-        .token
-        .clone();
+    let token = account_token(&current)?.to_string();
     let remote = account_api_serialized(app, node_config_request(&token, requested))?;
     let candidate =
         merge_node_connection(&current, requested, remote, &settings.known_node_configs)?;
@@ -3310,16 +3310,36 @@ fn select_node_serialized(app: &AppHandle, requested: &str) -> Result<ClientStat
 }
 
 #[tauri::command]
-fn get_state(app: AppHandle) -> Result<ClientState, String> {
-    let gate = app.state::<LifecycleGate>();
-    if let Ok(_guard) = gate.0.try_lock() {
-        refresh_runtime(&app);
-    }
-    Ok(app
-        .state::<Mutex<Runtime>>()
-        .lock()
-        .map_err(|_| "state lock failed")?
-        .state())
+async fn get_state(app: AppHandle) -> Result<ClientState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<LifecycleGate>();
+        {
+            let runtime_state = app.state::<Mutex<Runtime>>();
+            let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+            if !runtime.session_load_error.is_empty() {
+                match load_session(&runtime.data_dir) {
+                    Ok(session) => {
+                        if let Some(session) = session.as_ref() {
+                            remember_node(&mut runtime.settings, &session.connection);
+                        }
+                        runtime.session = session;
+                        runtime.session_load_error.clear();
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Ok(_guard) = gate.0.try_lock() {
+            refresh_runtime(&app);
+        }
+        Ok(app
+            .state::<Mutex<Runtime>>()
+            .lock()
+            .map_err(|_| "state lock failed")?
+            .state())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(target_os = "windows")]
@@ -3339,6 +3359,11 @@ fn open_official_download(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("无法打开系统浏览器：{error}"))
+}
+
+#[tauri::command]
+fn open_portal() -> Result<(), String> {
+    open_official_download("https://united.samutcheck.pro/")
 }
 
 #[tauri::command]
@@ -3447,9 +3472,14 @@ fn login_account(
             runtime.data_dir.clone(),
         )
     };
-    let (device_id, auth) = match current.as_ref() {
+    let authenticated_current = current
+        .as_ref()
+        .filter(|session| !account_login_required(session));
+    let (device_id, auth) = match authenticated_current {
         Some(session) => (settings.device_id.clone(), session.connection.auth.clone()),
         None => {
+            settings.selected_node_id.clear();
+            settings.known_node_configs.clear();
             let credentials = pending_credentials(&data_dir, &mut settings)?;
             let runtime_state = app.state::<Mutex<Runtime>>();
             runtime_state
@@ -3462,7 +3492,7 @@ fn login_account(
     let response =
         account_api_serialized(&app, login_request(&identity, &password, &device_id, &auth))?;
     let candidate = merge_v2(
-        current.as_ref(),
+        authenticated_current,
         &auth,
         response,
         &settings.selected_node_id,
@@ -3488,119 +3518,12 @@ fn login_account(
 }
 
 #[tauri::command]
-fn claim_account(password: String, app: AppHandle) -> Result<ClientState, String> {
-    let gate = app.state::<LifecycleGate>();
-    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
-    let (current, settings) = {
-        let runtime_state = app.state::<Mutex<Runtime>>();
-        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        (
-            runtime.session.clone().ok_or("请先升级旧连接")?,
-            runtime.settings.clone(),
-        )
-    };
-    let token = current
-        .account_session
-        .as_ref()
-        .ok_or("请先升级旧连接")?
-        .token
-        .clone();
-    let response = account_api_serialized(&app, claim_request(&token, &password))?;
-    let candidate = merge_v2(
-        Some(&current),
-        &current.connection.auth,
-        response,
-        &settings.selected_node_id,
-        &settings.known_node_configs,
-    )?;
-    let candidate = account_api_serialized(
-        &app,
-        resolve_selected_connection(
-            candidate,
-            &settings.selected_node_id,
-            &settings.known_node_configs,
-        ),
-    )?;
-    let mut new_settings = settings.clone();
-    remember_node(&mut new_settings, &candidate.connection);
-    apply_candidate_serialized(&app, &current, &settings, candidate, new_settings)
-}
-
-#[tauri::command]
-fn claim_migration(
-    identity: String,
-    migration_code: String,
-    password: String,
-    app: AppHandle,
-) -> Result<ClientState, String> {
-    let gate = app.state::<LifecycleGate>();
-    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
-    let (current, mut settings, data_dir) = {
-        let runtime_state = app.state::<Mutex<Runtime>>();
-        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        (
-            runtime.session.clone(),
-            runtime.settings.clone(),
-            runtime.data_dir.clone(),
-        )
-    };
-    let (device_id, auth) = match current.as_ref() {
-        Some(session) => (settings.device_id.clone(), session.connection.auth.clone()),
-        None => {
-            let credentials = pending_credentials(&data_dir, &mut settings)?;
-            let runtime_state = app.state::<Mutex<Runtime>>();
-            runtime_state
-                .lock()
-                .map_err(|_| "state lock failed")?
-                .settings = settings.clone();
-            credentials
-        }
-    };
-    let response = account_api_serialized(
-        &app,
-        migration_request(
-            &identity,
-            migration_code.trim(),
-            &password,
-            &device_id,
-            &auth,
-        ),
-    )?;
-    let candidate = merge_v2(
-        current.as_ref(),
-        &auth,
-        response,
-        &settings.selected_node_id,
-        &settings.known_node_configs,
-    )?;
-    let candidate = account_api_serialized(
-        &app,
-        resolve_selected_connection(
-            candidate,
-            &settings.selected_node_id,
-            &settings.known_node_configs,
-        ),
-    )?;
-    let mut new_settings = settings.clone();
-    remember_node(&mut new_settings, &candidate.connection);
-    let result =
-        commit_candidate_serialized(&app, current.as_ref(), &settings, candidate, new_settings)?;
-    clear_pending_auth(&data_dir);
-    Ok(result)
-}
-
-#[tauri::command]
 async fn list_nodes(app: AppHandle) -> Result<Vec<NodeEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let token = {
             let runtime_state = app.state::<Mutex<Runtime>>();
             let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-            runtime
-                .session
-                .as_ref()
-                .and_then(|session| session.account_session.as_ref())
-                .map(|session| session.token.clone())
-                .ok_or("请先完成账号升级")?
+            account_token(runtime.session.as_ref().ok_or("请先登录")?)?.to_string()
         };
         account_api_concurrent(&app, nodes_request(&token))
     })
@@ -3762,10 +3685,9 @@ pub fn run() {
             activate,
             refresh_account,
             login_account,
-            claim_account,
-            claim_migration,
             list_nodes,
             open_update_download,
+            open_portal,
             dismiss_update,
             connect,
             disconnect,
@@ -4162,7 +4084,7 @@ mod tests {
         );
         assert!(matches!(
             unauthorized,
-            Err(AccountApiError::Other(message)) if message.contains("旧连接已保留")
+            Err(AccountApiError::Other(message)) if message == ACCOUNT_AUTH_ERROR
         ));
         let timeout = request(
             "200 OK",
@@ -4370,7 +4292,10 @@ mod tests {
         let mut replacement = old.clone();
         replacement.connection.auth = "new-auth".into();
         persist_session(&root, &mut current, replacement).unwrap();
-        assert_eq!(load_session(&root).unwrap().connection.auth, "new-auth");
+        assert_eq!(
+            load_session(&root).unwrap().unwrap().connection.auth,
+            "new-auth"
+        );
         assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()
@@ -4404,7 +4329,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            load_session(&root).unwrap().connection.auth,
+            load_session(&root).unwrap().unwrap().connection.auth,
             "local-fallback"
         );
 
@@ -4474,16 +4399,43 @@ mod tests {
     }
 
     #[test]
-    fn expired_unclaimed_session_can_upgrade_again() {
-        let mut session = test_session("same-auth");
-        session.account_session = Some(AccountSession {
-            token: "expired-token".into(),
-            expires_at: "past".into(),
-        });
-        let auth_error = AccountApiError::Other(ACCOUNT_AUTH_ERROR.into());
-        assert!(should_retry_upgrade(&session, &auth_error));
-        session.migration.claimed = true;
-        assert!(!should_retry_upgrade(&session, &auth_error));
+    fn failed_account_load_is_not_a_logout() {
+        let root = std::env::temp_dir().join(format!("sam-load-test-{}", random_hex(8).unwrap()));
+        fs::create_dir(&root).unwrap();
+        assert!(read_session_file(&root.join("missing")).unwrap().is_none());
+        assert!(read_session_file(&root).is_err());
+        let path = root.join("session.json");
+        fs::write(&path, b"invalid account data").unwrap();
+        assert!(decode_saved_session(&read_session_file(&path).unwrap().unwrap()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid account data");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn retired_accounts_and_auth_failure_never_use_cached_connection() {
+        let legacy = test_session("preserved-device-auth");
+        assert!(account_token(&legacy).is_err());
+        assert!(connection_after_refresh(&legacy, Ok(legacy.clone())).is_err());
+        let mut current = versioned_session("preserved-device-auth", "my-prem", 1);
+        current.migration.claimed = true;
+        assert!(account_token(&current).is_ok());
+        assert!(matches!(
+            connection_after_refresh(&current, Err(AccountApiError::Other(ACCOUNT_AUTH_ERROR.into()))),
+            Err(AccountApiError::Other(message)) if message == ACCOUNT_AUTH_ERROR,
+        ));
+        assert_eq!(
+            connection_after_refresh(&current, Err(AccountApiError::Other("timeout".into())))
+                .unwrap()
+                .connection
+                .auth,
+            "preserved-device-auth",
+        );
+        assert!(matches!(
+            connection_after_refresh(&current, Err(AccountApiError::UpdateRequired)),
+            Err(AccountApiError::UpdateRequired)
+        ));
+        assert_eq!(current.connection.auth, "preserved-device-auth");
     }
 
     #[test]

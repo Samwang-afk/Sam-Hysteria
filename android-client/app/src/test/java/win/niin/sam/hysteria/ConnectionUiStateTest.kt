@@ -27,14 +27,13 @@ class ConnectionUiStateTest {
 
     @Test
     fun failedUpgradeNeverReplacesLegacyCredential() {
-        val legacy = session("legacy-auth", 2)
+        val legacy = session("legacy-auth", 2).copy(accountSession = null, migration = null)
         val candidate = session("legacy-auth", 3)
         val latest = legacy.copy(access = AccessInfo(false, "disabled"))
 
-        assertSame(
-            legacy,
-            selectRefreshedSession(legacy, Result.failure(AuthorizationException()), null),
-        )
+        val rejected = selectRefreshedSession(legacy, Result.failure(AuthorizationException()), null)
+        assertEquals("legacy-auth", rejected.connection.auth)
+        assertEquals("login_required", rejected.access.reason)
         assertSame(
             legacy,
             selectRefreshedSession(legacy, Result.failure(SocketTimeoutException()), legacy),
@@ -64,7 +63,7 @@ class ConnectionUiStateTest {
 
     @Test
     fun v2StorageRejectsOnlyV2Downgrades() {
-        val legacy = session("legacy-auth", 2)
+        val legacy = session("legacy-auth", 2).copy(accountSession = null, migration = null)
         val centralV1 = session("legacy-auth", 1).copy(
             accountSession = AccountSessionInfo("token", "later"),
         )
@@ -86,24 +85,22 @@ class ConnectionUiStateTest {
     }
 
     @Test
-    fun expiredUnclaimedSessionCanUpgradeAgain() {
-        val session = session("legacy-auth", 3).copy(
-            accountSession = AccountSessionInfo("expired", "past"),
-            migration = MigrationInfo(false, true),
-        )
-        assertEquals(true, shouldRetryUpgrade(session))
-        assertEquals(false, shouldRetryUpgrade(session.copy(migration = MigrationInfo(true, false))))
+    fun legacyAndUnclaimedCredentialsCannotAuthorizeConnections() {
+        val legacy = session("legacy-auth", 3).copy(accountSession = null, migration = null)
+        assertTrue(accountLoginRequired(legacy))
+        assertThrows(AuthorizationException::class.java) { requireAccountToken(legacy) }
+        val unclaimed = legacy.copy(accountSession = AccountSessionInfo("token", "later"), migration = MigrationInfo(false, true))
+        assertTrue(accountLoginRequired(unclaimed))
+        assertThrows(AuthorizationException::class.java) { requireAccountToken(unclaimed) }
+        assertEquals("legacy-auth", legacy.connection.auth)
+        assertFalse(accountLoginRequired(session("auth", 3)))
     }
 
     @Test
-    fun migrationCredentialsFollowAccountState() {
-        val code = "migration_code_1234"
-        val unclaimed = MigrationInfo(false, false)
-        val claimed = MigrationInfo(true, false)
-        assertEquals(false, validAccountAccessCredentials("", code, unclaimed))
-        assertEquals(true, validAccountAccessCredentials("password", code, unclaimed))
-        assertEquals(true, validAccountAccessCredentials("", code, claimed))
-        assertEquals(false, validAccountAccessCredentials("password", code, claimed))
+    fun staleNativeStopCallbackCannotRecoverNewCore() {
+        assertFalse(shouldRecoverCore(false, true, 1, 2))
+        assertFalse(shouldRecoverCore(true, true, 2, 2))
+        assertTrue(shouldRecoverCore(false, true, 2, 2))
     }
 
     @Test
@@ -301,6 +298,8 @@ class ConnectionUiStateTest {
         AccountInfo("sam", "9178"),
         SubscriptionInfo(0, 200L * 1024 * 1024 * 1024, "", ""),
         ConnectionInfo("node.example:17729-17749", auth, "node.example", version, nodeId),
+        accountSession = AccountSessionInfo("token", "later"),
+        migration = MigrationInfo(true, false),
     )
 
 }

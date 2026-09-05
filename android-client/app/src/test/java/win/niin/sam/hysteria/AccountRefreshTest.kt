@@ -100,6 +100,31 @@ class AccountRefreshTest {
         }
     }
 
+    @Test
+    fun refreshRecoversFromStorageFailureButHonorsCancellation() {
+        var calls = 0
+        val failures = mutableListOf<Exception>()
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            runBlocking {
+                runPeriodicAccountRefresh(wait = {}, onFailure = { failures += it }) {
+                    calls++
+                    if (calls == 1) throw java.io.IOException("keystore unavailable")
+                    throw kotlinx.coroutines.CancellationException("activity stopped")
+                }
+            }
+        }
+        assertEquals(2, calls)
+        assertEquals(1, failures.size)
+        val current = session()
+        val rejected = selectAccountProfileRefresh(current, Result.failure(AuthorizationException()))
+        assertEquals("login_required", rejected.access.reason)
+        assertEquals(current.connection, rejected.connection)
+        assertEquals(current.accountSession, rejected.accountSession)
+        val signedInAgain = current.copy(accountSession = AccountSessionInfo("new-token", "later"))
+        assertSame(signedInAgain, selectRefreshedSession(current, Result.success(rejected), signedInAgain))
+        assertSame(signedInAgain, selectRefreshedSession(current, Result.failure(AuthorizationException()), signedInAgain))
+    }
+
     private fun session() = ClientSession(
         account = AccountInfo("sam", "7702"),
         subscription = SubscriptionInfo(

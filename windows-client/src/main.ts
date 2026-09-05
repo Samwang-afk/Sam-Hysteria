@@ -18,7 +18,7 @@ type NodeView = "normal" | "loading" | "error" | "empty" | "all-unavailable" | "
 type LocalAction = "connecting" | "cancelling" | "disconnecting" | "switching" | null;
 
 interface ClientState {
-  activated: boolean; account: string; usedBytes: number; quotaBytes: number; resetAt: number;
+  reauthRequired?: boolean; activated: boolean; account: string; usedBytes: number; quotaBytes: number; resetAt: number;
   mode: Mode; status: Status; error: string; downloadBps: number; uploadBps: number; tip: string;
   accountMode: boolean; migrationClaimed: boolean; canAutoClaim: boolean; migrationError: string;
   nodeId: string; selectedNodeId: string;
@@ -66,6 +66,8 @@ function makePreviewState(): ClientState {
 
 let state: ClientState | null = preview ? makePreviewState() : null;
 let nodes: NodeEntry[] = preview ? previewNodes : [];
+let reauthenticating = false;
+let startupError = "";
 let authMode: AuthMode = previewMode === "register" ? "register" : "login";
 let settingsOpen = previewMode === "settings";
 let settingsTab: SettingsTab = "account";
@@ -135,7 +137,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   await sleep(160);
   if (command === "list_nodes") return previewNodes as T;
   if (!state) state = makePreviewState();
-  if (command === "login_account" || command === "activate" || command === "claim_account") state = { ...makePreviewState(), activated: true, status: "stopped", nodeId: "", selectedNodeId: "" };
+  if (command === "login_account" || command === "activate") state = { ...makePreviewState(), activated: true, status: "stopped", nodeId: "", selectedNodeId: "" };
   if (command === "connect") { await sleep(usesCdn() ? 4725 : 6075); return { ...state, status: "connected", error: "" } as T; }
   if (command === "disconnect") { await sleep(260); return { ...state, status: "stopped", error: "", downloadBps: 0, uploadBps: 0 } as T; }
   if (command === "select_node" && args?.nodeId) state = { ...state, nodeId: String(args.nodeId), selectedNodeId: String(args.nodeId) };
@@ -171,9 +173,14 @@ function render(): void {
     app.innerHTML = `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">Open the desktop client</h2><p>Real account sign-in and VPN connections require the Windows or macOS app.</p><a class="settings-link" href="https://download.samutcheck.pro/" target="_blank" rel="noopener noreferrer">Download the client ↗</a>${import.meta.env.DEV ? '<p class="auth-switch"><a class="settings-link" href="?preview=connected">View interface preview →</a></p><p class="settings-note">The preview uses simulated data and does not connect to a VPN.</p>' : ""}</section></main></div>`;
     return;
   }
-  if (!state) { app.innerHTML = `<section class="boot"><span class="brand-mark">S/H</span><p>Starting SAM'S HY2</p></section>`; return; }
+  if (!state) {
+    app.innerHTML = startupError
+      ? `<div class="auth-shell"><main class="auth-pane"><section class="auth-card"><h2>Account could not be loaded</h2><p role="alert">${h(startupError)}</p><button id="retry-startup" class="primary" type="button">Retry</button></section></main></div>`
+      : `<section class="boot"><span class="brand-mark">S/H</span><p>Starting SAM'S HY2</p></section>`;
+    return;
+  }
   const focusId = (document.activeElement as HTMLElement)?.id;
-  if (state.activated) {
+  if (state.activated && !reauthenticating) {
     if (!app.querySelector(".client-shell")) { app.innerHTML = renderClient(); overlayMarkup = ""; pickerMarkup = ""; }
     app.querySelector<HTMLElement>("#main-content")!.inert = settingsOpen || !!modal;
     updateHome();
@@ -219,7 +226,7 @@ async function dismissUpdate(): Promise<void> {
 
 function renderAuth(): string {
   const register = authMode === "register";
-  return `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">${register ? "Create your account" : "Welcome back"}</h2><p>${register ? "Activation assigns the initial plan. Limits stay server managed." : "Sign in with your SAM account."}</p><div id="update-slot">${renderUpdateNotice()}</div><form id="auth-form" novalidate><label class="field">Account<input id="identity" autocomplete="username" placeholder="${register ? "Account name" : "name#0000"}" aria-describedby="identity-error"><small id="identity-error"></small></label><label class="field">Password<input id="password" type="password" autocomplete="${register ? "new-password" : "current-password"}" placeholder="Enter your password" aria-describedby="password-error"><small id="password-error"></small></label>${register ? `<label class="field">Tag<input id="tag" maxlength="4" autocomplete="off" placeholder="4 letters or digits" aria-describedby="tag-error"><small id="tag-error"></small></label><label class="field">Confirm password<input id="confirm-password" type="password" autocomplete="new-password" placeholder="Repeat your password" aria-describedby="confirm-error"><small id="confirm-error"></small></label><label class="field">Activation code<input id="activation-code" autocomplete="off" placeholder="Enter your activation code" aria-describedby="activation-error"><small id="activation-error"></small></label>` : ""}<button class="primary wide" type="submit">${register ? "Create account" : "Sign in"}</button></form><p class="auth-switch">${register ? "Already have an account?" : "New to SAM'S HY2?"} <button id="switch-auth" class="text-button" type="button">${register ? "Sign in" : "Create account"}</button></p></section></main></div>`;
+  return `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">${register ? "Create your account" : "Welcome back"}</h2><p>${register ? "Activation assigns the initial plan. Limits stay server managed." : "Sign in with your SAM account."}</p><div id="update-slot">${renderUpdateNotice()}</div><form id="auth-form" novalidate><label class="field">Account<input id="identity" autocomplete="username" ${reauthenticating ? `value="${h(state!.account.replace(/\s*#\s*/, "#"))}" readonly` : ""} placeholder="${register ? "Account name" : "name#0000"}" aria-describedby="identity-error"><small id="identity-error"></small></label><label class="field">Password<input id="password" type="password" autocomplete="${register ? "new-password" : "current-password"}" placeholder="Enter your password" aria-describedby="password-error"><small id="password-error"></small></label>${register ? `<label class="field">Tag<input id="tag" maxlength="4" autocomplete="off" placeholder="4 letters or digits" aria-describedby="tag-error"><small id="tag-error"></small></label><label class="field">Confirm password<input id="confirm-password" type="password" autocomplete="new-password" placeholder="Repeat your password" aria-describedby="confirm-error"><small id="confirm-error"></small></label><label class="field">Activation code<input id="activation-code" autocomplete="off" placeholder="Enter your activation code" aria-describedby="activation-error"><small id="activation-error"></small></label>` : ""}<button class="primary wide" type="submit">${register ? "Create account" : "Sign in"}</button></form><p class="auth-switch">${reauthenticating ? '<button id="cancel-reauth" class="text-button" type="button">Back to connection</button>' : `${register ? "Already have an account?" : "New to SAM'S HY2?"} <button id="switch-auth" class="text-button" type="button">${register ? "Sign in" : "Create account"}</button>`}</p><button id="open-portal" class="text-button" type="button">Forgot password or haven't set one? United Portal ↗</button></section></main></div>`;
 }
 
 function icon(name: "chevron" | "power" | "node" | "web" | "auth" | "cdn" | "bolt"): string {
@@ -554,7 +561,7 @@ function renderSettingsPage(): string {
   if (settingsTab === "account") {
     const used = Math.max(0, state!.usedBytes), total = Math.max(0, state!.quotaBytes), remaining = Math.max(0, total - used);
     const percent = total > 0 ? Math.min(100, used / total * 100) : 0;
-    return `<section class="settings-page"><h3>Account</h3><div class="settings-group"><div class="setting-row spread account-identity"><div><strong>${h(state!.account)}</strong><small>${state!.accountMode ? "Signed in" : "Account upgrade required"}</small></div><div class="settings-actions"><button id="copy-account" class="text-button" type="button">Copy account</button><button id="sign-out" class="secondary" type="button">Sign out</button></div></div></div><div class="settings-group"><div class="settings-group-heading"><h4>Usage</h4><button id="refresh-account" class="text-button" type="button" ${accountRefresh === "loading" ? "disabled" : ""}>${accountRefresh === "loading" ? "Updating" : "Refresh"}</button></div><div class="quota-summary"><span><strong>${bytes(used)}</strong> / ${bytes(total)}</span><span>${percent.toFixed(1)}% used</span></div><progress class="quota-progress" max="100" value="${percent}" aria-label="Data usage" aria-valuetext="${h(`${bytes(used)} used of ${bytes(total)}`)}"></progress><p class="quota-remaining">${bytes(remaining)} remaining</p>${state!.resetAt > 0 ? `<p class="settings-note">Next reset: ${h(new Date(state!.resetAt * 1000).toLocaleString("en-GB"))}</p>` : ""}${accountRefresh === "stale" ? '<small class="quota-status warning" role="status">Could not refresh. Showing last known usage.</small>' : ""}</div>${state!.migrationError ? `<button id="account-error" class="text-button danger" type="button">Review account error</button>` : ""}</section>`;
+    return `<section class="settings-page"><h3>Account</h3><div class="settings-group"><div class="setting-row spread account-identity"><div><strong>${h(state!.account)}</strong><small>${state!.reauthRequired || !state!.accountMode || !state!.migrationClaimed ? "Sign-in needed" : "Signed in"}</small></div><div class="settings-actions"><button id="copy-account" class="text-button" type="button">Copy account</button><button id="reauth-account" class="text-button" type="button">Sign in again</button><button id="open-portal" class="text-button" type="button">United Portal ↗</button><button id="sign-out" class="secondary" type="button">Sign out</button></div></div></div><div class="settings-group"><div class="settings-group-heading"><h4>Usage</h4><button id="refresh-account" class="text-button" type="button" ${accountRefresh === "loading" ? "disabled" : ""}>${accountRefresh === "loading" ? "Updating" : "Refresh"}</button></div><div class="quota-summary"><span><strong>${bytes(used)}</strong> / ${bytes(total)}</span><span>${percent.toFixed(1)}% used</span></div><progress class="quota-progress" max="100" value="${percent}" aria-label="Data usage" aria-valuetext="${h(`${bytes(used)} used of ${bytes(total)}`)}"></progress><p class="quota-remaining">${bytes(remaining)} remaining</p>${state!.resetAt > 0 ? `<p class="settings-note">Next reset: ${h(new Date(state!.resetAt * 1000).toLocaleString("en-GB"))}</p>` : ""}${accountRefresh === "stale" ? '<small class="quota-status warning" role="status">Could not refresh. Showing last known usage.</small>' : ""}</div>${state!.migrationError ? `<button id="account-error" class="text-button danger" type="button">Review account error</button>` : ""}</section>`;
   }
   if (settingsTab === "appearance") return `<section class="settings-page"><h3>Appearance</h3><div class="setting-row setting-control"><strong>Theme</strong><div class="segmented" role="group" aria-label="Theme">${["system", "light", "dark"].map(option => `<button type="button" data-theme="${option}" class="${theme === option ? "active" : ""}">${option[0].toUpperCase() + option.slice(1)}</button>`).join("")}</div></div><div class="setting-row spread"><div><strong>Reduce motion</strong><small>Use instant state changes and a still connect ring.${reducedBySystem.matches ? " Also enabled by your system." : ""}</small></div><label class="toggle"><input id="reduce-motion" type="checkbox" ${reduceMotion ? "checked" : ""}><span></span><b class="sr-only">Reduce motion</b></label></div></section>`;
   if (settingsTab === "connection") return `<section class="settings-page"><h3>Connection</h3><div class="setting-row setting-control"><strong>Route mode</strong><div class="segmented" role="group" aria-label="Route mode"><button type="button" data-mode="rule" class="${state!.mode === "rule" ? "active" : ""}">Rule</button><button type="button" data-mode="global" class="${state!.mode === "global" ? "active" : ""}">Global</button></div></div><p class="settings-note">${state!.mode === "rule" ? "Mainland China routes connect directly; other traffic uses the selected node." : "Internet traffic handled by this client uses the selected node."}</p>${state!.error ? `<p class="settings-note warning" role="status">${h(state!.error)}</p>` : ""}<details class="diagnostic-details"><summary>Diagnostic report</summary><pre id="diagnostic-report" class="log-box">${h(diagnosticReport())}</pre><div class="settings-actions"><button id="copy-diagnostics" class="text-button" type="button">Copy report</button><button id="save-diagnostics" class="text-button" type="button">Save report (.txt)</button></div></details></section>`;
@@ -626,6 +633,7 @@ async function submitAuth(event: SubmitEvent): Promise<void> {
     else {
       state = await call<ClientState>("activate", { code: document.querySelector<HTMLInputElement>("#activation-code")!.value.trim(), accountName: identity.value.trim(), tag: document.querySelector<HTMLInputElement>("#tag")!.value.trim(), password: password.value });
     }
+    reauthenticating = false; settingsOpen = false;
     nodes = []; nodesLoaded = false; nodesOpen = false; dismissedError = false; render();
   } catch (error) {
     render(); openModal({ title: authMode === "register" ? "Account could not be created" : "Sign in failed", body: String(error), primary: "Try again", secondary: "Close", onPrimary: closeModal, onSecondary: closeModal });
@@ -676,6 +684,10 @@ async function selectNode(nodeId: string, switching: boolean): Promise<void> {
 
 async function startConnection(): Promise<void> {
   if (localAction || state?.updateRequired) return;
+  if (state?.reauthRequired || !state?.accountMode || !state?.migrationClaimed) {
+    openModal({ title: "Sign in again", body: "Use your account password. If you haven't set one, open United Portal. Your saved account and route will be kept.", primary: "Sign in", secondary: "Close", onPrimary: beginReauthentication, onSecondary: closeModal });
+    return;
+  }
   const run = ++operation; dismissedError = false; localAction = "connecting"; state = { ...state!, status: "connecting", error: "" }; render();
   if (preview) ([["authenticating", 500], ["tunneling", 1800], ["routing", usesCdn() ? 3000 : 4100]] as const).forEach(([status, delay]) => setTimeout(() => { if (run !== operation || !state) return; state.status = status; render(); }, delay * .9));
   try { const next = await call<ClientState>("connect"); if (run !== operation) return; state = next; }
@@ -695,6 +707,10 @@ async function disconnect(): Promise<void> {
   try { state = await call<ClientState>("disconnect"); }
   catch (error) { openModal({ title: "Could not disconnect", body: String(error), primary: "Retry", secondary: "Close", onPrimary: () => { closeModal(); void disconnect(); }, onSecondary: closeModal }); }
   finally { await exitMotion; localAction = null; render(); }
+}
+
+function beginReauthentication(): void {
+  modal = null; settingsOpen = false; reauthenticating = true; authMode = "login"; render();
 }
 
 async function refreshAccount(): Promise<void> {
@@ -719,6 +735,10 @@ app.addEventListener("click", event => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button"); if (!button) return;
   if (button.id === "update-download") void openUpdateDownload();
   if (button.id === "update-later") void dismissUpdate();
+  if (button.id === "retry-startup") void bootstrap();
+  if (button.id === "reauth-account") beginReauthentication();
+  if (button.id === "cancel-reauth") { reauthenticating = false; render(); }
+  if (button.id === "open-portal") void call("open_portal").catch(error => openModal({ title: "Could not open United Portal", body: String(error), primary: "Close", secondary: "Back", onPrimary: closeModal, onSecondary: closeModal }));
   if (button.id === "switch-auth") { authMode = authMode === "login" ? "register" : "login"; render(); requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#identity")?.focus()); }
   if (["select-node", "change-node", "phase-node"].includes(button.id)) void openNodes();
   if (button.id === "close-nodes") { nodesOpen = false; render(); }
@@ -765,7 +785,7 @@ document.addEventListener("keydown", event => {
 });
 
 async function refresh(): Promise<void> {
-  if (preview || (localAction && localAction !== "connecting") || modal || !state) return;
+  if (preview || reauthenticating || (localAction && localAction !== "connecting") || modal || !state) return;
   const run = operation, snapshot = state;
   try { const next = await call<ClientState>("get_state"); if (run !== operation || snapshot !== state || (localAction && (localAction !== "connecting" || !["authenticating", "tunneling", "routing"].includes(next.status)))) return; if (JSON.stringify(next) !== JSON.stringify(state)) { const sameAuthForm = !state.activated && !next.activated; state = next; if (sameAuthForm) { const slot = document.getElementById("update-slot"); if (slot) slot.innerHTML = renderUpdateNotice(); } else render(); } }
   catch { /* startup and shutdown can briefly race the Tauri state */ }
@@ -773,9 +793,9 @@ async function refresh(): Promise<void> {
 async function bootstrap(): Promise<void> {
   if (!preview && !isTauri()) { render(); return; }
   if (!state) {
-    render();
+    startupError = ""; render();
     try { state = await call<ClientState>("get_state"); }
-    catch (error) { state = { ...makePreviewState(), activated: false }; render(); openModal({ title: "Client could not start", body: String(error), primary: "Retry", secondary: "Close", onPrimary: () => { closeModal(); void bootstrap(); }, onSecondary: closeModal }); }
+    catch (error) { startupError = String(error); }
   }
   render(); if (state?.activated && !nodesLoaded) void loadNodes();
 }

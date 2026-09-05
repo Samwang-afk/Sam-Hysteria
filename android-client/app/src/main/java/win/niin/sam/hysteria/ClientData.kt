@@ -22,7 +22,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class AuthorizationException : IOException("登录或激活信息无效")
+internal class AuthorizationException : IOException("账号登录已失效，请重新登录；尚未设置密码请前往 United Portal")
 internal class NodeUnavailableException : IOException("该线路暂不可用，请稍后重试")
 internal class UpdateRequiredException : IOException(UPDATE_REQUIRED_MESSAGE)
 
@@ -122,9 +122,6 @@ internal data class ClientSession(
     val selectedNodeId: String? = null,
     val knownNodeConfigs: Map<String, KnownNodeConfig> = emptyMap(),
 ) {
-    fun withLegacyProfile(account: AccountInfo, subscription: SubscriptionInfo) =
-        copy(account = account, subscription = subscription)
-
     fun withV2Profile(root: JSONObject): ClientSession {
         val remote = root.getJSONObject("connection").toConnection(connection.auth)
         val firstV2Profile = accountSession == null
@@ -223,27 +220,16 @@ internal fun selectRefreshedSession(
     latest: ClientSession?,
 ): ClientSession {
     candidate.exceptionOrNull()?.let { error ->
-        if (error is UpdateRequiredException) throw error
+        if (error is UpdateRequiredException || error is java.util.concurrent.CancellationException) throw error
+        if (error is AuthorizationException) {
+            if (latest != null && latest != current) return latest
+            return current.copy(access = AccessInfo(false, "login_required"))
+        }
     }
+    if (latest != null && latest != current) return latest
     val next = candidate.getOrNull()
     if (next != null && sessionAccessError(next) != null) return next
     return latest ?: next ?: current
-}
-
-internal fun validAccountAccessCredentials(
-    password: String,
-    migrationCode: String,
-    migration: MigrationInfo?,
-): Boolean {
-    val passwordValid = password.length in 8..128
-    val codeValid = Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)
-    return when {
-        migration?.canAutoClaim == true -> passwordValid
-        migration?.claimed == false -> passwordValid && codeValid
-        migrationCode.isEmpty() -> passwordValid
-        migration?.claimed == true -> password.isEmpty() && codeValid
-        else -> codeValid && (password.isEmpty() || passwordValid)
-    }
 }
 
 internal fun keepStoredSession(existing: ClientSession, candidate: ClientSession): Boolean =
@@ -317,12 +303,18 @@ internal fun parseNodeConfig(
     return target
 }
 
-internal fun shouldRetryUpgrade(session: ClientSession): Boolean =
-    session.migration?.claimed != true
+internal fun accountLoginRequired(session: ClientSession): Boolean =
+    session.accountSession == null || session.migration?.claimed != true || session.access.reason == "login_required"
+
+internal fun requireAccountToken(session: ClientSession): String {
+    if (accountLoginRequired(session)) throw AuthorizationException()
+    return checkNotNull(session.accountSession).token
+}
 
 internal fun accessError(access: AccessInfo): String? {
     if (access.allowed) return null
     return when (access.reason) {
+        "login_required" -> "请重新登录账号；未设置密码请前往 United Portal"
         "expired" -> "账号已到期"
         "quota_exhausted" -> "本月流量已用完"
         "disabled" -> "账号已停用"
@@ -333,7 +325,7 @@ internal fun accessError(access: AccessInfo): String? {
 internal fun sessionAccessError(session: ClientSession): String? =
     accessError(session.access) ?: if (
         session.subscription.usedBytes >= session.subscription.quotaBytes
-    ) "本月流量已用完" else null
+    ) "本月流量已用完" else if (accountLoginRequired(session)) "请使用账号密码登录；未设置密码请前往 United Portal" else null
 
 internal fun accountAccessNotice(session: ClientSession?, updateRequired: Boolean): String? = when {
     updateRequired -> UPDATE_REQUIRED_MESSAGE
@@ -466,6 +458,12 @@ internal class SessionStore(context: Context) {
     fun save(session: ClientSession, deviceId: String? = null): ClientSession =
         saveExpected(null, session, deviceId)
 
+    fun commitLogin(expected: ClientSession, session: ClientSession, deviceId: String): ClientSession {
+        require(expected.account.identity == session.account.identity) { "登录返回了不同账号" }
+        require(!accountLoginRequired(session)) { "登录未完成" }
+        return saveExpected(expected, session, deviceId)
+    }
+
     fun commitSelectedConnection(
         expected: ClientSession,
         target: ConnectionInfo,
@@ -477,13 +475,19 @@ internal class SessionStore(context: Context) {
     ): ClientSession = saveExpected(expected, target, null)
 
     suspend fun update(transform: suspend (ClientSession) -> ClientSession): ClientSession =
-        UPDATE_LOCK.withLock {
-            val current = load() ?: throw IOException("需要重新登录")
-            val candidate = transform(current)
-            try {
-                saveExpected(current, candidate, null)
-            } catch (error: Exception) {
-                if (sessionAccessError(candidate) != null) candidate else throw error
+        withContext(Dispatchers.IO) {
+            UPDATE_LOCK.withLock {
+                val current = load() ?: throw IOException("需要重新登录")
+                val candidate = transform(current)
+                try {
+                    saveExpected(current, candidate, null)
+                } catch (error: java.util.concurrent.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (sessionAccessError(candidate) != null) {
+                        selectRefreshedSession(current, Result.success(candidate), load())
+                    } else throw error
+                }
             }
         }
 
@@ -495,7 +499,7 @@ internal class SessionStore(context: Context) {
         val existing = load()
         if (existing != expected) throw IOException("会话已变化，请重试")
         if (existing == session && deviceId == null) return@synchronized existing
-        if (existing != null && keepStoredSession(existing, session)) {
+        if (deviceId == null && existing != null && keepStoredSession(existing, session)) {
             return@synchronized existing
         }
         val editor = preferences.edit().putString(KEY_SESSION, encrypt(session.toJson()))
@@ -529,11 +533,12 @@ internal class SessionStore(context: Context) {
         )
     }
 
-    fun load(): ClientSession? {
+    fun load(): ClientSession? = synchronized(SAVE_LOCK) {
         val value = preferences.getString(KEY_SESSION, null) ?: return null
-        return runCatching { ClientSession.fromJson(decrypt(value)) }.getOrElse {
-            clear()
-            null
+        return try {
+            ClientSession.fromJson(decrypt(value))
+        } catch (error: Exception) {
+            throw IOException("暂时无法读取已保存的账号，请解锁设备后重试", error)
         }
     }
 
@@ -549,7 +554,7 @@ internal class SessionStore(context: Context) {
         return TIPS.random()
     }
 
-    private fun secretKey(create: Boolean = true): SecretKey {
+    private fun secretKey(create: Boolean = true): SecretKey = synchronized(SAVE_LOCK) {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
         if (!create) throw IllegalStateException("missing keystore key")
@@ -612,42 +617,15 @@ internal object ControlApi {
             ClientSession.fromV2(response, device.auth)
         }
 
-    suspend fun legacyProfile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {
-        val response = request(
-            BASE_URL,
-            "GET",
-            "/v1/profile",
-            bearer = session.connection.auth,
-        )
-        session.withLegacyProfile(
-            response.getJSONObject("account").toAccount(),
-            response.getJSONObject("subscription").toSubscription(),
-        )
-    }
-
-    suspend fun upgrade(session: ClientSession, deviceId: String): ClientSession =
-        withContext(Dispatchers.IO) {
-            val body = deviceBody(deviceId)
-            val response = request(
-                BASE_URL,
-                "POST",
-                "/api/v2/session/upgrade",
-                body,
-                session.connection.auth,
-            )
-            session.withV2Profile(response)
-        }
-
     suspend fun profile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {
-        val token = session.accountSession?.token ?: throw AuthorizationException()
+        val token = requireAccountToken(session)
         session.withV2Profile(
             request(BASE_URL, "GET", "/api/v2/profile", bearer = token),
         )
     }
 
     suspend fun accountProfile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {
-        if (session.accountSession == null) return@withContext legacyProfile(session)
-        val token = session.accountSession.token
+        val token = requireAccountToken(session)
         val root = request(BASE_URL, "GET", "/api/v2/profile", bearer = token)
         session.withAccountProfile(
             account = root.getJSONObject("account").toAccount(),
@@ -659,7 +637,7 @@ internal object ControlApi {
     }
 
     suspend fun nodes(session: ClientSession): List<NodeInfo> = withContext(Dispatchers.IO) {
-        val token = session.accountSession?.token ?: throw AuthorizationException()
+        val token = requireAccountToken(session)
         val values = request(BASE_URL, "GET", "/api/v2/nodes", bearer = token)
             .getJSONArray("nodes")
         List(values.length()) { index -> values.getJSONObject(index).toNodeInfo() }
@@ -667,7 +645,7 @@ internal object ControlApi {
 
     suspend fun nodeConfig(session: ClientSession, nodeId: String): ConnectionInfo =
         withContext(Dispatchers.IO) {
-            val token = session.accountSession?.token ?: throw AuthorizationException()
+            val token = requireAccountToken(session)
             val response = request(
                 BASE_URL,
                 "POST",
@@ -678,32 +656,11 @@ internal object ControlApi {
             parseNodeConfig(response, nodeId, session.connection.auth)
         }
 
-    suspend fun refresh(session: ClientSession, deviceId: String): ClientSession {
-        val refreshed = if (session.accountSession == null) {
-            upgrade(session, deviceId)
-        } else try {
-            profile(session)
-        } catch (error: AuthorizationException) {
-            if (!shouldRetryUpgrade(session)) throw error
-            upgrade(session, deviceId)
-        }
+    suspend fun refresh(session: ClientSession): ClientSession {
+        val refreshed = profile(session)
         val selectedNodeId = selectedNodeConfigId(refreshed) ?: return refreshed
         return selectExplicitConnection(refreshed, nodeConfig(refreshed, selectedNodeId))
     }
-
-    suspend fun claim(session: ClientSession, password: String): ClientSession =
-        withContext(Dispatchers.IO) {
-            val token = session.accountSession?.token ?: throw AuthorizationException()
-            session.withV2Account(
-                request(
-                    BASE_URL,
-                    "POST",
-                    "/api/v2/account/claim",
-                    JSONObject().put("password", password),
-                    token,
-                ),
-            )
-        }
 
     suspend fun login(identity: String, password: String, device: PendingDevice): ClientSession =
         withContext(Dispatchers.IO) {
@@ -734,44 +691,6 @@ internal object ControlApi {
                     .put("identity", session.account.identity)
                     .put("password", password),
             ),
-        )
-    }
-
-    suspend fun migrationClaim(
-        identity: String,
-        migrationCode: String,
-        password: String?,
-        device: PendingDevice,
-    ): ClientSession = withContext(Dispatchers.IO) {
-        val body = deviceBody(device.id, device.auth)
-            .put("identity", identity)
-            .put("migration_code", migrationCode)
-        if (!password.isNullOrEmpty()) body.put("password", password)
-        ClientSession.fromV2(
-            request(BASE_URL, "POST", "/api/v2/account/claim/migration", body),
-            device.auth,
-        )
-    }
-
-    suspend fun migrationClaim(
-        session: ClientSession,
-        deviceId: String,
-        migrationCode: String,
-        password: String?,
-    ): ClientSession {
-        val claimed = migrationClaim(
-            session.account.identity,
-            migrationCode,
-            password,
-            PendingDevice(deviceId, session.connection.auth),
-        )
-        if (session.accountSession == null) return claimed
-        return session.copy(
-            account = claimed.account,
-            subscription = claimed.subscription,
-            accountSession = claimed.accountSession,
-            migration = claimed.migration,
-            access = claimed.access,
         )
     }
 
