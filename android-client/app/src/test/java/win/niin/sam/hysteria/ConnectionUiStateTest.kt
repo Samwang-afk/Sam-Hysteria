@@ -110,11 +110,11 @@ class ConnectionUiStateTest {
             selectedNodeId = "my-prem",
         )
         assertEquals(
-            "账号已到期",
+            "未挂载有效套餐，请前往 United Portal",
             sessionAccessError(denied),
         )
         assertEquals(
-            "本月流量已用完",
+            "当前套餐流量已用完",
             sessionAccessError(
                 session("auth", 1).copy(subscription = SubscriptionInfo(200, 200, "", "")),
             ),
@@ -125,7 +125,7 @@ class ConnectionUiStateTest {
             "my-prem",
             selectedNodeConfigId(denied.copy(access = AccessInfo(true))),
         )
-        assertEquals("账号已到期", accountAccessNotice(denied, false))
+        assertEquals("未挂载有效套餐，请前往 United Portal", accountAccessNotice(denied, false))
         assertEquals(null, accountAccessNotice(denied.copy(access = AccessInfo(true)), false))
         assertEquals(UPDATE_REQUIRED_MESSAGE, accountAccessNotice(denied.copy(access = AccessInfo(true)), true))
     }

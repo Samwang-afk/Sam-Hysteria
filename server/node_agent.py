@@ -875,6 +875,25 @@ class AuthServer(http.server.ThreadingHTTPServer):
     request_queue_size = 64
 
 
+def cpu_counters(text):
+    fields = text.splitlines()[0].split()
+    if fields[0] != "cpu" or len(fields) < 9:
+        raise ValueError("invalid CPU counters")
+    # guest and guest_nice are already included in user and nice.
+    values = tuple(int(value) for value in fields[1:9])
+    if any(value < 0 for value in values):
+        raise ValueError("negative CPU counter")
+    return values
+
+
+def cpu_percent(previous, current):
+    if previous is None or any(b < a for a, b in zip(previous, current)):
+        return None
+    delta = [b - a for a, b in zip(previous, current)]
+    total = sum(delta)
+    return None if not total else round(100 * (total - delta[3] - delta[4]) / total)
+
+
 class NodeAgent:
     def __init__(self, config):
         self.cfg = validate_config(config)
@@ -895,6 +914,7 @@ class NodeAgent:
         self._connections_at = None
         self._online_observed_at = None
         self._last_log = {}
+        self._cpu_counters = None
         context = ssl.create_default_context()
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -1924,6 +1944,15 @@ class NodeAgent:
             payload["applied_auth_revision"] = applied_auth_revision
         if drain is not None:
             payload["drain"] = drain
+        try:
+            with open("/proc/stat", encoding="ascii") as source:
+                counters = cpu_counters(source.readline())
+            load = cpu_percent(self._cpu_counters, counters)
+            self._cpu_counters = counters
+        except (OSError, ValueError, IndexError):
+            self._cpu_counters = None
+            load = None
+        payload["cpu_percent"] = load
         return payload
 
     @mode_locked

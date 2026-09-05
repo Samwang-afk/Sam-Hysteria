@@ -100,6 +100,8 @@ struct Account {
 struct Subscription {
     used_bytes: u64,
     quota_bytes: u64,
+    #[serde(default)]
+    period_end_ts: u64,
     period_start: String,
     period_end: String,
 }
@@ -190,6 +192,10 @@ struct NodeEntry {
     available: bool,
     status: String,
     unavailable_reason: Option<String>,
+    #[serde(default)]
+    cpu_percent: Option<u8>,
+    #[serde(default)]
+    cpu_sampled_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +246,8 @@ struct Settings {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientState {
+    rtt_ms: Option<u32>,
+    node_load_percent: Option<u8>,
     activated: bool,
     reauth_required: bool,
     account: String,
@@ -398,6 +406,10 @@ impl Drop for CoreProcess {
 }
 
 struct Runtime {
+    rtt_ms: Option<u32>,
+    rtt_at: Instant,
+    node_load_percent: Option<u8>,
+    node_load_at: u64,
     session_load_error: String,
     data_dir: PathBuf,
     settings: Settings,
@@ -475,6 +487,10 @@ impl Runtime {
             }
         };
         Ok(Self {
+            rtt_ms: None,
+            rtt_at: Instant::now(),
+            node_load_percent: None,
+            node_load_at: 0,
             session_load_error,
             data_dir,
             settings,
@@ -509,13 +525,25 @@ impl Runtime {
             })
             .unwrap_or_default();
         ClientState {
+            rtt_ms: (self.status == "connected" && self.rtt_at.elapsed() < Duration::from_secs(6))
+                .then_some(self.rtt_ms)
+                .flatten(),
+            node_load_percent: (self.status == "connected"
+                && self.node_load_at <= unix_now() + 5
+                && unix_now().saturating_sub(self.node_load_at) <= 45)
+                .then_some(self.node_load_percent)
+                .flatten(),
             activated: self.session.is_some(),
             reauth_required: self.session.as_ref().is_some_and(account_login_required)
                 || self.migration_error == ACCOUNT_AUTH_ERROR,
             account,
             used_bytes: used,
             quota_bytes: quota,
-            reset_at: 0,
+            reset_at: self
+                .session
+                .as_ref()
+                .map(|session| session.subscription.period_end_ts)
+                .unwrap_or(0),
             mode: self.settings.mode.clone(),
             status: self.status.clone(),
             error: self.error.clone(),
@@ -1119,35 +1147,6 @@ fn require_supported(
     }
 }
 
-fn activate_request(
-    code: &str,
-    account_name: &str,
-    tag: &str,
-    password: &str,
-    device_id: &str,
-    device_auth: &str,
-) -> Result<V2Payload, AccountApiError> {
-    let response = api_client()?
-        .post(format!("{ACCOUNT_API}/v1/activate"))
-        .json(&json!({
-            "code": code,
-            "account_name": account_name,
-            "tag": tag,
-            "password": password,
-            "device_id": device_id,
-            "device_auth": device_auth,
-            "platform": PLATFORM,
-            "client_version": env!("CARGO_PKG_VERSION"),
-        }))
-        .send()
-        .map_err(|_| AccountApiError::Other("激活失败".into()))?;
-    require_supported(response)?
-        .error_for_status()
-        .map_err(|_| AccountApiError::Other("激活失败".into()))?
-        .json()
-        .map_err(|_| AccountApiError::Other("激活失败".into()))
-}
-
 fn v2_response(request: reqwest::blocking::RequestBuilder) -> Result<V2Payload, AccountApiError> {
     let response = request.send().map_err(|error| {
         AccountApiError::Other(if error.is_timeout() {
@@ -1261,10 +1260,42 @@ fn login_request(
                 "password": password,
                 "device_id": device_id,
                 "device_auth": device_auth,
+                "device_name": native_device_name(),
                 "platform": PLATFORM,
                 "client_version": env!("CARGO_PKG_VERSION"),
             })),
     )
+}
+
+fn native_device_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("/usr/sbin/scutil")
+                    .args(["--get", "ComputerName"])
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| String::from_utf8(output.stdout).ok())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        })
+        .unwrap_or_else(|| format!("{PLATFORM} device"));
+    let name: String = name
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(64)
+        .collect();
+    if name.trim().is_empty() {
+        format!("{PLATFORM} device")
+    } else {
+        name.trim().to_string()
+    }
 }
 
 fn normalize_identity(value: &str) -> String {
@@ -1520,8 +1551,8 @@ fn access_error(access: &Access) -> Option<&'static str> {
         return None;
     }
     Some(match access.reason.as_deref() {
-        Some("expired") => "账号已到期",
-        Some("quota_exhausted") => "本月流量已用完",
+        Some("expired" | "plan_inactive") => "未挂载有效套餐，请前往 United Portal",
+        Some("quota_exhausted") => "当前套餐流量已用完",
         Some("disabled") => "账号已停用",
         _ => "账号暂时不可用",
     })
@@ -1530,7 +1561,7 @@ fn access_error(access: &Access) -> Option<&'static str> {
 fn session_error(session: &Session) -> Option<&'static str> {
     access_error(&session.access).or_else(|| {
         (session.subscription.used_bytes >= session.subscription.quota_bytes)
-            .then_some("本月流量已用完")
+            .then_some("当前套餐流量已用完")
     })
 }
 
@@ -2833,6 +2864,8 @@ fn update_check_loop(app: AppHandle) {
 }
 
 fn reset_runtime_connection(runtime: &mut Runtime) {
+    runtime.rtt_ms = None;
+    runtime.node_load_percent = None;
     runtime.api_port = 0;
     runtime.api_secret.clear();
     runtime.traffic_download_total = 0;
@@ -2842,6 +2875,8 @@ fn reset_runtime_connection(runtime: &mut Runtime) {
 }
 
 fn install_ready_core(runtime: &mut Runtime, ready: ReadyCore) {
+    runtime.rtt_ms = None;
+    runtime.node_load_percent = None;
     runtime.api_port = ready.api_port;
     runtime.api_secret = ready.api_secret;
     runtime.core = Some(ready.core);
@@ -3117,6 +3152,139 @@ fn stop_for_exit_serialized(app: &AppHandle) -> bool {
     disconnect_serialized(app).is_ok()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_ping_rtt(output: &str) -> Option<u32> {
+    let value = output
+        .lines()
+        .find_map(|line| line.split_once("time=").map(|(_, tail)| tail))?
+        .split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()?;
+    (value.is_finite() && (0.0..=1000.0).contains(&value)).then(|| value.round() as u32)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_rtt(address: std::net::Ipv4Addr) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
+    };
+    // The buffer must be aligned and hold the reply header, payload and ICMP error data.
+    let mut reply = [0u64; 32];
+    let payload = b"sam-rtt";
+    unsafe {
+        let handle = IcmpCreateFile().ok()?;
+        let count = IcmpSendEcho(
+            handle,
+            u32::from_ne_bytes(address.octets()),
+            payload.as_ptr().cast(),
+            payload.len() as u16,
+            None,
+            reply.as_mut_ptr().cast(),
+            std::mem::size_of_val(&reply) as u32,
+            1000,
+        );
+        let _ = IcmpCloseHandle(handle);
+        let echo = &*reply.as_ptr().cast::<ICMP_ECHO_REPLY>();
+        (count > 0 && echo.Status == 0 && echo.RoundTripTime <= 1000).then_some(echo.RoundTripTime)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_rtt(address: std::net::Ipv4Addr) -> Option<u32> {
+    let output = Command::new("/sbin/ping")
+        .env("LC_ALL", "C")
+        .args([
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            "1000",
+            "-t",
+            "2",
+            &address.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_ping_rtt(&String::from_utf8_lossy(&output.stdout)))
+        .flatten()
+}
+
+fn telemetry_loop(app: AppHandle) {
+    let mut last_load = Instant::now() - Duration::from_secs(15);
+    let mut last_core = String::new();
+    loop {
+        let started = Instant::now();
+        let snapshot = app
+            .state::<Mutex<Runtime>>()
+            .lock()
+            .ok()
+            .and_then(|runtime| {
+                let session = runtime.session.as_ref()?;
+                (runtime.status == "connected" && runtime.api_port != 0).then(|| {
+                    (
+                        runtime.api_secret.clone(),
+                        session.connection.clone(),
+                        session
+                            .account_session
+                            .as_ref()
+                            .map(|session| session.token.clone()),
+                    )
+                })
+            });
+        if let Some((core_id, connection, token)) = snapshot {
+            // ponytail: deployed nodes are IPv4; add native IPv6 echo when an IPv6 node is provisioned.
+            let rtt = parse_server_endpoint(&connection.server)
+                .ok()
+                .and_then(|(host, _)| (host.as_str(), 0).to_socket_addrs().ok())
+                .and_then(|mut addresses| {
+                    addresses.find_map(|address| match address.ip() {
+                        IpAddr::V4(address) => Some(address),
+                        _ => None,
+                    })
+                })
+                .and_then(probe_rtt);
+            if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                if runtime.status == "connected" && runtime.api_secret == core_id {
+                    runtime.rtt_ms = rtt;
+                    runtime.rtt_at = Instant::now();
+                }
+            }
+            if last_core != core_id || last_load.elapsed() >= Duration::from_secs(15) {
+                let sample = token
+                    .and_then(|token| nodes_request(&token).ok())
+                    .and_then(|nodes| {
+                        nodes
+                            .into_iter()
+                            .find(|node| node.node_id == connection.node_id)
+                    });
+                if let Ok(mut runtime) = app.state::<Mutex<Runtime>>().lock() {
+                    if runtime.status == "connected" && runtime.api_secret == core_id {
+                        runtime.node_load_percent = sample
+                            .as_ref()
+                            .and_then(|node| node.cpu_percent)
+                            .filter(|value| *value <= 100);
+                        runtime.node_load_at =
+                            sample.and_then(|node| node.cpu_sampled_at).unwrap_or(0);
+                    }
+                }
+                last_core = core_id;
+                last_load = Instant::now();
+            }
+        }
+        thread::sleep(
+            Duration::from_secs(2)
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(100)),
+        );
+    }
+}
+
 fn refresh_runtime(app: &AppHandle) {
     let (mut core, data_dir) = {
         let runtime_state = app.state::<Mutex<Runtime>>();
@@ -3362,8 +3530,12 @@ fn open_official_download(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_portal() -> Result<(), String> {
-    open_official_download("https://download.samutcheck.pro/portal")
+fn open_portal(register: Option<bool>) -> Result<(), String> {
+    open_official_download(if register.unwrap_or(false) {
+        "https://download.samutcheck.pro/portal#register"
+    } else {
+        "https://download.samutcheck.pro/portal"
+    })
 }
 
 #[tauri::command]
@@ -3395,56 +3567,6 @@ fn dismiss_update(app: AppHandle) -> Result<ClientState, String> {
         return Err(CLIENT_UPDATE_MESSAGE.into());
     }
     runtime.update_notice = None;
-    Ok(runtime.state())
-}
-
-#[tauri::command]
-fn activate(
-    code: String,
-    account_name: String,
-    tag: String,
-    password: String,
-    app: AppHandle,
-) -> Result<ClientState, String> {
-    let gate = app.state::<LifecycleGate>();
-    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
-    let (mut settings, data_dir) = {
-        let runtime_state = app.state::<Mutex<Runtime>>();
-        let runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        if runtime.session.is_some() {
-            return Err("客户端已经激活".into());
-        }
-        (runtime.settings.clone(), runtime.data_dir.clone())
-    };
-    let (device_id, device_auth) = pending_credentials(&data_dir, &mut settings)?;
-    let response = account_api_serialized(
-        &app,
-        activate_request(
-            code.trim(),
-            account_name.trim(),
-            tag.trim(),
-            &password,
-            &device_id,
-            &device_auth,
-        ),
-    )?;
-    let session = merge_v2(
-        None,
-        &device_auth,
-        response,
-        "",
-        &settings.known_node_configs,
-    )?;
-    remember_node(&mut settings, &session.connection);
-    persist_session_settings(&data_dir, None, &session, &settings)?;
-    clear_pending_auth(&data_dir);
-    let runtime_state = app.state::<Mutex<Runtime>>();
-    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-    if runtime.session.is_some() {
-        return Err("账号状态已变化，请重试".into());
-    }
-    runtime.session = Some(session);
-    runtime.settings = settings;
     Ok(runtime.state())
 }
 
@@ -3671,6 +3793,8 @@ pub fn run() {
             thread::spawn(move || profile_refresh_loop(account_app));
             let update_app = app.handle().clone();
             thread::spawn(move || update_check_loop(update_app));
+            let telemetry_app = app.handle().clone();
+            thread::spawn(move || telemetry_loop(telemetry_app));
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -3682,7 +3806,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
-            activate,
             refresh_account,
             login_account,
             list_nodes,
@@ -3719,6 +3842,31 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rtt_parser_rejects_errors_and_non_finite_values() {
+        assert_eq!(
+            super::parse_ping_rtt("64 bytes from 127.0.0.1: icmp_seq=0 ttl=64 time=0.123 ms"),
+            Some(0)
+        );
+        assert_eq!(super::parse_ping_rtt("64 bytes: time=63.7 ms"), Some(64));
+        for value in [
+            "Request timeout",
+            "time=NaN ms",
+            "time=-1 ms",
+            "time=1001 ms",
+        ] {
+            assert_eq!(super::parse_ping_rtt(value), None);
+        }
+    }
+
+    #[test]
+    fn native_rtt_loopback() {
+        assert!(
+            super::probe_rtt(std::net::Ipv4Addr::LOCALHOST).is_some(),
+            "Native ICMP probe must receive a loopback reply"
+        );
+    }
+
     use super::*;
 
     fn test_session(auth: &str) -> Session {
@@ -3731,6 +3879,7 @@ mod tests {
                 quota_bytes: 200 * 1024 * 1024 * 1024,
                 period_start: String::new(),
                 period_end: String::new(),
+                period_end_ts: 0,
             },
             connection: Connection {
                 server: "168.93.198.4:17729-17749".into(),
@@ -4440,7 +4589,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.8");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.9");
     }
 
     #[test]
@@ -4450,12 +4599,12 @@ mod tests {
                 allowed: false,
                 reason: Some("expired".into()),
             }),
-            Some("账号已到期"),
+            Some("未挂载有效套餐，请前往 United Portal"),
         );
         assert_eq!(access_error(&Access::default()), None);
         let mut quota = test_session("auth");
         quota.subscription.used_bytes = quota.subscription.quota_bytes;
-        assert_eq!(session_error(&quota), Some("本月流量已用完"));
+        assert_eq!(session_error(&quota), Some("当前套餐流量已用完"));
     }
 
     #[cfg(target_os = "windows")]

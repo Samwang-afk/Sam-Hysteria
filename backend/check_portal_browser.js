@@ -18,27 +18,31 @@ async page => {
   await page.locator('input[name="password"]').fill('browser-test-password');
   await page.getByRole('button',{name:'Continue',exact:true}).click();
   await page.locator('.nav').waitFor();
-  check(await page.locator('.usage').textContent().then(text=>text.includes('250')),'Live quota missing');
+  check(await page.locator('.usage').textContent().then(text=>text.includes('-/- GB')),'Account without a plan was given an allowance');
   for (const width of [1280,390,320]) {
     await page.setViewportSize({width,height:860});
     for (const tab of ['Overview','Connect','Devices','Security','Documentation']) {
       await page.locator(`.nav [data-view="${tab}"]`).click();
       check(await page.locator('body').evaluate(el=>el.scrollWidth<=innerWidth),'Overflow '+width+'/'+tab);
       if (tab==='Documentation') {
-        await page.getByText('Kuala Lumpur, Malaysia',{exact:true}).click();
-        check(await page.locator('.docs-copy').first().textContent().then(text=>text.includes('<script>')),'Guide content changed');
-        check(await page.locator('.docs-copy script').count()===0,'Guide was interpreted as HTML');
+        check(await page.getByRole('link',{name:'Open node guide ↗'}).getAttribute('href') === '/docs/nodes','Standalone node guide is missing');
       }
     }
   }
   await page.locator('.nav [data-view="Devices"]').click();
-  await page.getByRole('button',{name:'Show subscription',exact:true}).click();
+  await page.locator('#device-form input[name="name"]').fill('My iPhone');
+  await page.getByRole('button',{name:'Create subscription',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.code')?.textContent.startsWith('https://api.test/v1/sub/'));
   const original = await page.locator('.code').textContent();
-  await page.getByText('Replace subscription link',{exact:true}).click();
-  await page.locator('#rotate-form input').fill('browser-test-password');
+  check(await page.getByRole('heading',{name:'My iPhone',exact:true}).count()===1,'Device name missing');
+  await page.getByText('Replace this subscription',{exact:true}).click();
+  await page.locator('[data-device-form="rotate"] input[name="password"]').fill('browser-test-password');
   await page.getByRole('button',{name:'Replace link',exact:true}).click();
   await page.waitForFunction(previous=>document.querySelector('.code')?.textContent!==previous,original);
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button',{name:'Revoke access',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('.message')?.textContent.includes('Access revoked'));
+  check(await page.getByRole('button',{name:'Revoke access',exact:true}).count()===0,'Revoked device remains enabled');
   await page.locator('.nav [data-view="Security"]').click();
   await page.getByRole('button',{name:'Send reset email',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.message')?.textContent.includes('not configured'));

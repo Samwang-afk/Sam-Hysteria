@@ -22,22 +22,22 @@ STATUS_SOURCE_DIR=${STATUS_SOURCE_DIR:-$SOURCE_DIR/../sites/sams-system-status}
 ARTIFACT_DIR=${ARTIFACT_DIR:-$SOURCE_DIR/artifacts}
 PROBE_CONFIG_SOURCE=${PROBE_CONFIG_SOURCE:-}
 
-ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.7-arm64.apk}
-ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.7-source.zip}
-ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.6-arm64.apk}
-ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.6-source.zip}
-WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.7-x64-setup.exe}
-WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.4-x64-setup.exe}
-MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.2.7-universal.dmg}
-MACOS_PREVIOUS=${MACOS_PREVIOUS:-Sam-Hysteria2-macOS-0.2.6-universal.dmg}
-DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.7}
-ANDROID_VERSION=${ANDROID_VERSION:-0.2.7}
-ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-13}
+ANDROID_CURRENT=${ANDROID_CURRENT:-Sam-Hysteria-0.2.9-arm64.apk}
+ANDROID_SOURCE_CURRENT=${ANDROID_SOURCE_CURRENT:-Sam-Hysteria-0.2.9-source.zip}
+ANDROID_PREVIOUS=${ANDROID_PREVIOUS:-Sam-Hysteria-0.2.8-arm64.apk}
+ANDROID_SOURCE_PREVIOUS=${ANDROID_SOURCE_PREVIOUS:-Sam-Hysteria-0.2.8-source.zip}
+WINDOWS_CURRENT=${WINDOWS_CURRENT:-Sam-Hysteria2-Windows-0.2.9-x64-setup.exe}
+WINDOWS_PREVIOUS=${WINDOWS_PREVIOUS:-Sam-Hysteria2-Windows-0.2.8-x64-setup.exe}
+MACOS_CURRENT=${MACOS_CURRENT:-Sam-Hysteria2-macOS-0.2.9-universal.dmg}
+MACOS_PREVIOUS=${MACOS_PREVIOUS:-Sam-Hysteria2-macOS-0.2.8-universal.dmg}
+DOWNLOAD_VERSION=${DOWNLOAD_VERSION:-0.2.9}
+ANDROID_VERSION=${ANDROID_VERSION:-0.2.9}
+ANDROID_VERSION_CODE=${ANDROID_VERSION_CODE:-15}
 MINIMUM_SUPPORTED_VERSION=${MINIMUM_SUPPORTED_VERSION:-0.2.3}
 RELEASE_MANIFEST=$DOWNLOAD_DIR/release.json
-[ "$DOWNLOAD_VERSION" = 0.2.7 ] || { echo "DOWNLOAD_VERSION must be 0.2.7" >&2; exit 1; }
-[ "$ANDROID_VERSION" = 0.2.7 ] || { echo "ANDROID_VERSION must be 0.2.7" >&2; exit 1; }
-[ "$ANDROID_VERSION_CODE" = 13 ] || { echo "ANDROID_VERSION_CODE must be 13" >&2; exit 1; }
+[ "$DOWNLOAD_VERSION" = 0.2.9 ] || { echo "DOWNLOAD_VERSION must be 0.2.9" >&2; exit 1; }
+[ "$ANDROID_VERSION" = 0.2.9 ] || { echo "ANDROID_VERSION must be 0.2.9" >&2; exit 1; }
+[ "$ANDROID_VERSION_CODE" = 15 ] || { echo "ANDROID_VERSION_CODE must be 15" >&2; exit 1; }
 [ "$MINIMUM_SUPPORTED_VERSION" = 0.2.3 ] || { echo "MINIMUM_SUPPORTED_VERSION must be 0.2.3" >&2; exit 1; }
 [ "$ANDROID_CURRENT" = "Sam-Hysteria-$ANDROID_VERSION-arm64.apk" ] || {
   echo "ANDROID_CURRENT does not match ANDROID_VERSION" >&2; exit 1;
@@ -236,12 +236,12 @@ validate_release_manifest() {
   manifest=$1
   /usr/bin/python3 - "$manifest" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
     "$ANDROID_VERSION" "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
-    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
+    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" "$DOWNLOAD_DIR/$MACOS_CURRENT" <<'PY'
 import datetime, hashlib, json, os, sys
 
 (
     manifest, host, desktop_version, android_version, minimum, version_code,
-    android_path, windows_path,
+    android_path, windows_path, macos_path,
 ) = sys.argv[1:]
 with open(manifest, encoding="utf-8") as source:
     data = json.load(source)
@@ -255,7 +255,7 @@ try:
 except ValueError:
     raise SystemExit("invalid release manifest timestamp") from None
 platforms = data["platforms"]
-if not isinstance(platforms, dict) or set(platforms) != {"android-arm64", "windows-x64"}:
+if not isinstance(platforms, dict) or set(platforms) != {"android-arm64", "windows-x64", "macos-universal"}:
     raise SystemExit("invalid release manifest platforms")
 
 def digest(path):
@@ -288,6 +288,7 @@ def check(name, path, version, android=False):
 
 check("android-arm64", android_path, android_version, True)
 check("windows-x64", windows_path, desktop_version)
+check("macos-universal", macos_path, desktop_version)
 PY
 }
 
@@ -295,12 +296,12 @@ publish_release_manifest() {
   manifest_tmp=$(mktemp "$DOWNLOAD_DIR/.release.json.XXXXXX")
   /usr/bin/python3 - "$manifest_tmp" "$DOWNLOAD_HOST" "$DOWNLOAD_VERSION" \
     "$ANDROID_VERSION" "$MINIMUM_SUPPORTED_VERSION" "$ANDROID_VERSION_CODE" \
-    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" <<'PY'
+    "$DOWNLOAD_DIR/$ANDROID_CURRENT" "$DOWNLOAD_DIR/$WINDOWS_CURRENT" "$DOWNLOAD_DIR/$MACOS_CURRENT" <<'PY'
 import datetime, hashlib, json, os, sys
 
 (
     output, host, desktop_version, android_version, minimum, version_code,
-    android_path, windows_path,
+    android_path, windows_path, macos_path,
 ) = sys.argv[1:]
 
 def digest(path):
@@ -321,7 +322,7 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(windows_path)}",
             "sha256": digest(windows_path),
-            "notes": "新增激活码注册账号，后续使用账号密码登录。",
+            "notes": "统一 Portal 账号、挂载套餐、实时连接图表与设备管理。",
         },
         "android-arm64": {
             "version": android_version,
@@ -330,7 +331,15 @@ data = {
             "mandatory": False,
             "url": f"https://{host}/files/{os.path.basename(android_path)}",
             "sha256": digest(android_path),
-            "notes": "新增激活码注册账号，并修复 VPN Core 异常退出后的自动恢复。",
+            "notes": "统一 Portal 账号与挂载套餐，改进后台连接和状态恢复。",
+        },
+        "macos-universal": {
+            "version": desktop_version,
+            "minimumSupported": minimum,
+            "mandatory": False,
+            "url": f"https://{host}/files/{os.path.basename(macos_path)}",
+            "sha256": digest(macos_path),
+            "notes": "统一 Portal 账号、挂载套餐、实时连接图表与设备管理。",
         },
     },
 }
@@ -513,14 +522,15 @@ valid_host "$DOWNLOAD_HOST" || fail "invalid DOWNLOAD_HOST"
 [ "$API_HOST" != "$ADMIN_HOST" ] && [ "$API_HOST" != "$DOWNLOAD_HOST" ] && \
   [ "$ADMIN_HOST" != "$DOWNLOAD_HOST" ] || fail "the three hosts must be distinct"
 
-for file in control.py portal.py check_portal.py probe.py validate-migration.py backup-control.sh \
+for file in control.py portal.py check_portal.py probe.py benchmark.py retire_accounts.py validate-migration.py backup-control.sh \
   THIRD-PARTY-NOTICES.md \
   static/portal/index.html static/portal/portal.js static/portal/Geist-Variable.woff2 static/portal/Geist-OFL.txt \
+  static/portal/docs.html static/portal/docs.js static/portal/docs.css \
   static/admin/tabler.min.css static/admin/manrope-latin.woff2 \
   deploy/nginx.conf deploy/sam-control.service deploy/sam-probe.service \
   deploy/sam-probe.timer deploy/sam-control-backup.service \
   deploy/sam-control-backup.timer deploy/sam-control-retention.service \
-  deploy/sam-control-retention.timer; do
+  deploy/sam-control-retention.timer deploy/sam-benchmark.service deploy/sam-benchmark.timer; do
   require_file "$SOURCE_DIR/$file"
 done
 for file in dist/client/index.html monitor/collector.py monitor/config.example.json \
@@ -721,6 +731,7 @@ if os.path.exists(sys.argv[1]):
     }
     windows_optional = {"download_windows", "download_windows_sha256"}
     android_version_optional = {"download_android_version"}
+    portal_options = {"portal_origin", "support_email", "mail"}
     compatible_keys = {
         frozenset(config) - missing
         for missing in (
@@ -728,12 +739,13 @@ if os.path.exists(sys.argv[1]):
             windows_optional | android_version_optional,
         )
     }
-    if frozenset(current) not in compatible_keys or any(
+    if frozenset(current.keys() - portal_options) not in compatible_keys or any(
         current[key] != value
         for key, value in config.items()
         if key not in mutable and key in current
     ):
         raise SystemExit("existing central config has incompatible settings")
+    config.update({key: current[key] for key in portal_options if key in current})
 with open(sys.argv[2], "w", encoding="utf-8") as output:
     json.dump(config, output, separators=(",", ":"))
     output.write("\n")
@@ -791,11 +803,17 @@ fi
 
 install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
 install_atomic "$SOURCE_DIR/portal.py" "$APP_DIR/portal.py" 0644 root root
-for file in index.html portal.js Geist-Variable.woff2 Geist-OFL.txt; do
+for file in index.html portal.js Geist-Variable.woff2 Geist-OFL.txt docs.html docs.js docs.css; do
   install_atomic "$SOURCE_DIR/static/portal/$file" "$APP_DIR/static/portal/$file" 0644 root root
 done
 install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
+install_atomic "$SOURCE_DIR/benchmark.py" "$APP_DIR/benchmark.py" 0755 root root
+if [ ! -s "$DOWNLOAD_DIR/benchmark.bin" ]; then
+  head -c 1048576 /dev/urandom > "$DOWNLOAD_DIR/benchmark.bin"
+  chmod 0644 "$DOWNLOAD_DIR/benchmark.bin"
+fi
 install_atomic "$SOURCE_DIR/validate-migration.py" "$APP_DIR/validate-migration.py" 0755 root root
+install_atomic "$SOURCE_DIR/retire_accounts.py" "$APP_DIR/retire_accounts.py" 0755 root root
 install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root
 install_atomic "$SOURCE_DIR/static/admin/manrope-latin.woff2" "$APP_DIR/static/admin/manrope-latin.woff2" 0644 root root
 install_atomic "$SOURCE_DIR/THIRD-PARTY-NOTICES.md" "$APP_DIR/THIRD-PARTY-NOTICES.md" 0644 root root
@@ -857,7 +875,8 @@ chown root:root /usr/local/sbin/samctl
 
 for unit in sam-control.service sam-probe.service sam-probe.timer \
   sam-control-backup.service sam-control-backup.timer \
-  sam-control-retention.service sam-control-retention.timer; do
+  sam-control-retention.service sam-control-retention.timer \
+  sam-benchmark.service sam-benchmark.timer; do
   install_atomic "$SOURCE_DIR/deploy/$unit" "/etc/systemd/system/$unit" 0644 root root
 done
 install_atomic "$STATUS_SOURCE_DIR/deploy/samutcheck-monitor.service" \
@@ -932,10 +951,10 @@ systemctl restart sam-control-retention.timer sam-control-backup.timer \
 if [ -s "$CONFIG_DIR/probe.json" ]; then
   runuser -u "$SERVICE_USER" -- /usr/bin/python3 "$APP_DIR/probe.py" \
     --config "$CONFIG_DIR/probe.json" --check
-  systemctl enable sam-probe.timer
-  systemctl restart sam-probe.timer
+  systemctl enable sam-probe.timer sam-benchmark.timer
+  systemctl restart sam-probe.timer sam-benchmark.timer
 else
-  systemctl disable --now sam-probe.timer >/dev/null 2>&1 || true
+  systemctl disable --now sam-probe.timer sam-benchmark.timer >/dev/null 2>&1 || true
 fi
 systemctl start sam-control-backup.service
 systemctl reload nginx

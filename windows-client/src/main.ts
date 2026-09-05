@@ -12,12 +12,12 @@ const clientVersion = packageMetadata.version;
 
 type Mode = "rule" | "global";
 type Status = "stopped" | "connecting" | "authenticating" | "tunneling" | "routing" | "connected" | "reconnecting" | "error";
-type AuthMode = "login" | "register";
 type SettingsTab = "account" | "appearance" | "connection" | "attribution";
 type NodeView = "normal" | "loading" | "error" | "empty" | "all-unavailable" | "latency-missing";
 type LocalAction = "connecting" | "cancelling" | "disconnecting" | "switching" | null;
 
 interface ClientState {
+  rttMs?: number | null; nodeLoadPercent?: number | null;
   reauthRequired?: boolean; activated: boolean; account: string; usedBytes: number; quotaBytes: number; resetAt: number;
   mode: Mode; status: Status; error: string; downloadBps: number; uploadBps: number; tip: string;
   accountMode: boolean; migrationClaimed: boolean; canAutoClaim: boolean; migrationError: string;
@@ -68,7 +68,6 @@ let state: ClientState | null = preview ? makePreviewState() : null;
 let nodes: NodeEntry[] = preview ? previewNodes : [];
 let reauthenticating = false;
 let startupError = "";
-let authMode: AuthMode = previewMode === "register" ? "register" : "login";
 let settingsOpen = previewMode === "settings";
 let settingsTab: SettingsTab = "account";
 let nodesOpen = previewMode === "nodes";
@@ -137,7 +136,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   await sleep(160);
   if (command === "list_nodes") return previewNodes as T;
   if (!state) state = makePreviewState();
-  if (command === "login_account" || command === "activate") state = { ...makePreviewState(), activated: true, status: "stopped", nodeId: "", selectedNodeId: "" };
+  if (command === "login_account") state = { ...makePreviewState(), activated: true, status: "stopped", nodeId: "", selectedNodeId: "" };
   if (command === "connect") { await sleep(usesCdn() ? 4725 : 6075); return { ...state, status: "connected", error: "" } as T; }
   if (command === "disconnect") { await sleep(260); return { ...state, status: "stopped", error: "", downloadBps: 0, uploadBps: 0 } as T; }
   if (command === "select_node" && args?.nodeId) state = { ...state, nodeId: String(args.nodeId), selectedNodeId: String(args.nodeId) };
@@ -225,8 +224,7 @@ async function dismissUpdate(): Promise<void> {
 }
 
 function renderAuth(): string {
-  const register = authMode === "register";
-  return `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">${register ? "Create your account" : "Welcome back"}</h2><p>${register ? "Activation assigns the initial plan. Limits stay server managed." : "Sign in with your SAM account."}</p><div id="update-slot">${renderUpdateNotice()}</div><form id="auth-form" novalidate><label class="field">Account<input id="identity" autocomplete="username" ${reauthenticating ? `value="${h(state!.account.replace(/\s*#\s*/, "#"))}" readonly` : ""} placeholder="${register ? "Account name" : "name#0000"}" aria-describedby="identity-error"><small id="identity-error"></small></label><label class="field">Password<input id="password" type="password" autocomplete="${register ? "new-password" : "current-password"}" placeholder="Enter your password" aria-describedby="password-error"><small id="password-error"></small></label>${register ? `<label class="field">Tag<input id="tag" maxlength="4" autocomplete="off" placeholder="4 letters or digits" aria-describedby="tag-error"><small id="tag-error"></small></label><label class="field">Confirm password<input id="confirm-password" type="password" autocomplete="new-password" placeholder="Repeat your password" aria-describedby="confirm-error"><small id="confirm-error"></small></label><label class="field">Activation code<input id="activation-code" autocomplete="off" placeholder="Enter your activation code" aria-describedby="activation-error"><small id="activation-error"></small></label>` : ""}<button class="primary wide" type="submit">${register ? "Create account" : "Sign in"}</button></form><p class="auth-switch">${reauthenticating ? '<button id="cancel-reauth" class="text-button" type="button">Back to connection</button>' : `${register ? "Already have an account?" : "New to SAM'S HY2?"} <button id="switch-auth" class="text-button" type="button">${register ? "Sign in" : "Create account"}</button>`}</p><button id="open-portal" class="text-button" type="button">Forgot password or haven't set one? United Portal ↗</button></section></main></div>`;
+  return `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">Welcome back</h2><p>Sign in with your SAM account.</p><div id="update-slot">${renderUpdateNotice()}</div><form id="auth-form" novalidate><label class="field">Account<input id="identity" autocomplete="username" ${reauthenticating ? `value="${h(state!.account.replace(/\s*#\s*/, "#"))}" readonly` : ""} placeholder="name#0000" aria-describedby="identity-error"><small id="identity-error"></small></label><label class="field">Password<input id="password" type="password" autocomplete="current-password" placeholder="Enter your password" aria-describedby="password-error"><small id="password-error"></small></label><button class="primary wide" type="submit">Sign in</button></form><p class="auth-switch">${reauthenticating ? '<button id="cancel-reauth" class="text-button" type="button">Back to connection</button>' : '<button id="create-account" class="text-button" type="button">Create account in United Portal ↗</button>'}</p><button id="open-portal" class="text-button" type="button">Forgot password or haven't set one? United Portal ↗</button></section></main></div>`;
 }
 
 function icon(name: "chevron" | "power" | "node" | "web" | "auth" | "cdn" | "bolt"): string {
@@ -285,6 +283,7 @@ function homePhase(): string {
 
 function setConnectionMotion(stage: HTMLElement, phase: string): void {
   stage.dataset.motion = phase;
+  updateConnectionText();
   const cdn = usesCdn();
   for (const [selector, visible] of [[".auth-endpoint", (cdn ? ["auth"] : ["auth", "shift", "node"]).includes(phase)], [".cdn-endpoint", cdn && ["cdn", "node", "web", "connected", "reconnecting", "error", "disconnecting"].includes(phase)], [".node-endpoint", (cdn ? ["node", "web", "connected", "reconnecting", "error", "disconnecting"] : ["node", "fade", "contract", "web", "connected", "reconnecting", "error", "disconnecting"]).includes(phase)], [".web-endpoint", ["web", "connected"].includes(phase)], [".local-caption", !["idle", "ready"].includes(phase)]] as const) {
     stage.querySelector(selector)?.setAttribute("aria-hidden", String(!visible));
@@ -318,12 +317,12 @@ function updateChart(): void {
   const elapsed = (now - chartStarted) / 1000;
   if (!chartSamples.length || now - chartLastSample >= 750) {
     const wave = Math.sin(elapsed * .7), base = ({ "my-prem": 63, "hk-prem": 120, "jp-prem": 79, "us-prem": 219 } as Record<string, number>)[chartNode] || 63;
-    chartSamples.push({ time: elapsed, download: preview ? (2.7 + wave * .8 + Math.sin(elapsed * 1.9) * .2) * 1024 ** 2 : Math.max(0, state.downloadBps), upload: preview ? (184 + Math.sin(elapsed * .9) * 65) * 1024 : Math.max(0, state.uploadBps), rtt: preview ? base + Math.round(wave * 4) : null, load: preview ? Math.round(34 + Math.sin(elapsed * .3) * 9) : null });
+    chartSamples.push({ time: elapsed, download: preview ? (2.7 + wave * .8 + Math.sin(elapsed * 1.9) * .2) * 1024 ** 2 : Math.max(0, state.downloadBps), upload: preview ? (184 + Math.sin(elapsed * .9) * 65) * 1024 : Math.max(0, state.uploadBps), rtt: preview ? base + Math.round(wave * 4) : state.rttMs ?? null, load: preview ? Math.round(34 + Math.sin(elapsed * .3) * 9) : state.nodeLoadPercent ?? null });
     chartSamples = chartSamples.filter(sample => sample.time >= elapsed - chartWindowSeconds);
     chartLastSample = now;
   }
   const last = chartSamples.at(-1)!;
-  if (homePhase() === "connected") document.getElementById("phase-title")!.textContent = `Connected @ ${last.rtt ?? "—"} ms`;
+  if (visible) document.getElementById("phase-title")!.textContent = `Connected @ ${last.rtt ?? "—"} ms`;
   const flowRate = 1 + .35 * Math.min(1, Math.log2(1 + (last.download + last.upload) / 1024 ** 2) / Math.log2(101));
   for (const element of !reduceMotion && !reducedBySystem.matches ? app.querySelectorAll(".cdn-speed-trail, .link-node") : []) {
     for (const animation of element.getAnimations()) {
@@ -419,7 +418,7 @@ function syncConnectionMotion(phase: string, instant = false): void {
   stage.classList.toggle("cdn-demo", cdn);
   const connectionSteps = cdn ? ["morph", "auth", "cdn", "node", "web", "connected"] : ["morph", "auth", "shift", "node", "fade", "contract", "web", "connected"];
   const connectionHolds = cdn ? [1000, 850, 800, 650, 1150, 0] : [1000, 1300, 1000, 1300, 600, 1000, 1050, 0];
-  const target = ({ connecting: 0, authenticating: 1, tunneling: connectionSteps.indexOf("node"), routing: connectionSteps.indexOf(cdn ? "node" : "web"), connected: connectionSteps.indexOf("connected") } as Record<string, number>)[phase];
+  const target = ({ connecting: 0, authenticating: 1, tunneling: connectionSteps.indexOf(cdn ? "cdn" : "node"), routing: connectionSteps.indexOf(cdn ? "cdn" : "web"), connected: connectionSteps.indexOf("connected") } as Record<string, number>)[phase];
   if (target === undefined || !stage.dataset.motion || topologyChanged || instant || reduceMotion || reducedBySystem.matches) {
     motionRun += 1; motionRunning = false; motionStep = motionTarget = target ?? -1;
     setConnectionMotion(stage, target === undefined ? phase === "closing" ? "disconnecting" : phase : connectionSteps[target]);
@@ -439,6 +438,21 @@ function syncConnectionMotion(phase: string, instant = false): void {
   })();
 }
 
+function updateConnectionText(): void {
+  const phase = homePhase();
+  const motion = app.querySelector<HTMLElement>(".connection")?.dataset.motion;
+  const animatedPhase = ({ morph: "connecting", auth: "authenticating", shift: "authenticating", cdn: "tunneling", node: "tunneling", fade: "routing", contract: "routing", web: "routing", connected: "connected" } as Record<string, string>)[motion || ""];
+  const displayed = ["connecting", "authenticating", "tunneling", "routing", "connected"].includes(phase) ? animatedPhase || phase : phase;
+  const titles: Record<string, string> = { connecting: "Connecting to Auth API...", authenticating: "Connecting to Auth API...", tunneling: "Starting UDP on port :443", routing: "Routing outbound traffic...", connected: `Connected @ ${chartNode === selectedId() ? chartSamples.at(-1)?.rtt ?? "—" : "—"} ms`, reconnecting: "Reconnecting...", error: "Connection failed.", closing: localAction === "cancelling" ? "Closing connection..." : localAction === "switching" ? "Switching node..." : "Disconnecting..." };
+  const title = document.getElementById("phase-title")!;
+  if (title.textContent !== (titles[displayed] || "")) {
+    title.textContent = titles[displayed] || "";
+    title.getAnimations().forEach(animation => animation.cancel());
+    if (titles[displayed] && !reduceMotion && !reducedBySystem.matches) title.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "translateY(0)" }], { duration: 360, easing: "cubic-bezier(.22,.8,.2,1)" });
+  }
+  document.getElementById("phase-node")!.hidden = displayed !== "connected";
+}
+
 function updateHome(): void {
   const phase = homePhase(), node = selectedNode();
   const active = !["idle", "ready", "selecting"].includes(phase);
@@ -455,7 +469,7 @@ function updateHome(): void {
   };
   const show = (id: string, visible: boolean) => { document.getElementById(id)!.hidden = !visible; };
   text("selected-name", phase === "selecting" ? "Select VPN RootServer" : node ? `${city}, ${country.join(", ")}` : selectedId() ? "Select another node" : "Select VPN RootServer");
-  text("selected-meta", phase === "ready" && node ? node.lineDescription : "");
+  text("selected-meta", phase === "ready" && node ? node.lineDescription.split("//", 1)[0].trim() : "");
   const trigger = document.getElementById("select-node") as HTMLButtonElement;
   trigger.disabled = active || phase === "selecting";
   trigger.setAttribute("aria-expanded", String(phase === "selecting"));
@@ -463,21 +477,12 @@ function updateHome(): void {
   app.querySelector<HTMLElement>(".node-heading")!.inert = active;
   app.querySelector<HTMLElement>(".node-heading")!.setAttribute("aria-hidden", String(active));
   app.querySelector<HTMLElement>(".phase-heading")!.setAttribute("aria-hidden", String(!active));
-  const titles: Record<string, string> = { connecting: "Connecting to Auth API...", authenticating: "Connecting to Auth API...", tunneling: "Starting UDP on port :443", routing: "Routing outbound traffic...", connected: `Connected @ ${chartNode === selectedId() ? chartSamples.at(-1)?.rtt ?? "—" : "—"} ms`, reconnecting: "Reconnecting...", error: "Connection failed.", closing: localAction === "cancelling" ? "Closing connection..." : localAction === "switching" ? "Switching node..." : "Disconnecting..." };
-  const titleChanged = document.getElementById("phase-title")!.textContent !== (titles[phase] || "");
-  text("phase-title", titles[phase] || "");
   text("phase-subtitle", phase === "error" ? state!.error || "Retry or change node." : phase === "reconnecting" ? "Connection interrupted. Waiting for the network to recover." : "");
   show("phase-subtitle", phase !== "connected");
   text("phase-node-name", node?.displayName || "");
   show("phase-cn2", usesCdn());
   document.getElementById("phase-node")!.setAttribute("aria-describedby", usesCdn() ? "phase-node-name phase-cn2" : "phase-node-name");
-  show("phase-node", phase === "connected");
   document.getElementById("phase-node")!.setAttribute("aria-expanded", String(nodesOpen));
-  if (active && titleChanged && !reduceMotion && !reducedBySystem.matches) {
-    const title = document.getElementById("phase-title")!;
-    title.getAnimations().forEach(animation => animation.cancel());
-    title.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "translateY(0)" }], { duration: 360, easing: "cubic-bezier(.22,.8,.2,1)" });
-  }
   const picker = document.getElementById("node-picker")!;
   picker.inert = phase !== "selecting";
   if (nodesOpen) {
@@ -494,6 +499,7 @@ function updateHome(): void {
   text("endpoint-country", country.join(", "));
   app.querySelector<HTMLElement>(".node-endpoint")!.title = node?.displayName || "";
   syncConnectionMotion(phase);
+  updateConnectionText();
   updateRuleIndicator();
   show("cancel", pending);
   show("disconnect", phase === "connected" || phase === "reconnecting");
@@ -504,7 +510,7 @@ function updateHome(): void {
   text("busy-action", localAction === "cancelling" ? "Cancelling" : "Disconnecting");
   text("session-note", phase === "ready" ? node && (!node.available || !node.selectable) ? "This node is unavailable. Select another node." : "" : phase === "error" || phase === "reconnecting" ? "Connection unconfirmed. Check your network and retry." : "");
   updateChart();
-  text("account-usage", `${bytes(Math.max(0, state!.quotaBytes - state!.usedBytes))} remaining`);
+  text("account-usage", state!.quotaBytes > 0 ? `${bytes(Math.max(0, state!.quotaBytes - state!.usedBytes))} remaining` : "-/- GB");
   text("route-mode", state!.mode === "rule" ? "Rule mode" : "Global mode");
   if (previous && previous !== phase) {
     const focus = phase === "selecting" ? picker.querySelector<HTMLButtonElement>(".node-card:not(:disabled), #retry-nodes, #close-nodes") : document.getElementById(pending ? "cancel" : phase === "connected" ? previous === "selecting" ? "phase-node" : "disconnect" : phase === "ready" ? connect.disabled ? "change-node" : "connect" : phase === "error" ? "retry-connect" : "select-node");
@@ -513,7 +519,7 @@ function updateHome(): void {
 }
 
 function sortedNodes(): NodeEntry[] {
-  return nodes.map((node, index) => ({ node, index })).sort((a, b) => Number(b.node.default) - Number(a.node.default) || a.index - b.index).map(item => item.node);
+  return nodes.map((node, index) => ({ node, index })).sort((a, b) => Number(b.node.selectable) - Number(a.node.selectable) || Number(b.node.available) - Number(a.node.available) || Number(b.node.default) - Number(a.node.default) || a.index - b.index).map(item => item.node);
 }
 
 function renderNodes(): string {
@@ -541,7 +547,7 @@ function renderNodes(): string {
 
 function renderSettings(): string {
   const tabs: SettingsTab[] = ["account", "appearance", "connection", "attribution"];
-  return `<button id="settings-backdrop" class="sheet-backdrop" aria-label="Close settings"></button><aside class="settings-sheet" aria-label="Settings"><header class="settings-toolbar"><h2>Settings</h2><button id="close-settings" class="icon-button" type="button" aria-label="Close settings">×</button></header><nav class="settings-nav" aria-label="Settings sections"><div class="settings-nav-links">${tabs.map(tab => `<button class="settings-tab" type="button" data-tab="${tab}" aria-selected="${settingsTab === tab}">${tab[0].toUpperCase() + tab.slice(1)}</button>`).join("")}</div><button id="settings-usage" class="settings-usage" type="button"><span>${bytes(Math.max(0, state!.quotaBytes - state!.usedBytes))}</span><small>remaining</small><small>${bytes(state!.usedBytes)} / ${bytes(state!.quotaBytes)} used</small></button></nav><div class="settings-content">${renderSettingsPage()}</div></aside>`;
+  return `<button id="settings-backdrop" class="sheet-backdrop" aria-label="Close settings"></button><aside class="settings-sheet" aria-label="Settings"><header class="settings-toolbar"><h2>Settings</h2><button id="close-settings" class="icon-button" type="button" aria-label="Close settings">×</button></header><nav class="settings-nav" aria-label="Settings sections"><div class="settings-nav-links">${tabs.map(tab => `<button class="settings-tab" type="button" data-tab="${tab}" aria-selected="${settingsTab === tab}">${tab[0].toUpperCase() + tab.slice(1)}</button>`).join("")}</div><button id="settings-usage" class="settings-usage" type="button"><span>${state!.quotaBytes > 0 ? bytes(Math.max(0, state!.quotaBytes - state!.usedBytes)) : "-/- GB"}</span><small>remaining</small><small>${state!.quotaBytes > 0 ? `${bytes(state!.usedBytes)} / ${bytes(state!.quotaBytes)} used` : "No active plan"}</small></button></nav><div class="settings-content">${renderSettingsPage()}</div></aside>`;
 }
 
 function diagnosticReport(): string {
@@ -550,7 +556,7 @@ function diagnosticReport(): string {
 }
 
 function renderSettingsPage(): string {
-  if (settingsTab === "attribution") return `<section class="settings-page"><h3>Attribution</h3><div class="settings-group"><h4 class="about-name">Hysteria 2 ${/Mac/i.test(navigator.platform) ? "MacOS" : "Windows"} Client Gen3</h4><p class="settings-note">v${clientVersion}</p><a class="settings-link" href="https://download.samutcheck.pro/" target="_blank" rel="noopener noreferrer">Downloads ↗</a></div><div class="settings-group"><p class="settings-note">Built with open-source software. Thank you to the maintainers and contributors.</p>${[
+  if (settingsTab === "attribution") return `<section class="settings-page"><h3>Attribution</h3><div class="settings-group"><h4 class="about-name">Hysteria 2 ${/Mac/i.test(navigator.platform) ? "MacOS" : "Windows"} Client Gen3</h4><p class="settings-note">v${clientVersion} · Samwang-afk</p><a class="settings-link" href="https://download.samutcheck.pro/" target="_blank" rel="noopener noreferrer">Downloads ↗</a></div><div class="settings-group"><p class="settings-note">Built with open-source software. Thank you to the maintainers and contributors.</p>${[
     ["sing-box", "1.13.19 · Proxy engine", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-box/tree/v1.13.19", "https://github.com/SagerNet/sing-box/blob/v1.13.19/LICENSE"],
     ["sing-geosite", "SagerNet · Domain routing rules", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-geosite", "https://github.com/SagerNet/sing-geosite/blob/dd64ae0ebf2ee69166c0510042b3e96c085f27df/LICENSE"],
     ["sing-geoip", "SagerNet · IP routing rules", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-geoip", "https://github.com/SagerNet/sing-geoip/blob/ecd02c178af5efbac38d427a8d178f940327de1f/LICENSE"],
@@ -561,7 +567,7 @@ function renderSettingsPage(): string {
   if (settingsTab === "account") {
     const used = Math.max(0, state!.usedBytes), total = Math.max(0, state!.quotaBytes), remaining = Math.max(0, total - used);
     const percent = total > 0 ? Math.min(100, used / total * 100) : 0;
-    return `<section class="settings-page"><h3>Account</h3><div class="settings-group"><div class="setting-row spread account-identity"><div><strong>${h(state!.account)}</strong><small>${state!.reauthRequired || !state!.accountMode || !state!.migrationClaimed ? "Sign-in needed" : "Signed in"}</small></div><div class="settings-actions"><button id="copy-account" class="text-button" type="button">Copy account</button><button id="reauth-account" class="text-button" type="button">Sign in again</button><button id="open-portal" class="text-button" type="button">United Portal ↗</button><button id="sign-out" class="secondary" type="button">Sign out</button></div></div></div><div class="settings-group"><div class="settings-group-heading"><h4>Usage</h4><button id="refresh-account" class="text-button" type="button" ${accountRefresh === "loading" ? "disabled" : ""}>${accountRefresh === "loading" ? "Updating" : "Refresh"}</button></div><div class="quota-summary"><span><strong>${bytes(used)}</strong> / ${bytes(total)}</span><span>${percent.toFixed(1)}% used</span></div><progress class="quota-progress" max="100" value="${percent}" aria-label="Data usage" aria-valuetext="${h(`${bytes(used)} used of ${bytes(total)}`)}"></progress><p class="quota-remaining">${bytes(remaining)} remaining</p>${state!.resetAt > 0 ? `<p class="settings-note">Next reset: ${h(new Date(state!.resetAt * 1000).toLocaleString("en-GB"))}</p>` : ""}${accountRefresh === "stale" ? '<small class="quota-status warning" role="status">Could not refresh. Showing last known usage.</small>' : ""}</div>${state!.migrationError ? `<button id="account-error" class="text-button danger" type="button">Review account error</button>` : ""}</section>`;
+    return `<section class="settings-page"><h3>Account</h3><div class="settings-group"><div class="setting-row spread account-identity"><div><strong>${h(state!.account)}</strong><small>${state!.reauthRequired || !state!.accountMode || !state!.migrationClaimed ? "Sign-in needed" : "Signed in"}</small></div><div class="settings-actions"><button id="open-portal" class="text-button" type="button">United Portal ↗</button><button id="sign-out" class="secondary" type="button">Sign out</button></div></div></div><div class="settings-group"><div class="settings-group-heading"><h4>Usage</h4><button id="refresh-account" class="text-button" type="button" ${accountRefresh === "loading" ? "disabled" : ""}>${accountRefresh === "loading" ? "Updating" : "Refresh"}</button></div><div class="quota-summary"><span>${total > 0 ? `<strong>${bytes(used)}</strong> / ${bytes(total)}` : "-/- GB"}</span><span>${total > 0 ? `${percent.toFixed(1)}% used` : "No active plan"}</span></div><progress class="quota-progress" max="100" value="${percent}" aria-label="Data usage" aria-valuetext="${h(`${bytes(used)} used of ${bytes(total)}`)}"></progress><p class="quota-remaining">${total > 0 ? `${bytes(remaining)} remaining` : "Your first allowance starts a 30-day plan."}</p>${state!.resetAt > 0 ? `<p class="settings-note">Plan ends: ${h(new Date(state!.resetAt * 1000).toLocaleString("en-GB"))}</p>` : ""}${accountRefresh === "stale" ? '<small class="quota-status warning" role="status">Could not refresh. Showing last known usage.</small>' : ""}</div>${state!.migrationError ? `<button id="account-error" class="text-button danger" type="button">Review account error</button>` : ""}</section>`;
   }
   if (settingsTab === "appearance") return `<section class="settings-page"><h3>Appearance</h3><div class="setting-row setting-control"><strong>Theme</strong><div class="segmented" role="group" aria-label="Theme">${["system", "light", "dark"].map(option => `<button type="button" data-theme="${option}" class="${theme === option ? "active" : ""}">${option[0].toUpperCase() + option.slice(1)}</button>`).join("")}</div></div><div class="setting-row spread"><div><strong>Reduce motion</strong><small>Use instant state changes and a still connect ring.${reducedBySystem.matches ? " Also enabled by your system." : ""}</small></div><label class="toggle"><input id="reduce-motion" type="checkbox" ${reduceMotion ? "checked" : ""}><span></span><b class="sr-only">Reduce motion</b></label></div></section>`;
   if (settingsTab === "connection") return `<section class="settings-page"><h3>Connection</h3><div class="setting-row setting-control"><strong>Route mode</strong><div class="segmented" role="group" aria-label="Route mode"><button type="button" data-mode="rule" class="${state!.mode === "rule" ? "active" : ""}">Rule</button><button type="button" data-mode="global" class="${state!.mode === "global" ? "active" : ""}">Global</button></div></div><p class="settings-note">${state!.mode === "rule" ? "Mainland China routes connect directly; other traffic uses the selected node." : "Internet traffic handled by this client uses the selected node."}</p>${state!.error ? `<p class="settings-note warning" role="status">${h(state!.error)}</p>` : ""}<details class="diagnostic-details"><summary>Diagnostic report</summary><pre id="diagnostic-report" class="log-box">${h(diagnosticReport())}</pre><div class="settings-actions"><button id="copy-diagnostics" class="text-button" type="button">Copy report</button><button id="save-diagnostics" class="text-button" type="button">Save report (.txt)</button></div></details></section>`;
@@ -614,29 +620,19 @@ async function closeSettings(): Promise<void> {
 async function submitAuth(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const identity = document.querySelector<HTMLInputElement>("#identity")!, password = document.querySelector<HTMLInputElement>("#password")!;
-  const errors = { identity: "", password: "", tag: "", confirm: "", activation: "" };
+  const errors = { identity: "", password: "" };
   if (!identity.value.trim()) errors.identity = "Enter an account.";
   if (!password.value) errors.password = "Enter a password.";
-  if (authMode === "register") {
-    if (!/^[A-Za-z0-9]{4}$/.test(document.querySelector<HTMLInputElement>("#tag")!.value.trim())) errors.tag = "Use four letters or digits.";
-    if (password.value.length < 8 || password.value.length > 128) errors.password = "Use 8–128 characters.";
-    if (document.querySelector<HTMLInputElement>("#confirm-password")!.value !== password.value) errors.confirm = "Passwords do not match.";
-    if (!document.querySelector<HTMLInputElement>("#activation-code")!.value.trim()) errors.activation = "Enter an activation code.";
-  }
   document.querySelector("#identity-error")!.textContent = errors.identity; document.querySelector("#password-error")!.textContent = errors.password;
-  if (authMode === "register") { document.querySelector("#tag-error")!.textContent = errors.tag; document.querySelector("#confirm-error")!.textContent = errors.confirm; document.querySelector("#activation-error")!.textContent = errors.activation; }
   if (Object.values(errors).some(Boolean)) return;
   const button = document.querySelector<HTMLButtonElement>("#auth-form button[type=submit]")!;
-  button.disabled = true; button.textContent = authMode === "register" ? "Creating account" : "Signing in";
+  button.disabled = true; button.textContent = "Signing in";
   try {
-    if (authMode === "login") state = await call<ClientState>("login_account", { identity: identity.value, password: password.value });
-    else {
-      state = await call<ClientState>("activate", { code: document.querySelector<HTMLInputElement>("#activation-code")!.value.trim(), accountName: identity.value.trim(), tag: document.querySelector<HTMLInputElement>("#tag")!.value.trim(), password: password.value });
-    }
+    state = await call<ClientState>("login_account", { identity: identity.value, password: password.value });
     reauthenticating = false; settingsOpen = false;
     nodes = []; nodesLoaded = false; nodesOpen = false; dismissedError = false; render();
   } catch (error) {
-    render(); openModal({ title: authMode === "register" ? "Account could not be created" : "Sign in failed", body: String(error), primary: "Try again", secondary: "Close", onPrimary: closeModal, onSecondary: closeModal });
+    render(); openModal({ title: "Sign in failed", body: String(error), primary: "Try again", secondary: "Close", onPrimary: closeModal, onSecondary: closeModal });
   }
 }
 
@@ -689,6 +685,8 @@ async function startConnection(): Promise<void> {
     return;
   }
   const run = ++operation; dismissedError = false; localAction = "connecting"; state = { ...state!, status: "connecting", error: "" }; render();
+  await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  if (run !== operation) return;
   if (preview) ([["authenticating", 500], ["tunneling", 1800], ["routing", usesCdn() ? 3000 : 4100]] as const).forEach(([status, delay]) => setTimeout(() => { if (run !== operation || !state) return; state.status = status; render(); }, delay * .9));
   try { const next = await call<ClientState>("connect"); if (run !== operation) return; state = next; }
   catch (error) { if (run !== operation) return; state = { ...state!, status: "error", error: String(error) }; }
@@ -710,7 +708,7 @@ async function disconnect(): Promise<void> {
 }
 
 function beginReauthentication(): void {
-  modal = null; settingsOpen = false; reauthenticating = true; authMode = "login"; render();
+  modal = null; settingsOpen = false; reauthenticating = true; render();
 }
 
 async function refreshAccount(): Promise<void> {
@@ -726,7 +724,7 @@ async function setMode(mode: Mode): Promise<void> {
 }
 async function logout(): Promise<void> {
   closeModal();
-  try { state = await call<ClientState>("logout"); settingsOpen = false; nodes = []; nodesLoaded = false; authMode = "login"; }
+  try { state = await call<ClientState>("logout"); settingsOpen = false; nodes = []; nodesLoaded = false; }
   catch (error) { openModal({ title: "Could not sign out", body: String(error), primary: "Retry", secondary: "Close", onPrimary: () => void logout(), onSecondary: closeModal }); }
   render();
 }
@@ -736,10 +734,8 @@ app.addEventListener("click", event => {
   if (button.id === "update-download") void openUpdateDownload();
   if (button.id === "update-later") void dismissUpdate();
   if (button.id === "retry-startup") void bootstrap();
-  if (button.id === "reauth-account") beginReauthentication();
   if (button.id === "cancel-reauth") { reauthenticating = false; render(); }
-  if (button.id === "open-portal") void call("open_portal").catch(error => openModal({ title: "Could not open United Portal", body: String(error), primary: "Close", secondary: "Back", onPrimary: closeModal, onSecondary: closeModal }));
-  if (button.id === "switch-auth") { authMode = authMode === "login" ? "register" : "login"; render(); requestAnimationFrame(() => document.querySelector<HTMLInputElement>("#identity")?.focus()); }
+  if (button.id === "open-portal" || button.id === "create-account") void call("open_portal", { register: button.id === "create-account" }).catch(error => openModal({ title: "Could not open United Portal", body: String(error), primary: "Close", secondary: "Back", onPrimary: closeModal, onSecondary: closeModal }));
   if (["select-node", "change-node", "phase-node"].includes(button.id)) void openNodes();
   if (button.id === "close-nodes") { nodesOpen = false; render(); }
   if (button.id === "retry-nodes" || button.id === "refresh-nodes") void loadNodes();
@@ -757,7 +753,6 @@ app.addEventListener("click", event => {
   if (button.dataset.theme) { theme = button.dataset.theme; localStorage.setItem("sam-theme", theme); applyTheme(); render(); }
   if (button.dataset.mode) void setMode(button.dataset.mode as Mode);
   if (button.id === "refresh-account") void refreshAccount();
-  if (button.id === "copy-account") void copySettingsText(state!.account, button);
   if (button.id === "copy-diagnostics") void copySettingsText(document.getElementById("diagnostic-report")!.textContent || "", button);
   if (button.id === "save-diagnostics") {
     const url = URL.createObjectURL(new Blob([document.getElementById("diagnostic-report")!.textContent || ""], { type: "text/plain;charset=utf-8" }));

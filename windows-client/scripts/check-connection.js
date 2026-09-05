@@ -35,7 +35,7 @@ async (page) => {
     window.laptopDrew = false;
     window.laptopFinishedBeforeLink = true;
     window.webDrew = false;
-    window.waitedAtNode = false;
+    window.waitedAtCdn = false;
     window.webStartedEarly = false;
     window.webStarts = {};
     window.webFinishedAt = 0;
@@ -47,7 +47,7 @@ async (page) => {
       const label = center(document.querySelector('.local-caption'));
       const phase = document.querySelector('.center-stage').dataset.phase;
       const motion = document.querySelector('.connection').dataset.motion;
-      if (phase === 'routing' && motion === 'node') window.waitedAtNode = true;
+      if (phase === 'routing' && motion === 'cdn') window.waitedAtCdn = true;
       if (phase !== 'connected' && (motion === 'web' || parseFloat(getComputedStyle(document.querySelector('.link-web')).opacity) > .01)) window.webStartedEarly = true;
       if (document.querySelector('.connection').dataset.motion !== 'connected' && (getComputedStyle(document.querySelector('.cdn-speed-trail')).animationName !== 'none' || getComputedStyle(document.querySelector('.link-node')).animationName !== 'none' || parseFloat(getComputedStyle(document.querySelector('.cdn-speed')).opacity) > 0)) window.cdnStartedEarly = true;
       const drawn = parseFloat(getComputedStyle(document.querySelector('.laptop-outline')).strokeDashoffset);
@@ -93,7 +93,7 @@ async (page) => {
   check(await page.evaluate(() => window.maxAlignmentError < 0.75), 'Labels or icons drifted away from their connection anchors during animation');
   check(await page.evaluate(() => window.laptopDrew && window.laptopFinishedBeforeLink), 'Laptop must draw before the authentication link appears');
   check(await page.evaluate(() => window.webDrew && Math.abs(window.webStarts.stroke - window.webStarts.line) < 40), 'Web drawing and the node-to-Web line must start together');
-  check(await page.evaluate(() => window.waitedAtNode && !window.webStartedEarly), 'KL must wait at the server until the client reports connected before drawing Web');
+  check(await page.evaluate(() => window.waitedAtCdn && !window.webStartedEarly), 'KL must wait at CDN until the client reports connected before drawing the server and Web');
   check(await page.evaluate(() => window.webFinishedAt > 0 && window.webIdle >= -20 && window.webIdle < 100), 'Chart must follow Web drawing without an idle pause');
   check(await page.evaluate(() => !window.cdnStartedEarly), 'Purple cloud flow started before the connection completed');
   const balanced = () => page.evaluate(() => {

@@ -1,0 +1,23 @@
+[Unit]
+Description=Sam node documentation measurements
+After=network-online.target sam-control.service
+
+[Service]
+Type=oneshot
+User=sam-control
+Group=sam-control
+ExecStart=/usr/bin/python3 /usr/local/lib/sam-control/benchmark.py --source "US control server (Evoxt)"
+TimeoutStartSec=20min
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+ReadWritePaths=/var/lib/sam-control

@@ -238,14 +238,12 @@ def activation_state(db):
     }
 
 
-def preservation_plan(db, policy_already_applied):
+def preservation_plan(db):
     plan = {}
     for table in user_tables(db):
         if table in {"meta", "node_usage_rates"}:
             continue
         columns = table_columns(db, table)
-        if not policy_already_applied and table in {"accounts", "activation_codes"}:
-            columns = [column for column in columns if column != "quota_bytes"]
         plan[table] = columns
     return plan
 
@@ -293,40 +291,12 @@ def database_digest(db):
     return digest_parts(parts)
 
 
-def verify_quota_policy(db, enforce_defaults):
-    require("quota_policy_200gb_v1" in meta_rows(db), "quota policy marker is missing")
-    owner = db.execute(
-        "SELECT count(*) FROM accounts WHERE name = ? AND tag = ?",
-        control.OWNER_ACCOUNT,
-    ).fetchone()[0]
-    others = db.execute(
-        "SELECT count(*) FROM accounts WHERE NOT (name = ? AND tag = ?)",
-        control.OWNER_ACCOUNT,
-    ).fetchone()[0]
-    account_count = count_rows(db, "accounts")
-    unused_codes = db.execute(
-        "SELECT count(*) FROM activation_codes WHERE used_at IS NULL"
-    ).fetchone()[0]
-    require(owner == 1 and others == account_count - 1,
-            "owner account identity is inconsistent")
-    if enforce_defaults:
-        require(db.execute(
-            "SELECT quota_bytes FROM accounts WHERE name = ? AND tag = ?",
-            control.OWNER_ACCOUNT,
-        ).fetchone()[0] == control.OWNER_QUOTA_BYTES,
-                "owner quota is not 2 TB")
-        require(not db.execute(
-            """SELECT 1 FROM accounts
-                 WHERE NOT (name = ? AND tag = ?) AND quota_bytes != ? LIMIT 1""",
-            (*control.OWNER_ACCOUNT, control.DEFAULT_QUOTA_BYTES),
-        ).fetchone(), "a non-owner quota is not 200 GB")
-        require(not db.execute(
-            """SELECT 1 FROM activation_codes
-                 WHERE used_at IS NULL AND account_id IS NULL
-                   AND quota_bytes != ? LIMIT 1""",
-            (control.DEFAULT_QUOTA_BYTES,),
-        ).fetchone(), "an unused activation code quota is not 200 GB")
-    return {"owner": owner, "others": others, "unused_codes": unused_codes}
+def verify_plan_policy(db, expected_plans):
+    require(count_rows(db, "account_plans") == expected_plans, "migration unexpectedly created or removed a plan")
+    require(not db.execute("SELECT 1 FROM account_plans WHERE ends_at - starts_at != 30 * 86400 OR quota_bytes <= 0").fetchone(), "invalid mounted plan")
+    require(not db.execute("SELECT 1 FROM account_plans a JOIN account_plans b ON a.account_id = b.account_id AND a.id < b.id WHERE a.starts_at < b.ends_at AND b.starts_at < a.ends_at").fetchone(), "overlapping account plans")
+    require(not db.execute("SELECT 1 FROM account_plans p WHERE p.quota_bytes != COALESCE((SELECT SUM(g.amount_bytes) FROM plan_grants g WHERE g.plan_id = p.id), 0)").fetchone(), "plan quota differs from recorded grants")
+    return {"accounts": count_rows(db, "accounts"), "plans": expected_plans, "grants": count_rows(db, "plan_grants")}
 
 
 def verify_metered_schema(
@@ -558,7 +528,8 @@ def validate(source_path):
             original_meta = meta_rows(before)
             admin_existed = validate_admin_meta(original_meta, False)
             policy_existed = "quota_policy_200gb_v1" in original_meta
-            plan = preservation_plan(before, policy_existed)
+            plan = preservation_plan(before)
+            original_plans = count_rows(before, "account_plans") if "account_plans" in tables else 0
             before_node_rates = node_rate_state(before)
             before_legacy_rates = {}
             if "nodes" in tables and {
@@ -642,7 +613,7 @@ def validate(source_path):
                     "used_at IS NOT NULL",
                 ) == used_code_quota_digest, "a used activation code quota changed")
             validate_admin_meta(meta_rows(after), True)
-            quota = verify_quota_policy(after, not policy_existed)
+            quota = verify_plan_policy(after, original_plans)
             metered_schema = verify_metered_schema(
                 after, backfilled_usage, migrated_selectable,
                 historical_domain_count,
@@ -670,7 +641,7 @@ def validate(source_path):
             "digests": {"preserved": before_digest, "post_init": first_digest},
             "integrity": "ok",
             "metered_schema": metered_schema,
-            "quota_policy": quota,
+            "mounted_plans": quota,
             "usage_totals": before_usage,
             "idempotent": True,
         }
@@ -771,7 +742,7 @@ def self_test():
             "total": 2, "unused": 1, "used": 1,
             "linked_account": 2, "linked_device": 1,
         }
-        assert result["quota_policy"] == {"owner": 1, "others": 1, "unused_codes": 1}
+        assert result["mounted_plans"] == {"accounts": 2, "plans": 0, "grants": 0}
         assert result["metered_schema"] == {
             "account_uids": 2,
             "auth_revision": 2,
@@ -812,7 +783,7 @@ def self_test():
                     (bytes.fromhex("33" * 32), 1, control.OWNER_QUOTA_BYTES),
                 ),
             )
-            assert verify_quota_policy(db, True)["unused_codes"] == 2
+            assert verify_plan_policy(db, 0)["plans"] == 0
             db.execute(
                 "UPDATE accounts SET quota_bytes = ? WHERE id = 2",
                 (control.DEFAULT_QUOTA_BYTES + 1024 ** 3,),

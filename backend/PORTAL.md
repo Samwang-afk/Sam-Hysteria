@@ -17,7 +17,7 @@ Without SMTP configuration, email actions return an explicit unavailable respons
 
 The canonical checkout is now `sam-unified-mainline-20260827`, on `codex/unified-ui-portal-20260906`. It contains the 0.2.7 core, production's `mode=auto` subscription support, and the Portal integration previously tested in an isolated candidate. Build from this canonical checkout. Do not deploy the older `Sam‘s Private Shadowsocks` workspace or treat its candidate directory as the maintained source. See `docs/superpowers/reports/2026-09-06-unified-baseline.md` for verification and remaining release gates. Recheck live hashes before deployment; this local integration has not changed production.
 
-Back up the control database and existing app/config first. Install `control.py`, `portal.py`, and `static/portal/*` together; the existing installers copy these files. Run `control.py init` under the service account to add the Portal tables before starting the new service. The schema additions retain existing account IDs, traffic totals, credentials and client APIs.
+Back up the control database and existing app/config first. Install `control.py`, `portal.py`, and `static/portal/*` together. The new schema retains historical account IDs, totals and credentials, but does not convert old balances into mounted plans. Accounts without an active plan cannot connect. Rehearse the account cutover and preserve a verified working management connection before switching the production backend. Do not deploy this schema as an unattended drop-in upgrade of the old quota system.
 
 Use a dedicated full migration backup, including domain observations, probe configuration and protected key material. The existing routine `backup-control.sh` deliberately removes domain observations and does not copy `probe.json`; it is not sufficient by itself for a full migration rollback. Restore-test the dedicated backup before the production write window.
 
@@ -32,18 +32,29 @@ Before inviting users, test real delivery to 163 and another provider, email lin
 - New or unclaimed account: enter `name#tag`, bind an email, then follow the link to set a password. As requested, knowledge of an unclaimed account identity is the bootstrap proof; email verification proves ownership of the newly supplied mailbox, not historic ownership of the VPN account. There is no migration-code handout or additional admin approval.
 - Existing password: sign in first; binding/changing an email requires the current password. Reset goes to the verified mailbox only. Verification links expire after 30 minutes, work once and are not consumed by GET/email scanners.
 - Password updates invalidate Portal and client login sessions. Existing subscription credentials continue working until explicitly revoked, so old clients do not need an update just to claim an account.
-- Devices issues a Portal subscription credential. Hiddify receives the plain link; Shadowrocket receives the same link with `?format=base64`. Multiple installations sharing a credential cannot be identified as separate physical devices. Replacing the Portal link only revokes that link, not older links issued before Portal.
+- Devices issues a separate named subscription for each installation. The HTTPS subscription document contains multiple `hysteria2://` node URIs; Shadowrocket uses its base64 representation. Copying a device's link to another installation shares that device identity. Rotate or revoke one link without affecting other devices; bulk subscription revocation also covers legacy third-party credentials.
 - Forgotten name / lost mailbox: user emails support. Use the admin account details and original account records to locate the account. A request email alone does not authorize changing somebody else's account. Do not ask for passwords or full subscription URLs by email.
-- Admin can resend a pending verification email, send a password reset email, revoke subscription credentials, or disable the entire account. Old migration-code/password-display admin actions are disabled when Portal is enabled; legacy client APIs remain compatible.
-- Replacing an account creates a new identity and disables the old account atomically. Selecting “keep remaining allowance” carries the old remaining amount instead of granting a fresh full plan plus the old amount. Without it the new account receives its configured allowance. Account replacement does not copy an unverified email address.
+- Admin can resend a pending verification email, send a password reset email, revoke subscription credentials, or disable the entire account. Activation, credential-only session upgrades and migration claims return HTTP 410. Base-quota, account-expiry and migration-code actions cannot change account state.
+- Replacing an account creates a new identity with no base allowance and disables the old account atomically. No balance or unverified email is transferred. Permanent deletion remains a separate operation after enabled nodes confirm the disabling revision.
+- The first grant starts a 30-day plan; later grants append allowance without extending its end. Retrying the same grant request is idempotent. Expiry shows `-/- GB`; exhausting an active 200 GB plan shows `200/200 GB`. Accounts themselves do not expire.
 - Disabling sets all existing credentials inactive and removes sessions. Existing established proxy connections depend on node synchronization; the action is not a guarantee of instantaneous disconnect on every node.
 - Node Why this / Specs are editable in the Portal admin page. Descriptions are escaped plain text; existing short line descriptions/multipliers remain controlled by the existing node management commands.
 
+## Node documentation measurements
+
+`/docs/nodes` is a separate public page. `benchmark.py` uses existing non-billable probe credentials, measures ICMP RTT from the observer, HTTPS response time through the node, and a 1 MiB download from `https://download.samutcheck.pro/files/benchmark.bin`. Create that fixed-size random static file in `/srv/sam-download/` with mode `0644`; it needs no new Nginx route. Install `benchmark.py` and the `sam-benchmark.service` / timer after the schema and probe configuration are ready. The hourly job retains 48 hours; the page displays the last 24 hours with explicit gaps and missing data. A short download includes connection setup and is not a bandwidth-capacity test. The public source label must describe the actual observer location and network.
+
 ## Checks
+
+Before retiring old accounts, back up the database and record each old account UID with its replacement UID in a private JSON manifest: `{"schema":1,"accounts":[{"old_uid":"...","replacement_uid":"..."}]}`. The replacement must already have a password and an enabled device; this tool transfers no allowance or credentials. Refresh the private protection file from the working client (`{"account_uid":"..."}`) before a cutover. Any mapping containing that protected UID is rejected before changes.
+
+Run `python backend/retire_accounts.py --db <database> --manifest <mapping.json> --protect-file <protected-network.json>` to inspect the plan. `--action disable` revokes the old account's access. Only after every enabled node confirms the revocation, `--action delete` removes its database records. Reruns skip accounts already removed. Verify a replacement tunnel before changing the protected UID. This is a cutover tool, not an automatic background cleanup job.
 
 ```text
 python backend/control.py self-test
 python backend/check_portal.py
+python backend/check_retirement.py
+python backend/check_deployment.py
 ```
 
 The Portal check uses a temporary database and mocked SMTP. It covers single-use/expired links, reset and email change, races, old credential compatibility, subscription rotation, HTTP cookie/CSRF/host guards, quota exhaustion, account replacement and rate limiting. No external email is sent.

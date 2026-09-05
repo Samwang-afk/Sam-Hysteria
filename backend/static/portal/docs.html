@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我如何选择节点？ · United Portal</title>
+<link rel="stylesheet" href="/docs.css">
+<header><a href="/#documentation">United Portal <span>/ Documentation</span></a><button id="theme" type="button" aria-label="切换明暗主题">Appearance</button></header>
+<main>
+  <div class="intro"><p class="eyebrow">ROOTSERVERS</p><h1>我如何选择节点？</h1><p>先看用途，再看你当前网络上的表现。</p></div>
+  <section aria-labelledby="choose"><h2 id="choose">从你要做的事开始</h2><div class="choices">
+    <article><span>01 / Streaming</span><h3>视频与大文件</h3><p>优先尝试吉隆坡 CN2 专线。长时间下载看持续吞吐与波动；较高倍率会更快消耗套餐额度。</p></article>
+    <article><span>02 / Everyday</span><h3>日常综合使用</h3><p>先试香港综合线路，比较网页响应与稳定性。实际延迟取决于你使用的运营商、地区和时段。</p></article>
+    <article><span>03 / AI</span><h3>ChatGPT 等服务</h3><p>可先尝试日本线路，再以目标网站的实际访问结果确认。地区、账号及平台策略会变化，节点介绍不代表永久解锁承诺。</p></article>
+    <article><span>04 / Gaming</span><h3>游戏与实时通话</h3><p>选择已开放的游戏优化线路，重点观察游戏内延迟、丢包与抖动。下载快不等于游戏延迟低；未开放线路无法选择。</p></article>
+  </div></section>
+  <section aria-labelledby="routes"><div class="section-title"><div><h2 id="routes">线路与规格</h2><p>介绍、规格与倍率随后台配置更新。</p></div><button id="refresh" type="button">Refresh</button></div><p id="message" role="status">正在读取节点资料…</p><div id="nodes"></div></section>
+  <section aria-labelledby="measure"><div class="section-title"><div><h2 id="measure">过去 24 小时的线路观察</h2><p>同一测试来源、同一目标，用来观察变化。</p></div><label>线路 <select id="node-select" aria-label="选择要查看的线路"></select></label></div>
+    <p id="source" class="subtle"></p><div class="charts" id="charts"></div>
+    <details><summary>这些数据具体测量什么？</summary><p>RTT 是观测机到节点公网地址的 ICMP 往返时间；网站响应是通过该节点获取 Google generate_204 响应头的总耗时，包含连接与 TLS 建立；下载是通过该节点获取本站 1 MiB 文件的整次请求平均速率。小文件结果反映短传输体验，不代表线路的极限带宽。</p><p>观测机位于美国控制服务器，结果不能当作中国大陆或你家网络的测速。每小时采样一次；未测量、失败和断档均留空。客户端连接图表则测量你本机到节点的 RTT，并显示节点 CPU 与本机上传、下载速率。</p></details>
+  </section>
+  <section><h2>怎么读 Specs</h2><dl><dt>线路 / 运营商</dt><dd>说明节点的接入与出口。CN2、住宅线路等信息由管理员维护；名称本身不能代替当前测速。</dd><dt>Mbps 与 ms</dt><dd>Mbps 表示传输速率，ms 表示延迟。后台介绍中的速度数字是参考信息，实测图表有独立时间与来源。</dd><dt>倍率</dt><dd>实际传输 1 GB，4.3× 线路扣除 4.3 GB，1.4× 线路扣除 1.4 GB，1× 线路扣除 1 GB。上传与下载都计入用量。</dd><dt>套餐</dt><dd>第一次挂载额度启动连续 30 天；追加额度不延期。用满显示 used/total，到期显示 -/- GB，账号继续保留。</dd></dl></section>
+  <section><h2>与其他连接方案比较</h2><p class="subtle">按协议能力比较，不把不同运营商或服务商的线路差异归功于协议。暂无相同网络下的竞品实测，所以不提供虚构速度排名。</p><div class="table-wrap"><table><thead><tr><th>方案</th><th>连接方式</th><th>选择时关注</th><th>账号与设备</th></tr></thead><tbody>
+    <tr><th>Sam’s Hy2</th><td>Hysteria 2 / QUIC，转发 TCP 与 UDP</td><td>UDP 可达性、所选线路、倍率、实际吞吐</td><td>United Portal；每台设备独立订阅与吊销</td></tr>
+    <tr><th>WireGuard</th><td>基于 UDP 的 IP 隧道</td><td>UDP 可达性、路由与服务端线路</td><td>公钥配对；商业账号管理由服务商另外提供</td></tr>
+    <tr><th>OpenVPN</th><td>可选 UDP 或 TCP 的 VPN 隧道</td><td>服务端配置、传输模式与网络条件</td><td>可使用证书及用户认证，取决于部署</td></tr>
+  </tbody></table></div><p class="sources">协议来源：<a href="https://v2.hysteria.network/docs/developers/Protocol/" target="_blank" rel="noopener noreferrer">Hysteria 2</a> · <a href="https://www.wireguard.com/" target="_blank" rel="noopener noreferrer">WireGuard</a> · <a href="https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual.html" target="_blank" rel="noopener noreferrer">OpenVPN 2.6</a>。资料核对：2026-09-06。</p></section>
+  <section><h2>一条简单的选择流程</h2><ol><li>选符合用途、目前开放的线路。</li><li>打开你实际使用的网站或游戏，观察一小段时间。</li><li>切换另一条线路比较；高峰期可以重新比较。</li><li>第三方客户端若缺少节点，刷新 Devices 中原有订阅，无需再创建链接。</li></ol></section>
+  <footer>Samwang-afk · <a href="/#devices">Devices</a> · <a href="/#connect">下载客户端</a></footer>
+</main><script src="/docs.js" defer></script></html>

@@ -50,6 +50,9 @@ OWNER_QUOTA_BYTES = 2 * 1024 ** 4
 OWNER_ACCOUNT = ("sammod", "6738")
 ACCOUNT_TERM_SECONDS = 30 * 86400
 ACCOUNT_SESSION_SECONDS = 30 * 86400
+MAX_ACTIVE_ACCOUNT_DEVICES = 32
+MAX_ACCOUNT_DEVICE_RECORDS = 128
+MAX_DEVICE_RECORDS = 16384
 MIGRATION_CODE_SECONDS = 24 * 3600
 PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(2)
 ADMIN_USERNAME = "samwangafk"
@@ -94,8 +97,8 @@ MINIMUM_CLIENT_VERSION_META = {
     "windows": "minimum_client_version_windows",
 }
 MINIMUM_NODE_AGENT_VERSION = (0, 2, 0)
-CLIENT_RELEASE_VERSION = "0.2.7"
-ANDROID_RELEASE_VERSION = "0.2.7"
+CLIENT_RELEASE_VERSION = "0.2.9"
+ANDROID_RELEASE_VERSION = "0.2.9"
 MACOS_RELEASE_FILENAME = (
     f"Sam-Hysteria2-macOS-{CLIENT_RELEASE_VERSION}-universal.dmg"
 )
@@ -105,7 +108,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   name TEXT NOT NULL,
   tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
   account_uid TEXT NOT NULL,
-  quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+  quota_bytes INTEGER NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   created_at INTEGER NOT NULL,
   disabled_at INTEGER,
@@ -116,6 +119,27 @@ CREATE TABLE IF NOT EXISTS accounts (
   password_salt BLOB,
   password_hash BLOB,
   password_set_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS account_plans (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  starts_at INTEGER NOT NULL,
+  ends_at INTEGER NOT NULL CHECK (ends_at > starts_at),
+  quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+  tx INTEGER NOT NULL DEFAULT 0 CHECK (tx >= 0),
+  rx INTEGER NOT NULL DEFAULT 0 CHECK (rx >= 0),
+  charged_decibytes INTEGER NOT NULL DEFAULT 0 CHECK (charged_decibytes >= 0),
+  UNIQUE(account_id, starts_at)
+);
+CREATE INDEX IF NOT EXISTS account_plans_period ON account_plans(account_id, starts_at, ends_at);
+CREATE TABLE IF NOT EXISTS plan_grants (
+  request_id TEXT PRIMARY KEY,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  plan_id INTEGER REFERENCES account_plans(id) ON DELETE SET NULL,
+  amount_bytes INTEGER NOT NULL,
+  resulting_quota_bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  actor TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
@@ -291,6 +315,11 @@ class NodeUnavailable(Exception):
     pass
 
 
+class PlanUnavailable(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+
+
 class ConnectionsIncomplete(OSError):
     pass
 
@@ -337,6 +366,12 @@ def next_auth_revision(db):
         raise sqlite3.IntegrityError("auth revision exhausted")
     value += 1
     set_meta(db, AUTH_REVISION_META, value)
+    # A retried signed snapshot must not restore credentials revoked since it was cached.
+    db.execute(
+        "UPDATE node_events SET response_status = 409, response_body = ? "
+        "WHERE path = '/internal/v1/auth/snapshot' AND response_status = 200",
+        (b'{"error":"snapshot_superseded"}',),
+    )
     return value
 
 
@@ -536,29 +571,8 @@ def require_valid_foreign_keys(db):
 
 
 def apply_quota_policy(db):
-    key = "quota_policy_200gb_v1"
-    if db.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone():
-        return
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        db.execute(
-            """UPDATE accounts SET quota_bytes = ?
-                 WHERE NOT (name = ? AND tag = ?)""",
-            (DEFAULT_QUOTA_BYTES, *OWNER_ACCOUNT),
-        )
-        db.execute(
-            "UPDATE accounts SET quota_bytes = ? WHERE name = ? AND tag = ?",
-            (OWNER_QUOTA_BYTES, *OWNER_ACCOUNT),
-        )
-        db.execute(
-            "UPDATE activation_codes SET quota_bytes = ? WHERE used_at IS NULL",
-            (DEFAULT_QUOTA_BYTES,),
-        )
-        db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, str(now_ts())))
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
+    # Retain the old migration marker without granting a recurring allowance.
+    db.execute("INSERT OR IGNORE INTO meta VALUES ('quota_policy_200gb_v1', ?)", (str(now_ts()),))
 
 
 def execute_schema(db):
@@ -642,6 +656,7 @@ def apply_current_schema(db):
             db.execute(statement)
     device_columns = table_columns(db, "devices")
     device_additions = {
+        "display_name": "ALTER TABLE devices ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
         "client_version": "ALTER TABLE devices ADD COLUMN client_version TEXT",
         "last_node_id": (
             "ALTER TABLE devices ADD COLUMN last_node_id TEXT "
@@ -652,6 +667,11 @@ def apply_current_schema(db):
     for name, statement in device_additions.items():
         if name not in device_columns:
             db.execute(statement)
+    if any(row['name'] == 'account_id' and row['pk'] for row in db.execute('PRAGMA table_info(portal_subscriptions)')):
+        db.execute('CREATE TABLE portal_subscriptions_new (account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE)')
+        db.execute('INSERT INTO portal_subscriptions_new SELECT account_id, device_id FROM portal_subscriptions')
+        db.execute('DROP TABLE portal_subscriptions')
+        db.execute('ALTER TABLE portal_subscriptions_new RENAME TO portal_subscriptions')
     node_columns = table_columns(db, "nodes")
     node_additions = {
         "selectable": (
@@ -821,13 +841,29 @@ def apply_current_schema(db):
 
 def ensure_current_schema(db):
     db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA foreign_keys=OFF")
     db.execute("BEGIN IMMEDIATE")
     try:
         apply_current_schema(db)
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone()[0]
+        if re.search(r"CHECK\s*\(quota_bytes\s*>\s*0\)", schema):
+            indexes = [row[0] for row in db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='accounts' AND type IN ('index','trigger') AND sql IS NOT NULL")]
+            replacement = re.sub(r"CHECK\s*\(quota_bytes\s*>\s*0\)", "CHECK (quota_bytes >= 0)", schema)
+            replacement = re.sub(r"CREATE TABLE\s+(?:IF NOT EXISTS\s+)?[\"`\[]?accounts[\"`\]]?", "CREATE TABLE accounts_plan_migration", replacement, count=1, flags=re.I)
+            db.execute(replacement)
+            columns = ','.join('"' + row['name'] + '"' for row in db.execute('PRAGMA table_info(accounts)'))
+            db.execute(f'INSERT INTO accounts_plan_migration ({columns}) SELECT {columns} FROM accounts')
+            db.execute('DROP TABLE accounts')
+            db.execute('ALTER TABLE accounts_plan_migration RENAME TO accounts')
+            for statement in indexes:
+                db.execute(statement)
+        require_valid_foreign_keys(db)
         db.commit()
     except Exception:
         db.rollback()
         raise
+    finally:
+        db.execute("PRAGMA foreign_keys=ON")
 
 
 def migrate_db(path):
@@ -858,7 +894,7 @@ def migrate_db(path):
                  id INTEGER PRIMARY KEY,
                  name TEXT NOT NULL,
                  tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4),
-                 quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+                 quota_bytes INTEGER NOT NULL DEFAULT 0 CHECK (quota_bytes >= 0),
                  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
                  created_at INTEGER NOT NULL,
                  expires_at INTEGER,
@@ -1324,43 +1360,6 @@ def verify_node_request(
     }
 
 
-def derive_credential(master_key, account_name, code, device_id, platform):
-    message = "\0".join((account_name, code, device_id, platform)).encode("utf-8")
-    digest = hmac.new(master_key, message, hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-def validate_activation(data):
-    if not isinstance(data, dict):
-        raise ActivationError
-    account_name = data.get("account_name")
-    code = data.get("code")
-    device_id = data.get("device_id")
-    platform = data.get("platform")
-    client_version = data.get("client_version")
-    if not isinstance(account_name, str) or not ACCOUNT_RE.fullmatch(account_name):
-        raise ActivationError
-    if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
-        raise ActivationError
-    if not isinstance(device_id, str) or not TOKEN_RE.fullmatch(device_id):
-        raise ActivationError
-    if platform not in PLATFORMS:
-        raise ActivationError
-    if client_version is not None and numeric_version(client_version) is None:
-        raise ActivationError
-    return account_name, code, device_id, platform, client_version
-
-
-def validate_registration(data):
-    values = (data.get("tag"), data.get("password"), data.get("device_auth"))
-    if all(value is None for value in values):
-        return None
-    tag, password, device_auth = values
-    if not isinstance(tag, str) or not ACCOUNT_TAG_RE.fullmatch(tag):
-        raise ActivationError
-    return tag, validate_new_password(password), validate_device_auth(device_auth)
-
-
 def parse_identity(value):
     if not isinstance(value, str) or "#" not in value:
         raise ActivationError
@@ -1395,6 +1394,9 @@ def validate_v2_device(data, require_auth):
     device_id = data.get("device_id")
     platform = data.get("platform")
     client_version = data.get("client_version")
+    device_name = data.get("device_name")
+    if device_name is not None and (not isinstance(device_name, str) or not 1 <= len(device_name.strip()) <= 64 or not device_name.isprintable()):
+        raise ActivationError
     if (
         not isinstance(device_id, str)
         or not TOKEN_RE.fullmatch(device_id)
@@ -1504,23 +1506,17 @@ def account_billing_state(db, account_id, timestamp):
     ).fetchone()
     if not account:
         raise ActivationError
-    period_start, period_end = month_bounds(timestamp)
-    usage = db.execute(
-        """SELECT tx, rx, charged_decibytes FROM usage_monthly
-             WHERE account_id = ? AND period_start = ?""",
-        (account_id, period_start),
+    plan = db.execute(
+        """SELECT * FROM account_plans WHERE account_id = ? AND starts_at <= ? AND ends_at > ?
+             ORDER BY starts_at DESC LIMIT 1""", (account_id, timestamp, timestamp)
     ).fetchone()
-    tx, rx, charged = (0, 0, 0) if usage is None else tuple(usage)
-    bonus = (
-        account["bonus_bytes"]
-        if account["bonus_period_start"] == period_start
-        else 0
-    )
-    quota = account["quota_bytes"] + bonus
+    period_start, period_end = (plan['starts_at'], plan['ends_at']) if plan else (0, 0)
+    tx, rx, charged = (plan['tx'], plan['rx'], plan['charged_decibytes']) if plan else (0, 0, 0)
+    bonus, quota = 0, plan['quota_bytes'] if plan else 0
     if not account["enabled"]:
         reason = "disabled"
-    elif account["expires_at"] is not None and account["expires_at"] <= timestamp:
-        reason = "expired"
+    elif not plan:
+        reason = "plan_inactive"
     elif charged >= quota * 10:
         reason = "quota_exhausted"
     else:
@@ -1550,6 +1546,7 @@ def account_payload(db, account_id, timestamp):
         "subscription": {
             "used_bytes": charged // 10,
             "quota_bytes": quota,
+            "period_end_ts": period_end,
             "period_start": datetime.datetime.fromtimestamp(
                 period_start, BEIJING_TZ
             ).isoformat(),
@@ -1580,7 +1577,7 @@ def subscription_info(db_path, credential, timestamp=None):
             "upload": 0,
             "download": charged // 10,
             "total": quota,
-            "expire": account["expires_at"] or period_end,
+            "expire": period_end,
         }
 
 
@@ -1635,147 +1632,6 @@ def subscription_document(db_path, credential, timestamp=None, auto=False):
     if auto:
         nodes = nodes[:1]
     return info, "\n".join(hysteria_uri(node, credential) for node in nodes)
-
-
-def activate(db_path, master_key, cfg, data, timestamp=None):
-    account_name, code, device_id, platform, client_version = validate_activation(data)
-    registration = validate_registration(data)
-    timestamp = now_ts() if timestamp is None else timestamp
-    code_hash = secret_hash(code)
-    credential = derive_credential(master_key, account_name, code, device_id, platform)
-    db = db_connect(db_path)
-    try:
-        db.execute("BEGIN IMMEDIATE")
-        require_minimum_client_version(db, platform, client_version)
-        row = db.execute(
-            """SELECT c.expires_at, c.used_at, c.device_id, c.account_id,
-                      c.quota_bytes, a.name, a.tag, a.enabled AS account_enabled,
-                      a.password_salt, a.password_hash, a.password_set_at
-                 FROM activation_codes c
-            LEFT JOIN accounts a ON a.id = c.account_id
-                WHERE c.code_hash = ?""",
-            (code_hash,),
-        ).fetchone()
-        if not row:
-            raise ActivationError
-        if row["used_at"] is not None:
-            device = db.execute(
-                "SELECT account_id, platform, credential_hash, enabled FROM devices WHERE id = ?",
-                (device_id,),
-            ).fetchone()
-            expected_credential = credential if registration is None else registration[2]
-            if (row["device_id"] != device_id or row["name"] != account_name
-                    or not row["account_enabled"] or not device or not device["enabled"]
-                    or device["account_id"] != row["account_id"] or device["platform"] != platform):
-                raise ActivationError
-            if not hmac.compare_digest(
-                device["credential_hash"], secret_hash(expected_credential)
-            ):
-                raise ActivationError
-            if registration is not None:
-                tag, password, _ = registration
-                if row["tag"] != tag:
-                    raise ActivationError
-                try:
-                    candidate = password_digest(password, bytes(row["password_salt"]))
-                    valid_password = hmac.compare_digest(
-                        candidate, bytes(row["password_hash"])
-                    )
-                except TypeError:
-                    valid_password = False
-                if not valid_password:
-                    raise ActivationError
-                claimed = True
-            account_id = row["account_id"]
-            if client_version is not None:
-                db.execute(
-                    "UPDATE devices SET client_version = ? WHERE id = ?",
-                    (client_version, device_id),
-                )
-        else:
-            if row["expires_at"] <= timestamp:
-                raise ActivationError
-            if db.execute("SELECT 1 FROM devices WHERE id = ?", (device_id,)).fetchone():
-                raise ActivationError
-            if registration is None:
-                if row["account_id"] is not None:
-                    raise ActivationError
-                tag = allocate_tag(db)
-                account_id = db.execute(
-                    """INSERT INTO accounts
-                           (name, tag, account_uid, quota_bytes, enabled,
-                            created_at, expires_at)
-                         VALUES (?, ?, ?, ?, 1, ?, ?)""",
-                    (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
-                     timestamp + ACCOUNT_TERM_SECONDS),
-                ).lastrowid
-                device_credential = credential
-                claimed = False
-            else:
-                tag, password, device_credential = registration
-                if row["account_id"] is None:
-                    if db.execute("SELECT 1 FROM accounts WHERE tag = ?", (tag,)).fetchone():
-                        raise ActivationError
-                    account_id = db.execute(
-                        """INSERT INTO accounts
-                               (name, tag, account_uid, quota_bytes, enabled,
-                                created_at, expires_at)
-                             VALUES (?, ?, ?, ?, 1, ?, ?)""",
-                        (account_name, tag, new_account_uid(db), row["quota_bytes"], timestamp,
-                         timestamp + ACCOUNT_TERM_SECONDS),
-                    ).lastrowid
-                else:
-                    if (
-                        not row["account_enabled"]
-                        or row["name"] != account_name
-                        or row["tag"] != tag
-                        or any(row[column] is not None for column in (
-                            "password_salt", "password_hash", "password_set_at"
-                        ))
-                    ):
-                        raise ActivationError
-                    account_id = row["account_id"]
-                salt, digest = password_record(password)
-                store_account_password(db, account_id, salt, digest, timestamp, True)
-                claimed = True
-            db.execute(
-                """INSERT INTO devices
-                       (id, account_id, platform, credential_hash, activated_at,
-                        client_version)
-                     VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    device_id, account_id, platform, secret_hash(device_credential), timestamp,
-                    client_version,
-                ),
-            )
-            changed = db.execute(
-                """UPDATE activation_codes
-                      SET account_id = ?, used_at = ?, device_id = ?
-                    WHERE code_hash = ? AND used_at IS NULL""",
-                (account_id, timestamp, device_id, code_hash),
-            ).rowcount
-            if changed != 1:
-                raise ActivationError
-        if registration is None:
-            result = account_payload(db, account_id, timestamp)
-        else:
-            result = v2_session_result(db, account_id, device_id, timestamp, claimed)
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-    if registration is None:
-        result["connection"] = {
-            "server": cfg["server"],
-            "auth": credential,
-            "tls": {"sni": cfg["sni"]},
-            "config_version": 2,
-        }
-    else:
-        result["connection"]["auth"] = registration[2]
-    return result
 
 
 def authenticate(db_path, credential, timestamp=None):
@@ -1930,17 +1786,12 @@ def v2_payload(db, account_id, device_id, timestamp):
             "name": account["name"],
             "tag": account["tag"],
             "display_name": f"{account['name']} #{account['tag']}",
-            "expires_at": (
-                None
-                if account["expires_at"] is None
-                else datetime.datetime.fromtimestamp(
-                    account["expires_at"], BEIJING_TZ
-                ).isoformat()
-            ),
+            "expires_at": None,
         },
         "subscription": {
             "used_bytes": charged // 10,
             "quota_bytes": quota,
+            "period_end_ts": period_end,
             "period_start": datetime.datetime.fromtimestamp(
                 period_start, BEIJING_TZ
             ).isoformat(),
@@ -1962,6 +1813,20 @@ def v2_session_result(db, account_id, device_id, timestamp, claimed, can_auto_cl
         "can_auto_claim": can_auto_claim,
     }
     return result
+
+
+def require_device_capacity(db, account_id):
+    # ponytail: bounded full snapshots; paginate before growing beyond 16k devices.
+    total, active = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(enabled), 0) FROM devices WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    if active >= MAX_ACTIVE_ACCOUNT_DEVICES:
+        raise portal.Error("Device limit reached. Revoke an unused device first.", 409)
+    if total >= MAX_ACCOUNT_DEVICE_RECORDS:
+        raise portal.Error("Device history limit reached. Contact support.", 409)
+    if db.execute("SELECT COUNT(*) FROM devices").fetchone()[0] >= MAX_DEVICE_RECORDS:
+        raise portal.Error("Device capacity reached. Contact support.", 409)
 
 
 def register_or_match_device(
@@ -1986,6 +1851,7 @@ def register_or_match_device(
             (client_version, device_id),
         )
         return
+    require_device_capacity(db, account_id)
     db.execute(
         """INSERT INTO devices
                (id, account_id, platform, credential_hash, enabled,
@@ -1993,180 +1859,6 @@ def register_or_match_device(
              VALUES (?, ?, ?, ?, 1, ?, ?)""",
         (device_id, account_id, platform, digest, timestamp, client_version),
     )
-
-
-def session_upgrade(db_path, credential, data, timestamp=None):
-    if not isinstance(credential, str) or not 1 <= len(credential) <= 512:
-        raise ActivationError
-    device_id, platform, client_version, _ = validate_v2_device(data, False)
-    timestamp = now_ts() if timestamp is None else timestamp
-    with closing(db_connect(db_path)) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            require_minimum_client_version(db, platform, client_version)
-            row = db.execute(
-                """SELECT d.id, d.account_id, d.platform, d.enabled,
-                          a.enabled AS account_enabled, a.password_salt,
-                          a.password_hash, a.password_set_at
-                     FROM devices d JOIN accounts a ON a.id = d.account_id
-                    WHERE d.credential_hash = ?""",
-                (secret_hash(credential),),
-            ).fetchone()
-            if (
-                not row
-                or not row["enabled"]
-                or not row["account_enabled"]
-                or row["id"] != device_id
-                or row["platform"] != platform
-                or any(
-                    row[column] is not None
-                    for column in ("password_salt", "password_hash", "password_set_at")
-                )
-            ):
-                raise ActivationError
-            enabled_devices = db.execute(
-                "SELECT COUNT(*) FROM devices WHERE account_id = ? AND enabled = 1",
-                (row["account_id"],),
-            ).fetchone()[0]
-            db.execute(
-                "UPDATE devices SET client_version = ? WHERE id = ?",
-                (client_version, device_id),
-            )
-            result = v2_session_result(
-                db,
-                row["account_id"],
-                device_id,
-                timestamp,
-                False,
-                enabled_devices == 1 and platform in OFFICIAL_CLAIM_PLATFORMS,
-            )
-            db.commit()
-            return result
-        except Exception:
-            db.rollback()
-            raise
-
-
-def account_claim(db_path, token, password, timestamp=None):
-    password = validate_new_password(password)
-    salt, digest = password_record(password)
-    timestamp = now_ts() if timestamp is None else timestamp
-    with closing(db_connect(db_path)) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            row = client_session(db, token, timestamp)
-            enabled_devices = db.execute(
-                "SELECT COUNT(*) FROM devices WHERE account_id = ? AND enabled = 1",
-                (row["account_id"],),
-            ).fetchone()[0]
-            if (
-                enabled_devices != 1
-                or row["platform"] not in OFFICIAL_CLAIM_PLATFORMS
-            ):
-                raise ActivationError
-            store_account_password(
-                db, row["account_id"], salt, digest, timestamp, True
-            )
-            result = v2_session_result(
-                db, row["account_id"], row["device_id"], timestamp, True
-            )
-            db.commit()
-            return result
-        except Exception:
-            db.rollback()
-            raise
-
-
-def migration_code_create(db_path, account_id, timestamp=None):
-    timestamp = now_ts() if timestamp is None else timestamp
-    code = secrets.token_urlsafe(18)
-    with closing(db_connect(db_path)) as db:
-        changed = db.execute(
-            """INSERT INTO migration_codes
-                   (code_hash, account_id, expires_at, used_at)
-                 SELECT ?, id, ?, NULL FROM accounts
-                  WHERE id = ? AND enabled = 1""",
-            (secret_hash(code), timestamp + MIGRATION_CODE_SECONDS, account_id),
-        ).rowcount
-        if changed != 1:
-            raise ValueError("account not found")
-    return code
-
-
-def migration_claim(db_path, data, timestamp=None):
-    if not isinstance(data, dict):
-        raise ActivationError
-    name, tag = parse_identity(data.get("identity"))
-    code = data.get("migration_code")
-    password = data.get("password")
-    password_material = None
-    if password is not None:
-        password = validate_new_password(password)
-        password_material = password_record(password)
-    if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
-        raise ActivationError
-    device_id, platform, client_version, device_auth = validate_v2_device(data, True)
-    timestamp = now_ts() if timestamp is None else timestamp
-    with closing(db_connect(db_path)) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            require_minimum_client_version(db, platform, client_version)
-            row = db.execute(
-                """SELECT c.account_id, c.expires_at, c.used_at,
-                          a.enabled, a.password_salt, a.password_hash,
-                          a.password_set_at
-                     FROM migration_codes c
-                     JOIN accounts a ON a.id = c.account_id
-                    WHERE c.code_hash = ? AND a.name = ? AND a.tag = ?""",
-                (secret_hash(code), name, tag),
-            ).fetchone()
-            password_fields = (
-                row["password_salt"], row["password_hash"], row["password_set_at"]
-            ) if row else ()
-            unclaimed = bool(row) and all(value is None for value in password_fields)
-            claimed = bool(row) and all(value is not None for value in password_fields)
-            if (
-                not row
-                or not row["enabled"]
-                or not (unclaimed or claimed)
-                or row["used_at"] is not None
-                or row["expires_at"] <= timestamp
-                or (unclaimed and password_material is None)
-                or (claimed and password is not None)
-            ):
-                raise ActivationError
-            register_or_match_device(
-                db,
-                row["account_id"],
-                device_id,
-                platform,
-                client_version,
-                device_auth,
-                timestamp,
-            )
-            if db.execute(
-                """UPDATE migration_codes SET used_at = ?
-                     WHERE code_hash = ? AND used_at IS NULL""",
-                (timestamp, secret_hash(code)),
-            ).rowcount != 1:
-                raise ActivationError
-            if unclaimed:
-                store_account_password(
-                    db,
-                    row["account_id"],
-                    password_material[0],
-                    password_material[1],
-                    timestamp,
-                    True,
-                )
-            result = v2_session_result(
-                db, row["account_id"], device_id, timestamp, True
-            )
-            db.commit()
-            return result
-        except Exception:
-            db.rollback()
-            raise
 
 
 def session_login(db_path, data, timestamp=None):
@@ -2207,6 +1899,8 @@ def session_login(db_path, data, timestamp=None):
                 timestamp,
             )
             result = v2_session_result(db, account_id, device_id, timestamp, True)
+            if data.get("device_name") is not None:
+                db.execute("UPDATE devices SET display_name = ? WHERE id = ? AND display_name = ''", (data["device_name"].strip(), device_id))
             db.commit()
             return result
         except Exception:
@@ -2228,7 +1922,7 @@ def v2_profile(db_path, token, timestamp=None, client_version=None):
             raise
 
 
-def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
+def account_add(db_path, name, timestamp=None, quota_bytes=0):
     if not ACCOUNT_RE.fullmatch(name):
         raise ValueError("invalid account name")
     timestamp = now_ts() if timestamp is None else timestamp
@@ -2254,7 +1948,7 @@ def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
                 """INSERT INTO accounts
                        (name, tag, account_uid, quota_bytes, enabled, created_at)
                      VALUES (?, ?, ?, ?, 1, ?)""",
-                (name, allocate_tag(db), new_account_uid(db), quota_bytes, timestamp),
+                (name, allocate_tag(db), new_account_uid(db), 0, timestamp),
             )
         db.commit()
     except Exception:
@@ -2264,7 +1958,7 @@ def account_add(db_path, name, timestamp=None, quota_bytes=DEFAULT_QUOTA_BYTES):
         db.close()
 
 
-def account_disable(db_path, name, timestamp=None):
+def account_disable(db_path, name, timestamp=None, account_uid=None):
     timestamp = now_ts() if timestamp is None else timestamp
     if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER):
         raise ValueError("invalid timestamp")
@@ -2272,9 +1966,9 @@ def account_disable(db_path, name, timestamp=None):
         db.execute("BEGIN IMMEDIATE")
         try:
             rows = list(db.execute(
-                "SELECT id FROM accounts WHERE name = ? AND enabled = 1", (name,)
+                "SELECT id, account_uid FROM accounts WHERE name = ? AND enabled = 1", (name,)
             ))
-            if len(rows) != 1:
+            if len(rows) != 1 or account_uid is not None and rows[0]["account_uid"] != account_uid:
                 raise ValueError("account not found")
             revision = next_auth_revision(db)
             db.execute(
@@ -2383,151 +2077,52 @@ def account_delete(db_path, account_id, account_uid, runtime=None, timestamp=Non
     return {"account_id": account_id, "auth_revision": revision}
 
 
-def account_cleanup_for_registration(
-    db_path, account_id, account_uid, runtime=None, timestamp=None
-):
-    if (
-        not bounded_int(account_id, 1, MAX_SQLITE_INTEGER)
-        or not isinstance(account_uid, str)
-        or not 1 <= len(account_uid) <= 128
-    ):
-        raise ValueError("account cannot be cleaned")
+def account_topup(db_path, account_id, amount_bytes, timestamp=None, request_id=None, actor="admin"):
     timestamp = now_ts() if timestamp is None else timestamp
-    with closing(db_connect(db_path)) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            account = db.execute(
-                """SELECT id, account_uid, quota_bytes
-                     FROM accounts WHERE id = ?""",
-                (account_id,),
-            ).fetchone()
-            if (
-                not account
-                or not hmac.compare_digest(account["account_uid"], account_uid)
-            ):
-                raise ValueError("account cannot be cleaned")
-            device_ids = [
-                row["id"] for row in db.execute(
-                    "SELECT id FROM devices WHERE account_id = ?", (account_id,)
-                )
-            ]
-            revision = next_auth_revision(db)
-            portal.invalidate(db, account_id)
-            db.execute("DELETE FROM portal_emails WHERE account_id = ?", (account_id,))
-            db.execute("DELETE FROM portal_subscriptions WHERE account_id = ?", (account_id,))
-            db.execute(
-                """UPDATE accounts
-                      SET enabled = 1, disabled_at = NULL, disabled_revision = NULL,
-                          password_salt = NULL, password_hash = NULL,
-                          password_set_at = NULL
-                    WHERE id = ?""",
-                (account_id,),
-            )
-            db.execute("UPDATE devices SET enabled = 0 WHERE account_id = ?", (account_id,))
-            db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
-            db.execute("DELETE FROM migration_codes WHERE account_id = ?", (account_id,))
-            db.execute(
-                "DELETE FROM activation_codes WHERE account_id = ? AND used_at IS NULL",
-                (account_id,),
-            )
-            for _ in range(10):
-                code = "hy2_" + secrets.token_urlsafe(12)
-                try:
-                    db.execute(
-                        """INSERT INTO activation_codes
-                               (code_hash, account_id, quota_bytes, expires_at)
-                             VALUES (?, ?, ?, ?)""",
-                        (
-                            secret_hash(code), account_id, account["quota_bytes"],
-                            timestamp + 24 * 3600,
-                        ),
-                    )
-                    break
-                except sqlite3.IntegrityError:
-                    continue
-            else:
-                raise sqlite3.IntegrityError("unable to allocate activation code")
-            db.execute(
-                """UPDATE node_events
-                      SET response_status = 409, response_body = ?
-                    WHERE path = '/internal/v1/auth/snapshot'""",
-                (b'{"error":"snapshot_superseded"}',),
-            )
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-    if runtime is not None:
-        runtime.forget_devices(device_ids, revision)
-    return {"code": code, "auth_revision": revision}
-
-
-def code_create(
-    db_path, ttl_hours=24, quota_bytes=DEFAULT_QUOTA_BYTES, timestamp=None, code=None
-):
-    timestamp = now_ts() if timestamp is None else timestamp
-    code = secrets.token_urlsafe(18) if code is None else code
-    if not isinstance(code, str) or not TOKEN_RE.fullmatch(code):
-        raise ValueError("invalid activation code")
-    if (not isinstance(ttl_hours, int) or not isinstance(quota_bytes, int)
-            or not 1 <= ttl_hours <= 168
-            or not 1024 ** 3 <= quota_bytes <= 10240 * 1024 ** 3):
-        raise ValueError("invalid activation code limits")
-    with closing(db_connect(db_path)) as db:
-        try:
-            db.execute(
-                """INSERT INTO activation_codes
-                       (code_hash, account_id, quota_bytes, expires_at)
-                     VALUES (?, NULL, ?, ?)""",
-                (secret_hash(code), quota_bytes, timestamp + ttl_hours * 3600),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("activation code already exists") from exc
-    return code
-
-
-def account_topup(db_path, account_id, amount_bytes, timestamp=None):
-    timestamp = now_ts() if timestamp is None else timestamp
-    if not isinstance(account_id, int) or account_id < 1:
+    if not bounded_int(timestamp, 0, MAX_SQLITE_INTEGER - 30 * 86400):
+        raise ValueError("invalid grant timestamp")
+    if not bounded_int(account_id, 1, MAX_SQLITE_INTEGER):
         raise ValueError("invalid account")
-    if not 1024 ** 3 <= amount_bytes <= 10240 * 1024 ** 3:
+    if not bounded_int(amount_bytes, 1024 ** 3, 10240 * 1024 ** 3):
         raise ValueError("invalid top-up amount")
-    period_start, _ = month_bounds(timestamp)
-    with closing(db_connect(db_path)) as db:
-        changed = db.execute(
-            """UPDATE accounts
-                  SET bonus_bytes = CASE
-                        WHEN bonus_period_start = ? THEN bonus_bytes + ? ELSE ? END,
-                      bonus_period_start = ?
-                WHERE id = ?""",
-            (period_start, amount_bytes, amount_bytes, period_start, account_id),
-        ).rowcount
-        if changed != 1:
-            raise ValueError("account not found")
+    request_id = secrets.token_urlsafe(24) if request_id is None else request_id
+    if not isinstance(request_id, str) or not 16 <= len(request_id) <= 128 or not TOKEN_RE.fullmatch(request_id):
+        raise ValueError("invalid request id")
+    if not isinstance(actor, str) or not 1 <= len(actor) <= 128 or not actor.isprintable():
+        raise ValueError("invalid actor")
+    with closing(db_connect(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute('SELECT * FROM plan_grants WHERE request_id = ?', (request_id,)).fetchone()
+        if previous:
+            if previous['account_id'] != account_id or previous['amount_bytes'] != amount_bytes:
+                raise ValueError('request id was already used for another grant')
+            return dict(previous)
+        if not db.execute('SELECT 1 FROM accounts WHERE id = ? AND enabled = 1', (account_id,)).fetchone():
+            raise ValueError('enabled account not found')
+        plan = db.execute('SELECT * FROM account_plans WHERE account_id = ? ORDER BY starts_at DESC LIMIT 1', (account_id,)).fetchone()
+        if plan and timestamp < plan['starts_at']:
+            raise ValueError('clock predates the latest plan')
+        if plan and timestamp < plan['ends_at']:
+            total = plan['quota_bytes'] + amount_bytes
+            if total > 10240 * 1024 ** 3:
+                raise ValueError('plan exceeds 10240 GB')
+            plan_id = plan['id']
+            db.execute('UPDATE account_plans SET quota_bytes = ? WHERE id = ?', (total, plan_id))
+        else:
+            total = amount_bytes
+            plan_id = db.execute('INSERT INTO account_plans(account_id, starts_at, ends_at, quota_bytes) VALUES (?, ?, ?, ?)',
+                                 (account_id, timestamp, timestamp + 30 * 86400, total)).lastrowid
+        db.execute('INSERT INTO plan_grants VALUES (?, ?, ?, ?, ?, ?, ?)', (request_id, account_id, plan_id, amount_bytes, total, timestamp, actor))
+        next_auth_revision(db)
+        return dict(db.execute('SELECT * FROM plan_grants WHERE request_id = ?', (request_id,)).fetchone())
 
 
 def account_set_quota(db_path, account_id, quota_bytes):
-    if (not isinstance(account_id, int) or account_id < 1
-            or not 1024 ** 3 <= quota_bytes <= 10240 * 1024 ** 3):
-        raise ValueError("invalid account quota")
-    with closing(db_connect(db_path)) as db:
-        if db.execute(
-            "UPDATE accounts SET quota_bytes = ? WHERE id = ?",
-            (quota_bytes, account_id),
-        ).rowcount != 1:
-            raise ValueError("account not found")
+    raise ValueError("Base quotas are retired. Mount or append a plan instead.")
 
 
 def account_set_expiry(db_path, account_id, expires_at):
-    if (not isinstance(account_id, int) or account_id < 1
-            or not isinstance(expires_at, int) or expires_at < 1):
-        raise ValueError("invalid account expiry")
-    with closing(db_connect(db_path)) as db:
-        if db.execute(
-            "UPDATE accounts SET expires_at = ? WHERE id = ?",
-            (expires_at, account_id),
-        ).rowcount != 1:
-            raise ValueError("account not found")
+    raise ValueError("Accounts do not expire. A mounted plan lasts 30 days.")
 
 
 def credential_import(db_path, account, device_id, platform, credential, timestamp=None):
@@ -2551,6 +2146,7 @@ def credential_import(db_path, account, device_id, platform, credential, timesta
             if not hmac.compare_digest(existing["credential_hash"], digest):
                 raise ValueError("device already has another credential")
         else:
+            require_device_capacity(db, row["id"])
             db.execute(
                 """INSERT INTO devices
                        (id, account_id, platform, credential_hash, activated_at)
@@ -2566,11 +2162,14 @@ def credential_import(db_path, account, device_id, platform, credential, timesta
 
 
 def device_revoke(db_path, device_id):
-    with closing(db_connect(db_path)) as db:
+    with closing(db_connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
         row = db.execute("SELECT account_id FROM devices WHERE id = ?", (device_id,)).fetchone()
         if not row:
             raise ValueError("device not found")
         db.execute("UPDATE devices SET enabled = 0 WHERE id = ?", (device_id,))
+        db.execute('DELETE FROM account_sessions WHERE device_id = ?', (device_id,))
+        next_auth_revision(db)
         return row["account_id"]
 
 
@@ -2588,7 +2187,6 @@ def _record_stats(
     hour = timestamp - timestamp % 3600
     hourly_current = hour >= hourly_keep_from(policy_timestamp)
     period_start, _ = month_bounds(timestamp)
-    policy_period_start, _ = month_bounds(policy_timestamp)
     keep_from, _ = month_bounds(period_start - 1)
     known = {
         row["id"]: row["account_id"]
@@ -2626,6 +2224,12 @@ def _record_stats(
             raise ValueError("traffic usage is too large")
         entries.append((device_id, account_id, tx, rx, charged))
     for account_id, delta in monthly_deltas.items():
+        plan = db.execute('SELECT * FROM account_plans WHERE account_id = ? AND starts_at <= ? AND ends_at > ? ORDER BY starts_at DESC LIMIT 1',
+                          (account_id, timestamp, timestamp)).fetchone()
+        if plan:
+            if any(plan[name] > MAX_SQLITE_INTEGER - value for name, value in zip(('tx', 'rx', 'charged_decibytes'), delta)):
+                raise ValueError('plan usage is too large')
+            db.execute('UPDATE account_plans SET tx = tx + ?, rx = rx + ?, charged_decibytes = charged_decibytes + ? WHERE id = ?', (*delta, plan['id']))
         current = db.execute(
             """SELECT tx, rx, charged_decibytes FROM usage_monthly
                  WHERE account_id = ? AND period_start = ?""",
@@ -2713,24 +2317,9 @@ def _record_stats(
         for device_id, count in online.items()
         if isinstance(count, int) and count > 0
     }
-    blocked = [
-        row["id"]
-        for row in db.execute(
-            """SELECT d.id
-                 FROM devices d
-                 JOIN accounts a ON a.id = d.account_id
-            LEFT JOIN usage_monthly u
-                   ON u.account_id = a.id AND u.period_start = ?
-                WHERE d.enabled = 0 OR a.enabled = 0
-                   OR (a.expires_at IS NOT NULL AND a.expires_at <= ?)
-                   OR COALESCE(u.charged_decibytes, 0) >=
-                      (a.quota_bytes + CASE
-                        WHEN a.bonus_period_start = ? THEN a.bonus_bytes ELSE 0 END)
-                      * 10""",
-            (policy_period_start, policy_timestamp, policy_period_start),
-        )
-        if row["id"] in online_devices
-    ]
+    blocked_accounts = {account_id for account_id in set(known.values()) if account_billing_state(db, account_id, policy_timestamp)[-1]}
+    blocked = [row['id'] for row in db.execute('SELECT id, account_id, enabled FROM devices')
+               if row['id'] in online_devices and (not row['enabled'] or row['account_id'] in blocked_accounts)]
     return blocked
 
 
@@ -3392,7 +2981,6 @@ def fetch_legacy_stats_sample(cfg, secret, identity_reader=None):
 
 
 def node_auth_snapshot(db, node_id, timestamp):
-    period_start, _ = month_bounds(timestamp)
     node = db.execute(
         """SELECT config_version, probe_credential_hash, probe_device_id
              FROM nodes WHERE id = ? AND enabled = 1""",
@@ -3402,31 +2990,21 @@ def node_auth_snapshot(db, node_id, timestamp):
         raise NodeAuthError
     devices = []
     for row in db.execute(
-        """SELECT d.id, d.platform, d.client_version, d.credential_hash,
-                   d.enabled AS device_enabled,
-                  a.enabled AS account_enabled, a.expires_at, a.quota_bytes,
-                  a.bonus_period_start, a.bonus_bytes,
-                  COALESCE(u.charged_decibytes, 0) AS charged_decibytes
-             FROM devices d JOIN accounts a ON a.id = d.account_id
-        LEFT JOIN usage_monthly u
-               ON u.account_id = a.id AND u.period_start = ?
-         ORDER BY d.id""",
-        (period_start,),
+        """SELECT id, account_id, platform, client_version, credential_hash,
+                  enabled AS device_enabled FROM devices ORDER BY id""",
     ):
-        quota = row["quota_bytes"] + (
-            row["bonus_bytes"] if row["bonus_period_start"] == period_start else 0
-        )
+        billing = account_billing_state(db, row['account_id'], timestamp)
         minimum = minimum_client_version(db, row["platform"])
-        if not row["device_enabled"] or not row["account_enabled"]:
+        if not row["device_enabled"] or billing[-1] == 'disabled':
             status = "disabled"
         elif minimum is not None and (
             numeric_version(row["client_version"]) is None
             or numeric_version(row["client_version"]) < numeric_version(minimum)
         ):
             status = "disabled"
-        elif row["expires_at"] is not None and row["expires_at"] <= timestamp:
+        elif billing[-1] == 'plan_inactive':
             status = "expired"
-        elif row["charged_decibytes"] >= quota * 10:
+        elif billing[-1] == 'quota_exhausted':
             status = "quota_exhausted"
         else:
             status = "allowed"
@@ -3435,7 +3013,7 @@ def node_auth_snapshot(db, node_id, timestamp):
                 "device_id": row["id"],
                 "credential_sha256": bytes(row["credential_hash"]).hex(),
                 "status": status,
-                "expires_at": row["expires_at"],
+                "expires_at": billing[2],
                 "probe": False,
             }
         )
@@ -3671,7 +3249,7 @@ def validate_heartbeat(data, timestamp):
         "checked_at", "agent_version", "mode", "auth", "cache", "stats",
         "last_sync_at", "last_report_at", "connections",
     }
-    optional = {"applied_auth_revision", "drain"}
+    optional = {"applied_auth_revision", "drain", "cpu_percent"}
     if (
         not isinstance(data, dict)
         or not expected.issubset(data)
@@ -3720,6 +3298,8 @@ def validate_heartbeat(data, timestamp):
         validate_drain(
             data["drain"], timestamp, data["stats"]["ok"], checked_at
         )
+    if data.get("cpu_percent") is not None and not bounded_int(data["cpu_percent"], 0, 100):
+        raise ValueError("invalid CPU percentage")
     return data
 
 
@@ -3729,7 +3309,7 @@ def agent_health_has_exact_fields(agent):
         "cache_age_seconds", "cache_config_version", "stats_ok",
         "last_sync_at", "last_report_at", "agent_version",
     }
-    optional = {"applied_auth_revision", "drain"}
+    optional = {"applied_auth_revision", "drain", "cpu_percent"}
     return (
         isinstance(agent, dict)
         and required.issubset(agent)
@@ -4010,6 +3590,17 @@ def public_line_description(base_description, multiplier_tenths):
     return f"{base_description} · {suffix}" if base_description else suffix
 
 
+def node_cpu_sample(row, timestamp):
+    try:
+        agent = json.loads(row["health_json"] or "{}")["agent"]
+        value = agent.get("cpu_percent")
+        if bounded_int(agent.get("checked_at"), timestamp - 45, timestamp + 5) and bounded_int(value, 0, 100):
+            return value, agent["checked_at"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None, None
+
+
 def v2_node_directory(db_path, token, timestamp=None, client_version=None):
     timestamp = now_ts() if timestamp is None else timestamp
     with closing(db_connect(db_path)) as db:
@@ -4038,6 +3629,7 @@ def v2_node_directory(db_path, token, timestamp=None, client_version=None):
     nodes = []
     for row in rows:
         availability = node_availability(row, timestamp, maintenance)
+        cpu, sampled_at = node_cpu_sample(row, timestamp)
         nodes.append({
             "node_id": row["id"],
             "display_name": row["display_name"],
@@ -4048,6 +3640,8 @@ def v2_node_directory(db_path, token, timestamp=None, client_version=None):
             "usage_multiplier_tenths": row["current_multiplier_tenths"],
             "default": bool(row["active"]),
             "selectable": bool(row["selectable"]),
+            "cpu_percent": cpu,
+            "cpu_sampled_at": sampled_at,
             **availability,
         })
     return {"nodes": nodes}
@@ -4063,8 +3657,9 @@ def v2_node_config(
         db.execute("BEGIN IMMEDIATE")
         try:
             session = client_session(db, token, timestamp, client_version)
-            if account_billing_state(db, session["account_id"], timestamp)[-1]:
-                raise ActivationError
+            reason = account_billing_state(db, session["account_id"], timestamp)[-1]
+            if reason:
+                raise PlanUnavailable(reason)
             node = db.execute(
                 """SELECT id, server_host, port_start, port_end, sni,
                           config_version, active, enabled, selectable,
@@ -4274,6 +3869,7 @@ def node_payload(db, node_id, path, data, timestamp, runtime):
             "last_sync_at": heartbeat["last_sync_at"],
             "last_report_at": heartbeat["last_report_at"],
             "applied_auth_revision": heartbeat.get("applied_auth_revision"),
+            "cpu_percent": heartbeat.get("cpu_percent"),
         }
         if "drain" in heartbeat:
             agent["drain"] = heartbeat["drain"]
@@ -4527,11 +4123,12 @@ def stats_checkpoint(cfg, identity_reader=None):
 
 
 class AdminState:
-    def __init__(self):
+    def __init__(self, global_lockout=True):
         self.lock = threading.Lock()
         self.sessions = {}
         self.failures_by_ip = {}
         self.global_failures = []
+        self.global_lockout = global_lockout
 
     def _prune_sessions(self, timestamp):
         for token, session in list(self.sessions.items()):
@@ -4567,14 +4164,21 @@ class AdminState:
             self._prune_failures(timestamp)
             return (
                 len(self.failures_by_ip.get(address, ())) >= 5
-                or len(self.global_failures) >= 30
+                or self.global_lockout and len(self.global_failures) >= 30
             )
 
     def record_failure(self, address, timestamp):
         with self.lock:
             self._prune_failures(timestamp)
-            self.failures_by_ip.setdefault(address, []).append(timestamp)
-            self.global_failures.append(timestamp)
+            # ponytail: bounded process-local limiter; external limits before multi-worker scale.
+            if address not in self.failures_by_ip and len(self.failures_by_ip) >= 4096:
+                del self.failures_by_ip[next(iter(self.failures_by_ip))]
+            recent = self.failures_by_ip.setdefault(address, [])
+            recent.append(timestamp)
+            del recent[:-5]
+            if self.global_lockout:
+                self.global_failures.append(timestamp)
+                del self.global_failures[:-30]
 
     def clear_failures(self, address):
         with self.lock:
@@ -4684,27 +4288,13 @@ def parse_cn_datetime(value):
     return timestamp
 
 
-def account_admin_view(row, period_start, timestamp):
+def account_admin_view(db, row, timestamp):
     item = dict(row)
-    item["charged_decibytes"] = item.get("charged_decibytes", 0)
-    item["used"] = item["charged_decibytes"] // 10
-    item["bonus"] = (
-        item.get("bonus_bytes", 0)
-        if item.get("bonus_period_start") == period_start
-        else 0
-    )
-    item["total"] = item["quota_bytes"] + item["bonus"]
-    item["remaining"] = max(
-        0, (item["total"] * 10 - item["charged_decibytes"]) // 10
-    )
-    if not item["enabled"]:
-        item["status"] = "已停用"
-    elif item["expires_at"] is not None and item["expires_at"] <= timestamp:
-        item["status"] = "已到期"
-    elif item["charged_decibytes"] >= item["total"] * 10:
-        item["status"] = "额度已用完"
-    else:
-        item["status"] = "正常"
+    _, start, end, tx, rx, charged, _, quota, reason = account_billing_state(db, item['id'], timestamp)
+    item.update(tx=tx, rx=rx, charged_decibytes=charged, used=charged // 10,
+                total=quota, quota_bytes=quota, bonus=0, remaining=max(0, (quota * 10 - charged) // 10),
+                expires_at=None, plan_starts_at=start, plan_ends_at=end,
+                status={'disabled': '已停用', 'plan_inactive': '未挂载套餐', 'quota_exhausted': '额度已用完'}.get(reason, '正常'))
     return item
 
 
@@ -4726,10 +4316,7 @@ def admin_overview(db_path, timestamp=None):
                              WHERE d.account_id = a.id AND d.enabled = 1
                               AND d.last_seen_at >= ?) AS recent_devices,
                           (SELECT COUNT(*) FROM devices d
-                             WHERE d.account_id = a.id AND d.enabled = 1) AS total_devices,
-                          (SELECT COUNT(*) FROM devices d
-                             WHERE d.account_id = a.id AND d.enabled = 1
-                               AND d.last_profile_at IS NOT NULL) AS migrated_devices
+                             WHERE d.account_id = a.id AND d.enabled = 1) AS total_devices
                      FROM accounts a
                 LEFT JOIN usage_monthly u
                        ON u.account_id = a.id AND u.period_start = ?
@@ -4770,14 +4357,7 @@ def admin_overview(db_path, timestamp=None):
             )
             item["next_rate"] = None if next_rate is None else dict(next_rate)
             node_rows.append(item)
-    accounts = [account_admin_view(row, period_start, timestamp) for row in rows]
-    for item in accounts:
-        if item["password_set_at"] is None:
-            item["migration"] = "待认领"
-        elif item["migrated_devices"] < item["total_devices"]:
-            item["migration"] = f"进行中 {item['migrated_devices']}/{item['total_devices']}"
-        else:
-            item["migration"] = "已迁移"
+        accounts = [account_admin_view(db, row, timestamp) for row in rows]
     nodes = []
     for row in node_rows:
         try:
@@ -4829,7 +4409,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             raise ValueError("account not found")
         devices = list(
             db.execute(
-                """SELECT id, platform, enabled, activated_at, last_seen_at,
+                """SELECT id, display_name, platform, enabled, activated_at, last_seen_at,
                           client_version, last_profile_at
                      FROM devices WHERE account_id = ? ORDER BY activated_at DESC""",
                 (account_id,),
@@ -4883,12 +4463,10 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             last_domain = int(meta_value(db, "last_domain_stats_at") or "0")
         except ValueError:
             last_domain = 0
-        pending_migration_codes = db.execute(
-            """SELECT COUNT(*) AS count, MAX(expires_at) AS expires_at
-                 FROM migration_codes
-                WHERE account_id = ? AND used_at IS NULL AND expires_at > ?""",
-            (account_id, timestamp),
-        ).fetchone()
+        grants = [dict(item) for item in db.execute(
+            """SELECT g.*, p.ends_at FROM plan_grants g JOIN account_plans p ON p.id = g.plan_id
+                 WHERE g.account_id = ? ORDER BY g.created_at DESC, g.rowid DESC LIMIT 100""", (account_id,))]
+        account_view = account_admin_view(db, row, timestamp)
         deletion = (
             None if row["enabled"] else account_delete_readiness(db, row, timestamp)
         )
@@ -4937,7 +4515,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
             })
     return {
         "timestamp": timestamp,
-        "account": account_admin_view(row, period_start, timestamp),
+        "account": account_view,
         "devices": [dict(item) for item in devices],
         "hourly": hourly,
         "domains": [
@@ -4952,11 +4530,7 @@ def admin_account_detail(db_path, account_id, timestamp=None):
         "stats_fresh": last_stats >= timestamp - 120,
         "last_domain": last_domain,
         "domain_fresh": last_domain >= timestamp - 15,
-        "migration": {
-            "claimed": row["password_set_at"] is not None,
-            "pending_codes": pending_migration_codes["count"],
-            "latest_code_expiry": pending_migration_codes["expires_at"],
-        },
+        "grants": grants,
         "deletion": deletion,
     }
 
@@ -5044,12 +4618,11 @@ def admin_overview_page(data, csrf, flash=None):
         status_class = "admin-status good" if item["status"] == "正常" else "admin-status"
         rows.append(
             f"""<tr data-account-row data-search="{identity.lower()}"><td><a href="/admin/account/{item['id']}">{name}</a></td>
-<td><span class="account-tag">{tag}</span></td><td>{account_online}</td><td>{format_bytes(item['used'])}</td><td>{format_bytes(item['remaining'])}</td>
-<td>{format_bytes(item['bonus'])}</td><td>{format_cn_time(item['expires_at'])}</td>
-<td class="{status_class}">{item['status']}</td><td>{html.escape(item['migration'])}</td></tr>"""
+<td><span class="account-tag">{tag}</span></td><td>{account_online}</td><td>{format_bytes(item['used']) + " / " + format_bytes(item['total']) if item['total'] else "-/- GB"}</td><td>{format_bytes(item['remaining']) if item['total'] else "—"}</td>
+<td>{format_cn_time(item['plan_ends_at']) if item['plan_ends_at'] else "—"}</td><td class="{status_class}">{item['status']}</td></tr>"""
         )
     if not rows:
-        rows.append('<tr><td colspan="9" class="empty">暂无账号</td></tr>')
+        rows.append('<tr><td colspan="7" class="empty">暂无账号</td></tr>')
     node_rows = []
     status_labels = {"ok": "正常", "degraded": "降级", "down": "离线", "unknown": "未知"}
     reason_labels = {
@@ -5133,19 +4706,14 @@ def admin_overview_page(data, csrf, flash=None):
 <section><h2>节点与 Auth</h2><div class="table-wrap"><table><thead><tr><th>线路</th><th>色彩</th><th>计费倍率</th><th>客户端可选</th><th>角色 / 模式</th><th>Agent / 配置</th><th>操作</th></tr></thead>
 <tbody>{''.join(node_rows)}</tbody></table></div></section>
 <section><h2>服务概况</h2><div class="metrics">
-<div class="metric"><strong>{data['valid_accounts']}</strong><span>启用且未到期账号</span></div>
+<div class="metric"><strong>{data['valid_accounts']}</strong><span>启用账号</span></div>
 <div class="metric"><strong>{online}</strong><span>在线设备</span></div>
 <div class="metric"><strong>{format_bytes(data['recent_traffic'])}</strong><span>最近 24 小时原始流量</span></div>
 <div class="metric"><strong>{updated}</strong><span>流量统计更新时间</span></div></div>
 {'<p class="notice">统计超过两分钟未更新，在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}</section>
-<section><h2>创建自定义激活码</h2><p class="hint">激活后服务期固定 30 天；激活码明文只在创建成功后显示一次。</p>
-<form class="grid" action="/admin/codes" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
-<label>激活码<input name="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_-]{{16,128}}" placeholder="hy2_xxxxxxxxxxxx"></label>
-<label>每月基础额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="200" required></label>
-<label>兑换有效期（小时）<input name="ttl_hours" type="number" min="1" max="168" value="24" required></label>
-<button class="primary" type="submit">创建激活码</button></form></section>
+<section><p><a class="button" href="/admin/portal">创建账号</a></p></section>
 <section><div class="section-head"><h2>账号</h2><label class="search">搜索账号<input id="account-search" type="search" autocomplete="off" placeholder="名称或编号"></label></div>
-<div class="table-wrap"><table><thead><tr><th>账号</th><th>Tag</th><th>在线 / 总设备</th><th>本月已用</th><th>剩余额度</th><th>本月追加</th><th>到期时间</th><th>状态</th><th>迁移</th></tr></thead>
+<div class="table-wrap"><table><thead><tr><th>账号</th><th>Tag</th><th>在线 / 总设备</th><th>套餐用量</th><th>剩余额度</th><th>套餐到期</th><th>状态</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></section>
 <script>(()=>{{const input=document.getElementById("account-search"),rows=[...document.querySelectorAll("[data-account-row]")];input?.addEventListener("input",()=>{{const query=input.value.trim().toLowerCase();rows.forEach(row=>row.hidden=!row.dataset.search.includes(query))}})}})();</script>"""
     return admin_page("管理总览", "查看账号、流量和设备状态。", content, csrf, flash)
@@ -5154,11 +4722,6 @@ def admin_overview_page(data, csrf, flash=None):
 def admin_account_page(data, csrf, flash=None):
     account = data["account"]
     csrf_value = html.escape(csrf, quote=True)
-    expiry_value = ""
-    if account["expires_at"] is not None:
-        expiry_value = datetime.datetime.fromtimestamp(
-            account["expires_at"], BEIJING_TZ
-        ).strftime("%Y-%m-%dT%H:%M")
     device_rows = []
     for device in data["devices"]:
         device_id = html.escape(device["id"])
@@ -5177,13 +4740,19 @@ def admin_account_page(data, csrf, flash=None):
 <input type="hidden" name="csrf" value="{csrf_value}">
 <button class="danger" type="submit">撤销</button></form>"""
         device_rows.append(
-            f"<tr><td><code>{device_id}</code></td><td>{html.escape(device['platform'])}</td>"
+            f"<tr><td>{html.escape(device['display_name'] or device['platform'] + ' device')}<br><small><code>{device_id}</code></small></td><td>{html.escape(device['platform'])}</td>"
             f"<td>{state}</td><td>{html.escape(device['client_version'] or '—')}</td>"
-            f"<td>{'已升级' if device['last_profile_at'] else '旧客户端/未联系'}</td>"
+            f"<td>{format_cn_time(device['last_profile_at']) if device['last_profile_at'] else '—'}</td>"
             f"<td>{format_cn_time(device['last_seen_at']) if device['last_seen_at'] else '从未'}</td><td>{action}</td></tr>"
         )
     if not device_rows:
         device_rows.append('<tr><td colspan="7" class="empty">暂无设备</td></tr>')
+    grant_rows = [
+        f"<tr><td>{format_cn_time(item['created_at'])}</td><td>{html.escape(item['actor'])}</td>"
+        f"<td>{format_bytes(item['resulting_quota_bytes'] - item['amount_bytes'])} → {format_bytes(item['resulting_quota_bytes'])}</td>"
+        f"<td>+{format_bytes(item['amount_bytes'])}</td><td>{format_cn_time(item['ends_at'])}</td></tr>"
+        for item in data['grants']
+    ] or ['<tr><td colspan="5" class="empty">暂无挂载记录</td></tr>']
     hourly_rows = []
     for item in data["hourly"]:
         hour = format_hour_range(item["hour"])
@@ -5202,12 +4771,6 @@ def admin_account_page(data, csrf, flash=None):
     if not domain_rows:
         domain_rows.append('<tr><td colspan="4" class="empty">最近 24 小时没有可识别的域名记录</td></tr>')
     domain_updated = "尚无成功记录" if not data["last_domain"] else format_cn_time(data["last_domain"])
-    migration = data["migration"]
-    migration_state = "已设置账号密码" if migration["claimed"] else "待迁移认领"
-    code_state = (
-        f"{migration['pending_codes']} 个未使用，最近到期 {format_cn_time(migration['latest_code_expiry'])}"
-        if migration["pending_codes"] else "没有未使用迁移码"
-    )
     deletion_html = ""
     deletion = data["deletion"]
     if deletion is not None:
@@ -5249,29 +4812,18 @@ def admin_account_page(data, csrf, flash=None):
 <button class="danger" type="submit"{disabled}>永久删除账号</button></form></div></section>"""
     content = f"""
 <section><p><a href="/admin/">← 返回总览</a></p><div class="metrics">
-<div class="metric"><strong>{format_bytes(account['quota_bytes'])}</strong><span>基础月额度</span></div>
-<div class="metric"><strong>{format_bytes(account['bonus'])}</strong><span>本月追加</span></div>
-<div class="metric"><strong>{format_bytes(account['used'])}</strong><span>本月已用</span></div>
-<div class="metric"><strong>{format_bytes(account['remaining'])}</strong><span>本月剩余</span></div></div>
-<p class="hint">状态：{account['status']} · 到期：{format_cn_time(account['expires_at'])}</p></section>
-<section><h2>迁移与登录</h2><div class="notice">状态：{migration_state} · {code_state}。迁移码、重置密码和重新激活码只在操作成功后显示一次。</div>
-<div class="split"><div class="panel"><form action="/admin/account/{account['id']}/migration-code" method="post">
-<input type="hidden" name="csrf" value="{csrf_value}"><button class="primary" type="submit">生成迁移码</button></form></div>
-<div class="panel"><form action="/admin/account/{account['id']}/password-reset" method="post" onsubmit="return confirm('确认重置账号密码并注销现有登录会话？')">
-<input type="hidden" name="csrf" value="{csrf_value}"><button class="danger" type="submit">重置账号密码</button></form></div>
-<div class="panel"><form action="/admin/account/{account['id']}/cleanup" method="post" onsubmit="return confirm('确认清理旧登录？现有设备会全部退出，但额度和审计记录会保留。')">
-<input type="hidden" name="csrf" value="{csrf_value}"><input type="hidden" name="account_uid" value="{html.escape(account['account_uid'], quote=True)}">
-<button class="danger" type="submit">清理旧账号登录</button></form></div></div></section>
-<section><h2>调整账号</h2><div class="split"><div class="panel"><form action="/admin/account/{account['id']}/quota" method="post">
-<input type="hidden" name="csrf" value="{csrf_value}"><label>基础月额度（GB）<input name="quota_gb" type="number" min="1" max="10240" value="{account['quota_bytes'] // 1024 ** 3}" required></label>
-<button class="primary" type="submit">保存基础额度</button></form></div><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
-<input type="hidden" name="csrf" value="{csrf_value}"><label>追加一次性流量（GB）<input name="amount_gb" type="number" min="1" max="10240" required></label>
-<p class="hint">只在当前北京时间自然月有效，可多次累加。</p><button class="primary" type="submit">追加流量</button></form></div>
-<div class="panel"><form action="/admin/account/{account['id']}/expiry" method="post"><input type="hidden" name="csrf" value="{csrf_value}">
-<label>到期时间（北京时间）<input name="expires_at" type="datetime-local" value="{expiry_value}" required></label>
-<p class="hint">可以设为过去时间，让账号立即到期。</p><button class="primary" type="submit">保存到期时间</button></form></div></div></section>
+<div class="metric"><strong>{format_bytes(account['used']) + " / " + format_bytes(account['total']) if account['total'] else "-/- GB"}</strong><span>套餐用量</span></div>
+<div class="metric"><strong>{format_bytes(account['remaining']) if account['total'] else "—"}</strong><span>剩余额度</span></div>
+<div class="metric"><strong>{format_cn_time(account['plan_ends_at']) if account['plan_ends_at'] else "—"}</strong><span>套餐到期</span></div></div>
+<p class="hint">状态：{account['status']} · 账号长期有效</p></section>
+<section><h2>账号登录</h2><p>在 United Portal 绑定邮箱与设置密码。</p></section>
+<section><h2>挂载 / 追加额度</h2><div class="panel"><form action="/admin/account/{account['id']}/topup" method="post">
+<input type="hidden" name="csrf" value="{csrf_value}"><input type="hidden" name="request_id" value="{secrets.token_urlsafe(24)}">
+<label>额度（GB）<input name="amount_gb" type="number" min="1" max="10240" required></label>
+<p class="hint">首次挂载激活 30 天；期间追加不延期。到期恢复 -/- GB，账号保留。</p><button class="primary" type="submit">挂载 / 追加</button></form></div></section>
+<section><h2>额度操作记录</h2><p class="hint">最近 100 次挂载与追加；同一次请求重试不会重复挂载。</p><div class="table-wrap"><table><thead><tr><th>操作时间</th><th>操作者</th><th>变更前 → 后</th><th>本次挂载</th><th>套餐到期</th></tr></thead><tbody>{''.join(grant_rows)}</tbody></table></div></section>
 <section><h2>设备</h2>{'<p class="notice">流量统计已过期，设备在线状态暂不可确认。</p>' if not data['stats_fresh'] else ''}
-<div class="table-wrap"><table><thead><tr><th>设备标识</th><th>平台</th><th>状态</th><th>版本</th><th>迁移</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>设备</th><th>平台</th><th>状态</th><th>版本</th><th>最近联系</th><th>最后在线</th><th>操作</th></tr></thead><tbody>{''.join(device_rows)}</tbody></table></div></section>
 <section><h2>最近 48 小时流量审计</h2><p class="hint">仅显示产生流量的北京时间（UTC+8）整点区间，并按线路拆分；零流量小时不显示。</p>
 <div class="table-wrap"><table><thead><tr><th>固定时间段</th><th>线路</th><th>上传</th><th>下载</th><th>设备-线路在线时长</th></tr></thead><tbody>{''.join(hourly_rows)}</tbody></table></div></section>
 <section><h2>域名观测</h2><div class="notice">观测时长是代理 TCP 连接被采样到的估算活跃时间，不是网页停留时间。短连接、ECH、UDP/HTTP3、纯 IP、无法识别的协议和 Rule 模式直连流量可能缺失；数量过多时页面只显示最近记录。</div>
@@ -5376,8 +4928,8 @@ def make_handler(cfg, master_key, public, runtime=None):
     download_slots = threading.BoundedSemaphore(4)
     admin_state = AdminState() if public else None
     admin_login_slot = threading.BoundedSemaphore(1) if public else None
-    account_ip_failures = AdminState() if public else None
-    account_identity_failures = AdminState() if public else None
+    account_ip_failures = AdminState(global_lockout=False) if public else None
+    account_identity_failures = AdminState(global_lockout=False) if public else None
     account_login_slots = threading.BoundedSemaphore(2) if public else None
     admin_origin = cfg.get(
         "admin_origin",
@@ -5536,7 +5088,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             admin_path = path == "/admin" or path.startswith("/admin/")
             admin_path = admin_path or path == "/nfc" or path.startswith("/nfc/")
             expected_host = (
-                united.host if united and hostname == united.host and (path in {"/", "/portal.js", "/Geist-Variable.woff2"} or path.startswith("/portal-api/"))
+                united.host if united and hostname == united.host and (path in portal.ASSETS or path.startswith("/portal-api/"))
                 else cfg["admin_host"] if admin_path
                 else cfg["download_host"] if hostname == cfg["download_host"]
                 else cfg["api_host"]
@@ -5820,8 +5372,8 @@ def make_handler(cfg, master_key, public, runtime=None):
                     )
                     if united:
                         text = body.decode("utf-8")
-                        start = text.index('<section><h2>迁移与登录</h2>')
-                        end = text.index('<section><h2>调整账号</h2>', start)
+                        start = text.index('<section><h2>账号登录</h2>')
+                        end = text.index('<section><h2>挂载 / 追加额度</h2>', start)
                         body = (text[:start] + united.admin_panel(session["csrf"], int(match.group(1))) + text[end:]).encode("utf-8")
                 else:
                     body = admin_overview_page(
@@ -5990,77 +5542,17 @@ def make_handler(cfg, master_key, public, runtime=None):
                     redirect = "/admin/portal"
                     action_name = "portal-" + portal_action.group(1)
                     action_target = form.get("account_id", "new")
-                elif united and account_action and account_action.group(2) in {"migration-code", "password-reset"}:
+                elif account_action and account_action.group(2) in {"migration-code", "password-reset", "cleanup", "quota", "expiry"}:
                     raise portal.Error("请使用邮箱验证和密码重置邮件。")
                 elif target.path == "/admin/codes":
-                    code = form.get("code", "")
-                    quota_gb = int(form.get("quota_gb", ""))
-                    ttl_hours = int(form.get("ttl_hours", ""))
-                    code_create(
-                        cfg["db"], ttl_hours, quota_gb * 1024 ** 3, code=code
-                    )
-                    admin_state.set_flash(token, "success", f"激活码已创建：{code}")
-                    redirect = "/admin/"
-                    action_name = "code-created"
-                    action_target = "new"
-                elif account_action and account_action.group(2) == "quota":
-                    account_id = int(account_action.group(1))
-                    quota_gb = int(form.get("quota_gb", ""))
-                    account_set_quota(cfg["db"], account_id, quota_gb * 1024 ** 3)
-                    admin_state.set_flash(token, "success", f"基础月额度已改为 {quota_gb} GB")
-                    redirect = f"/admin/account/{account_id}"
-                    action_name = "account-quota"
-                    action_target = account_id
+                    raise ValueError("Activation codes are retired. Use United Portal registration.")
                 elif account_action and account_action.group(2) == "topup":
                     account_id = int(account_action.group(1))
                     amount_gb = int(form.get("amount_gb", ""))
-                    account_topup(cfg["db"], account_id, amount_gb * 1024 ** 3)
-                    admin_state.set_flash(token, "success", f"已追加 {amount_gb} GB 当月流量")
+                    account_topup(cfg["db"], account_id, amount_gb * 1024 ** 3, request_id=form.get("request_id", ""), actor=f"{ADMIN_USERNAME}@{address}")
+                    admin_state.set_flash(token, "success", f"已挂载 / 追加 {amount_gb} GB；套餐到期日以账号页面为准")
                     redirect = f"/admin/account/{account_id}"
                     action_name = "account-topup"
-                    action_target = account_id
-                elif account_action and account_action.group(2) == "expiry":
-                    account_id = int(account_action.group(1))
-                    value = form.get("expires_at", "")
-                    if not re.fullmatch(
-                        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?",
-                        value,
-                    ):
-                        raise ValueError("invalid expiry")
-                    parsed = datetime.datetime.fromisoformat(value)
-                    if parsed.tzinfo is not None:
-                        raise ValueError("invalid expiry")
-                    expires_at = int(parsed.replace(tzinfo=BEIJING_TZ).timestamp())
-                    account_set_expiry(cfg["db"], account_id, expires_at)
-                    admin_state.set_flash(token, "success", "到期时间已更新")
-                    redirect = f"/admin/account/{account_id}"
-                    action_name = "account-expiry"
-                    action_target = account_id
-                elif account_action and account_action.group(2) == "migration-code":
-                    account_id = int(account_action.group(1))
-                    migration_code = migration_code_create(cfg["db"], account_id)
-                    admin_state.set_flash(token, "success", f"迁移码（24 小时内使用）：{migration_code}")
-                    redirect = f"/admin/account/{account_id}"
-                    action_name = "migration-code-created"
-                    action_target = account_id
-                elif account_action and account_action.group(2) == "password-reset":
-                    account_id = int(account_action.group(1))
-                    password = account_password_reset(cfg["db"], account_id)
-                    admin_state.set_flash(token, "success", f"新账号密码（仅显示一次）：{password}")
-                    redirect = f"/admin/account/{account_id}"
-                    action_name = "account-password-reset"
-                    action_target = account_id
-                elif account_action and account_action.group(2) == "cleanup":
-                    account_id = int(account_action.group(1))
-                    result = account_cleanup_for_registration(
-                        cfg["db"], account_id, form.get("account_uid", ""), runtime
-                    )
-                    admin_state.set_flash(
-                        token, "success",
-                        f"旧登录已清理；24 小时内使用重新激活码：{result['code']}",
-                    )
-                    redirect = f"/admin/account/{account_id}"
-                    action_name = "account-cleanup"
                     action_target = account_id
                 elif account_action and account_action.group(2) == "delete":
                     account_id = int(account_action.group(1))
@@ -6157,7 +5649,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                     message = "删除失败：账号状态或节点同步确认已变化，请刷新后重试"
                     redirect = f"/admin/account/{account_action.group(1)}"
                 elif account_action:
-                    message = "操作失败：账号不存在或迁移状态已变化"
+                    message = "操作失败：账号不存在或状态已变化"
                     redirect = f"/admin/account/{account_action.group(1)}"
                 elif node_action:
                     message = "操作失败：请先确认线路健康、退出维护，且默认节点已迁走"
@@ -6222,7 +5714,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <a class="download" href="{file_prefix}/{apk_name}">下载 Android 安装包</a>
 <p class="meta">版本 {android_version}，{apk_size:.1f} MB，Android 7.0 及以上，64 位设备</p></header>
 
-<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后可直接登录账号，旧激活用户也可按提示完成迁移。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
+<section><h2>Windows 10 / 11</h2><p>下载 Windows x64 NSIS 安装包，包含 Rule 和 Global 两种模式。更新前请先从系统托盘退出所有旧客户端；安装后使用 United Portal 的账号与密码登录；注册和账号找回请前往 Portal。</p><p><a class="download" href="{windows_url}">下载 Windows 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，Windows 10/11 x64；安装器会在客户端仍驻留托盘时阻止覆盖，避免文件锁定和代理残留。未签名版本可能触发 SmartScreen “未知发布者”提示。<a href="{windows_url}.sha256">下载 SHA-256 校验文件</a>。</p></section>
 
 <section><h2>macOS 11 及以上</h2><p>下载 Universal DMG，Apple Silicon 和 Intel Mac 使用同一个文件。打开 DMG，把应用拖入 Applications，再按客户端提示登录或注册。</p><p><a class="download" href="{macos_url}">下载 macOS 客户端</a></p><p class="meta">版本 {CLIENT_RELEASE_VERSION}，macOS 11+。当前版本使用 ad-hoc 签名且未经过 Apple 公证，Gatekeeper 可能显示“无法验证”或“映像已损坏”；请先核对 SHA-256，再只对本应用放行。<a href="{macos_url}.sha256">下载 SHA-256 校验文件</a>。{macos_help}</p></section>
 
@@ -6242,7 +5734,7 @@ def make_handler(cfg, master_key, public, runtime=None):
 <p><strong>例外：</strong>如果网站或应用使用明文 HTTP 或其他未加密协议，节点理论上可以读取内容。不要在明文连接中提交敏感信息。网站仍可通过登录账号、Cookie 或设备指纹识别你。</p>
 <p class="references">技术依据：<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a> 与 <a href="https://www.rfc-editor.org/rfc/rfc9076.html">DNS 隐私说明</a>。</p></section>
 
-<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">iOS 激活与导入页面</a>，每台设备使用自己的激活码。</p></section>
+<section><h2>iPhone 与 iPad</h2><p>iOS 用户可使用 Hiddify 或 Shadowrocket 连接同一服务。请先进入 <a href="/ios/">United Portal</a>，在 Devices 为每台设备创建独立的多节点订阅。</p></section>
 
 <details><summary>技术信息与源码</summary><div class="details-body">
 <p>APK SHA-256</p><code>{cfg['download_apk_sha256']}</code>
@@ -6317,38 +5809,11 @@ def make_handler(cfg, master_key, public, runtime=None):
                 self.wfile.write(body)
 
         def send_ios_page(self, head_only=False):
-            body = """<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><title>iOS 激活与导入</title><style>
-:root{color-scheme:light dark;--bg:#faf9f5;--ink:#101713;--muted:#4e5c53;--accent:#164f36;--accent-hover:#0f3e29;--button-text:#fff;--line:#d7ddd7;--soft:#eef4ec;--field:#fff;--danger:#a32323}
-@media(prefers-color-scheme:dark){:root{--bg:#121713;--ink:#edf3ee;--muted:#b5c0b8;--accent:#79c693;--accent-hover:#91d4a7;--button-text:#0b1910;--line:#36423a;--soft:#1b261e;--field:#182019;--danger:#ff9c9c}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 system-ui,"Noto Sans SC","Microsoft YaHei",sans-serif}main{width:min(720px,100%);margin:0 auto;padding:clamp(44px,8vw,78px) 20px 64px}.brand{margin:0 0 16px;color:var(--accent);font-size:14px;font-weight:750}h1{margin:0;font-size:clamp(34px,7vw,50px);line-height:1.15}.lead{margin:16px 0 0;color:var(--muted);font-size:18px}section{margin-top:34px;padding-top:28px;border-top:1px solid var(--line)}h2{margin:0 0 15px;font-size:24px}p{margin:0 0 14px}a{color:var(--accent)}.stores{display:flex;flex-wrap:wrap;gap:10px}.store,.button{display:inline-flex;min-height:48px;align-items:center;justify-content:center;padding:0 18px;border:1px solid var(--accent);border-radius:8px;color:var(--accent);font-weight:750;text-decoration:none;background:transparent;cursor:pointer}.primary{border-color:var(--accent);background:var(--accent);color:var(--button-text)}.primary:hover{background:var(--accent-hover)}form{display:grid;gap:18px}label{display:grid;gap:7px;font-weight:700}input{width:100%;min-height:50px;padding:0 13px;border:1px solid var(--line);border-radius:7px;background:var(--field);color:var(--ink);font:inherit}input:focus-visible,.button:focus-visible,.store:focus-visible{outline:3px solid var(--accent);outline-offset:3px}.hint{color:var(--muted);font-size:14px}.message{min-height:26px;color:var(--danger)}.result{padding:20px;border-radius:10px;background:var(--soft)}.result[hidden]{display:none}.result h2{margin-bottom:7px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}.actions .button:first-child{grid-column:1/-1}.steps{margin:12px 0 0;padding-left:1.25em}.steps li+li{margin-top:7px}.secret{margin-top:16px;color:var(--muted);font-size:14px}footer{margin-top:36px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}@media(max-width:560px){.actions{grid-template-columns:1fr}.actions .button:first-child{grid-column:auto}.stores{display:grid}.button,.store{width:100%}}
-</style></head><body><main>
-<header><p class="brand">Sam’s Hysteria2</p><h1>iOS 激活与导入</h1><p class="lead">激活一次，然后选择 Hiddify 或 Shadowrocket。订阅包含当前可用线路，香港排在第一位。</p></header>
-<section><h2>安装客户端</h2><div class="stores"><a class="store" href="https://apps.apple.com/us/app/hiddify-proxy-vpn/id6596777532">App Store · Hiddify</a><a class="store" href="https://apps.apple.com/us/app/shadowrocket/id932747118">App Store · Shadowrocket</a></div><p class="hint">Hiddify 需要 iOS 15 或以上；Shadowrocket 需要 iOS 13 或以上。能否下载取决于 Apple ID 所在商店，请只从官方 App Store 安装。</p></section>
-<section><h2>创建账号并激活</h2><form id="activate"><label>激活码<input id="code" required minlength="16" maxlength="128" pattern="[A-Za-z0-9_\\-]{16,128}" autocomplete="off" spellcheck="false"></label><label>账号名<input id="account" required maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" autocomplete="username" spellcheck="false"><span class="hint">1–32 位英文字母、数字、点、下划线或连字符</span></label><label>自选 tag<input id="tag" required minlength="4" maxlength="4" pattern="[A-Za-z0-9]{4}" spellcheck="false"><span class="hint">4 位英文字母或数字；完整账号为 name#tag</span></label><label>密码<input id="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label><button class="button primary" type="submit">创建账号并生成订阅</button><p id="message" class="message" role="status" aria-live="polite"></p></form></section>
-<section id="result" class="result" hidden><h2 id="identity"></h2><p id="quota"></p><div class="actions"><a id="hiddify" class="button primary" href="#">导入 Hiddify</a><button id="copy-hiddify" class="button" type="button">复制 Hiddify 订阅</button><button id="copy-shadowrocket" class="button" type="button">复制 Shadowrocket 订阅</button></div><ol class="steps"><li>Hiddify 可直接点击导入；失败时复制订阅，在首页选择“+”和“Add from clipboard”。</li><li>Shadowrocket 选择右上角“+”，类型选“Subscribe”，粘贴订阅 URL 后完成。</li><li>线路变更后刷新原订阅即可，无需重新激活；第三方客户端可能保留你上次选择的线路。</li></ol><p class="secret">订阅地址等同密码，请勿分享。两个客户端二选一即可。</p></section>
-<footer><a href="/download/">返回下载页</a></footer>
-<script>
-const form=document.querySelector("#activate"),message=document.querySelector("#message"),result=document.querySelector("#result"),identity=document.querySelector("#identity"),quota=document.querySelector("#quota"),hiddify=document.querySelector("#hiddify"),copyHiddify=document.querySelector("#copy-hiddify"),copyShadowrocket=document.querySelector("#copy-shadowrocket");
-let hiddifyUrl="",shadowrocketUrl="";
-function deviceId(){let value=localStorage.getItem("sam-ios-device-id");if(value&&/^[a-f0-9]{32}$/.test(value))return value;const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);value=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");localStorage.setItem("sam-ios-device-id",value);return value}
-function deviceAuth(){let value=localStorage.getItem("sam-ios-device-auth");if(value&&/^[A-Za-z0-9_-]{43}$/.test(value))return value;const bytes=new Uint8Array(32);crypto.getRandomValues(bytes);value=btoa(String.fromCharCode(...bytes)).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");localStorage.setItem("sam-ios-device-auth",value);return value}
-function formatBytes(value){return(value/1073741824).toFixed(value>=1073741824?0:1)+" GB"}
-async function copy(value){try{await navigator.clipboard.writeText(value);message.textContent="订阅已复制"}catch(_){window.prompt("请长按复制订阅地址",value)}}
-copyHiddify.addEventListener("click",()=>copy(hiddifyUrl));copyShadowrocket.addEventListener("click",()=>copy(shadowrocketUrl));
-form.addEventListener("submit",async event=>{event.preventDefault();message.textContent="正在创建账号…";result.hidden=true;const submit=form.querySelector("button");submit.disabled=true;try{const response=await fetch("/v1/activate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.querySelector("#code").value.trim(),account_name:document.querySelector("#account").value.trim(),tag:document.querySelector("#tag").value.trim(),password:document.querySelector("#password").value,device_id:deviceId(),device_auth:deviceAuth(),platform:"ios"})});if(!response.ok)throw new Error("activation");const data=await response.json();const base=location.origin+"/v1/sub/"+encodeURIComponent(data.connection.auth);hiddifyUrl=base;shadowrocketUrl=base+"?format=base64";hiddify.href="hiddify://import/"+base+"#Sam-Hysteria2";identity.textContent=data.account.display_name;quota.textContent="本月 "+formatBytes(data.subscription.used_bytes)+" / "+formatBytes(data.subscription.quota_bytes);document.querySelector("#code").value="";result.hidden=false;message.textContent="账号已创建"}catch(_){message.textContent="创建失败，请检查激活码、账号、tag 和密码后重试"}finally{submit.disabled=false}});
-</script></main></body></html>""".encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_response(302)
+            self.send_header("Location", "https://download.samutcheck.pro/portal#devices")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'")
+            self.send_header("Content-Length", "0")
             self.end_headers()
-            if not head_only:
-                self.wfile.write(body)
 
         def send_subscription(
             self, credential, output_format, auto=False, head_only=False
@@ -6613,16 +6078,12 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             return True
 
         def route_v2_post(self):
+            if self.path in {"/v1/activate", "/api/v2/session/upgrade", "/api/v2/account/claim", "/api/v2/account/claim/migration"}:
+                self.close_connection = True
+                self.send_json(410, {"error": "retired_account_flow", "portal": cfg.get("portal_origin", "https://download.samutcheck.pro/portal")})
+                return True
             routes = {
                 "/api/v2/nodes/config": {"node_id"},
-                "/api/v2/session/upgrade": {
-                    "device_id", "platform", "client_version"
-                },
-                "/api/v2/account/claim": {"password"},
-                "/api/v2/account/claim/migration": {
-                    "identity", "migration_code", "password", "device_id",
-                    "device_auth", "platform", "client_version",
-                },
                 "/api/v2/session/login": {
                     "identity", "password", "device_id", "device_auth",
                     "platform", "client_version",
@@ -6639,8 +6100,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 self.send_json(400, {"error": "invalid request"})
                 return True
             if set(data) != expected and not (
-                self.path == "/api/v2/account/claim/migration"
-                and set(data) == expected - {"password"}
+                self.path == "/api/v2/session/login" and set(data) == expected | {"device_name"}
             ):
                 self.send_json(400, {"error": "invalid request"})
                 return True
@@ -6657,6 +6117,8 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                     self.send_client_update_required(error)
                 except NodeUnavailable:
                     self.send_json(409, {"error": "node_unavailable"})
+                except PlanUnavailable as error:
+                    self.send_json(403, {"error": error.reason})
                 except ActivationError:
                     self.send_json(401, {"error": "unauthorized"})
                 except ValueError:
@@ -6664,31 +6126,9 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 except Exception:
                     self.send_json(503, {"error": "service unavailable"})
                 return True
-            if self.path == "/api/v2/session/upgrade":
-                try:
-                    result = session_upgrade(cfg["db"], self.bearer(), data)
-                    self.send_json(200, result)
-                except ClientUpdateRequired as error:
-                    self.send_client_update_required(error)
-                except ActivationError:
-                    self.send_json(401, {"error": "unauthorized"})
-                except Exception:
-                    self.send_json(503, {"error": "service unavailable"})
-                return True
-
             timestamp = now_ts()
-            if self.path == "/api/v2/account/claim":
-                try:
-                    token = self.bearer()
-                except ActivationError:
-                    token = ""
-                key = secret_hash(token or "invalid-session").hex()
-            else:
-                token = None
-                identity = data.get("identity")
-                key = secret_hash(
-                    identity if isinstance(identity, str) else "invalid-identity"
-                ).hex()
+            identity = data.get("identity")
+            key = secret_hash(identity if isinstance(identity, str) else "invalid-identity").hex()
             if self.account_rate_limited(key, timestamp):
                 self.send_json(
                     429,
@@ -6704,17 +6144,12 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                 )
                 return True
             try:
-                if self.path == "/api/v2/account/claim":
-                    if not token:
-                        raise ActivationError
-                    result = account_claim(cfg["db"], token, data["password"])
-                elif self.path == "/api/v2/account/claim/migration":
-                    result = migration_claim(cfg["db"], data)
-                else:
-                    result = session_login(cfg["db"], data)
+                result = session_login(cfg["db"], data)
                 self.send_json(200, result)
             except ClientUpdateRequired as error:
                 self.send_client_update_required(error)
+            except portal.Error as error:
+                self.send_json(error.status, {"error": str(error)})
             except ActivationError:
                 self.record_account_failure(key, timestamp)
                 self.send_json(401, {"error": "authentication failed"})
@@ -6795,20 +6230,7 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                         return
                     if self.route_v2_post():
                         return
-                    if self.path != "/v1/activate":
-                        self.send_json(404, {"error": "not found"})
-                        return
-                    try:
-                        result = activate(cfg["db"], master_key, cfg, self.read_json())
-                        self.send_json(200, result)
-                    except RequestReadAborted:
-                        return
-                    except ClientUpdateRequired as error:
-                        self.send_client_update_required(error)
-                    except (ActivationError, ValueError, UnicodeError, json.JSONDecodeError):
-                        self.send_json(401, {"error": "activation failed"})
-                    except Exception:
-                        self.send_json(503, {"error": "service unavailable"})
+                    self.send_json(404, {"error": "not found"})
                     return
             if self.path != "/auth":
                 self.send_json(200, {"ok": False})
@@ -7573,7 +6995,7 @@ def self_test():
         corrupt_legacy.close()
         legacy.close()
         init_db(legacy_path)
-        assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
+        assert authenticate(legacy_path, legacy_credential, 2) is None
         with closing(db_connect(legacy_path)) as db:
             account = db.execute(
                 """SELECT id, tag, quota_bytes, expires_at, bonus_period_start,
@@ -7608,7 +7030,7 @@ def self_test():
             })
         migrate_db(legacy_path)
         migrate_db(legacy_path)
-        assert authenticate(legacy_path, legacy_credential, 2) == "legacy_device_01"
+        assert authenticate(legacy_path, legacy_credential, 2) is None
         with closing(db_connect(legacy_path)) as db:
             assert tuple(db.execute(
                 "SELECT tx, rx, online_seconds FROM usage_hourly"
@@ -7713,7 +7135,7 @@ def self_test():
             corrupt_modern.close()
         assert init_db(partial_path) is not None
         assert init_db(partial_path) is None
-        assert authenticate(partial_path, partial_credential, 2) == "partial_device_01"
+        assert authenticate(partial_path, partial_credential, 2) is None
         with closing(db_connect(partial_path)) as db:
             account = db.execute(
                 """SELECT id, quota_bytes, expires_at, bonus_period_start, bonus_bytes,
@@ -7886,10 +7308,11 @@ def self_test():
                 for row in db.execute("SELECT name, tag, quota_bytes FROM accounts")
             }
             assert quotas[OWNER_ACCOUNT] == OWNER_QUOTA_BYTES
-            assert quotas[("other", "1000")] == DEFAULT_QUOTA_BYTES
+            assert quotas[("other", "1000")] == OWNER_QUOTA_BYTES
+            assert account_billing_state(db, 2, 2)[-1] == "plan_inactive"
             assert db.execute(
                 "SELECT quota_bytes FROM activation_codes"
-            ).fetchone()["quota_bytes"] == DEFAULT_QUOTA_BYTES
+            ).fetchone()["quota_bytes"] == OWNER_QUOTA_BYTES
             assert db.execute(
                 "SELECT 1 FROM meta WHERE key = 'quota_policy_200gb_v1'"
             ).fetchone()
@@ -8010,7 +7433,7 @@ def self_test():
         audit_page = admin_account_page(audit_detail, "timezone-csrf").decode("utf-8")
         assert "2026-08-23 00:00:00–00:59:59 UTC+8" in audit_page
         assert all(text in audit_page for text in (
-            "当前北京时间自然月",
+            "-/- GB",
             "仅显示产生流量的北京时间（UTC+8）整点区间",
             "流量月份均按北京时间（UTC+8）",
         ))
@@ -8032,12 +7455,9 @@ def self_test():
             assert meta_value(db, BILLING_TIMEZONE_MIGRATION_KEY) == str(
                 early_month_cutover
             )
-        early_profile = profile(
-            timezone_early_path, timezone_credential, early_month_cutover
-        )["subscription"]
-        assert early_profile["used_bytes"] == 0
-        assert early_profile["quota_bytes"] == 4 * 1024 ** 3
-        assert early_profile["period_start"] == "2026-09-01T00:00:00+08:00"
+        with closing(db_connect(timezone_early_path)) as db:
+            assert account_billing_state(db, 11, early_month_cutover)[-1] == "plan_inactive"
+            assert not db.execute("SELECT 1 FROM account_plans").fetchone()
 
         with closing(db_connect(timezone_conflict_path)) as db:
             db.execute(
@@ -8100,66 +7520,30 @@ def self_test():
             billing_id = db.execute(
                 "SELECT id FROM accounts WHERE name = 'billing'"
             ).fetchone()["id"]
-        account_topup(
-            billing_path, billing_id, 1024 ** 3, timestamp=beijing_month_end
-        )
-        august_profile = profile(
-            billing_path, billing_credential, beijing_month_end
-        )["subscription"]
-        assert august_profile["period_start"] == "2026-08-01T00:00:00+08:00"
-        assert august_profile["period_end"] == "2026-09-01T00:00:00+08:00"
+        account_topup(billing_path, billing_id, 3 * 1024 ** 3, timestamp=beijing_month_end)
+        plan_end = beijing_month_end + 30 * 86400
+        august_profile = profile(billing_path, billing_credential, beijing_month_end)["subscription"]
+        assert august_profile["period_end_ts"] == plan_end
         assert august_profile["quota_bytes"] == 3 * 1024 ** 3
-        assert record_stats(
-            billing_path,
-            {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}},
-            {billing_device: 1},
-            timestamp=beijing_month_end,
-        ) == []
-        assert record_stats(
-            billing_path,
-            {billing_device: {"tx": 1024 ** 3, "rx": 0}},
-            {billing_device: 1},
-            timestamp=beijing_month_end,
-        ) == [billing_device]
-        september_profile = profile(
-            billing_path, billing_credential, beijing_september
-        )["subscription"]
-        assert september_profile == {
-            "used_bytes": 0,
-            "quota_bytes": 2 * 1024 ** 3,
-            "period_start": "2026-09-01T00:00:00+08:00",
-            "period_end": "2026-10-01T00:00:00+08:00",
-        }
-        september_subscription = subscription_info(
-            billing_path, billing_credential, beijing_september
-        )
-        assert september_subscription["expire"] == beijing_october
-        assert authenticate(
-            billing_path, billing_credential, beijing_september
-        ) == billing_device
-        assert record_stats(
-            billing_path,
-            {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}},
-            {billing_device: 1},
-            timestamp=beijing_september,
-        ) == [billing_device]
+        assert record_stats(billing_path, {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}}, {billing_device: 1}, timestamp=beijing_month_end) == []
+        assert record_stats(billing_path, {billing_device: {"tx": 1024 ** 3, "rx": 0}}, {billing_device: 1}, timestamp=beijing_month_end) == [billing_device]
+        # A calendar-month boundary does not grant allowance or reset an exhausted plan.
+        assert authenticate(billing_path, billing_credential, beijing_september) is None
+        account_topup(billing_path, billing_id, 2 * 1024 ** 3, timestamp=beijing_september)
+        september_profile = profile(billing_path, billing_credential, beijing_september)["subscription"]
+        assert september_profile["used_bytes"] == 3 * 1024 ** 3
+        assert september_profile["quota_bytes"] == 5 * 1024 ** 3
+        assert september_profile["period_end_ts"] == plan_end
+        assert subscription_info(billing_path, billing_credential, beijing_september)["expire"] == plan_end
+        assert record_stats(billing_path, {billing_device: {"tx": 2 * 1024 ** 3, "rx": 0}}, {billing_device: 1}, timestamp=beijing_september) == [billing_device]
         with closing(db_connect(billing_path)) as db:
-            assert [tuple(row) for row in db.execute(
-                """SELECT period_start, tx, rx FROM usage_monthly
-                     WHERE account_id = ? ORDER BY period_start""",
-                (billing_id,),
-            )] == [
-                (beijing_august, 3 * 1024 ** 3, 0),
-                (beijing_september, 2 * 1024 ** 3, 0),
-            ]
-            assert tuple(db.execute(
-                "SELECT bonus_period_start, bonus_bytes FROM accounts WHERE id = ?",
-                (billing_id,),
-            ).fetchone()) == (beijing_august, 1024 ** 3)
-            assert db.execute(
-                "SELECT 1 FROM usage_hourly WHERE device_id = ? AND hour = ?",
-                (billing_device, beijing_september),
-            ).fetchone()
+            assert [tuple(row) for row in db.execute("SELECT period_start, tx, rx FROM usage_monthly WHERE account_id = ? ORDER BY period_start", (billing_id,))] == [
+                (beijing_august, 3 * 1024 ** 3, 0), (beijing_september, 2 * 1024 ** 3, 0)]
+            assert account_billing_state(db, billing_id, plan_end - 1)[-1] == "quota_exhausted"
+            assert account_billing_state(db, billing_id, plan_end)[-1] == "plan_inactive"
+            assert tuple(db.execute("SELECT bonus_period_start, bonus_bytes FROM accounts WHERE id = ?", (billing_id,)).fetchone()) == (None, 0)
+        account_topup(billing_path, billing_id, 1024 ** 3, timestamp=plan_end)
+        assert profile(billing_path, billing_credential, plan_end)["subscription"]["used_bytes"] == 0
 
         remainder_path = os.path.join(tmp, "node-remainder.db")
         init_db(remainder_path)
@@ -8312,153 +7696,39 @@ def self_test():
                              17729, 17749, 'tls.example.com', 1, 1, 1, 1, 3,
                              '/run/self-test-node.key')"""
             )
-        code = code_create(db_path, timestamp=1_000)
-        request = {
-            "account_name": "alice",
-            "code": code,
-            "device_id": "device_1234567890",
-            "platform": "windows",
-        }
-        assert validate_activation({**request, "platform": "macos"})[-2] == "macos"
-        first = activate(db_path, master, cfg, request, 1_001)
-        assert first == activate(db_path, master, cfg, request, 1_002)
-        credential = first["connection"]["auth"]
-        with closing(db_connect(db_path)) as db:
-            alice = db.execute(
-                "SELECT id, tag, account_uid FROM accounts WHERE name = 'alice'"
-            ).fetchone()
-            assert re.fullmatch(r"[0-9a-f]{32}", alice["account_uid"])
-            alice_id, alice_tag = alice["id"], alice["tag"]
-            assert db.execute(
-                "SELECT expires_at FROM accounts WHERE id = ?", (alice_id,)
-            ).fetchone()["expires_at"] == 1_001 + ACCOUNT_TERM_SECONDS
-            db.execute("UPDATE accounts SET expires_at = NULL WHERE id = ?", (alice_id,))
+        # Current account fixtures have no allowance until an explicit grant.
+        def mounted_account(name, device_id, platform, timestamp, password=None):
+            account_add(db_path, name, timestamp=timestamp)
+            with closing(db_connect(db_path)) as db:
+                account = db.execute(
+                    "SELECT id, tag, account_uid, quota_bytes, expires_at FROM accounts WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                assert account["quota_bytes"] == 0 and account["expires_at"] is None
+            auth = secrets.token_urlsafe(32)
+            credential_import(db_path, name, device_id, platform, auth, timestamp)
+            assert authenticate(db_path, auth, timestamp) is None
+            account_topup(db_path, account["id"], DEFAULT_QUOTA_BYTES, timestamp,
+                          actor="self-test")
+            if password:
+                account_set_password(db_path, account["id"], password, timestamp, True)
+            return account, auth
+
+        request = {"account_name": "alice", "device_id": "device_1234567890", "platform": "windows"}
+        alice, credential = mounted_account("alice", request["device_id"], "windows", 1_001)
+        alice_id, alice_tag = alice["id"], alice["tag"]
+        assert re.fullmatch(r"[0-9a-f]{32}", alice["account_uid"])
+        first = profile(db_path, credential, 1_001)
         assert first["account"]["display_name"].startswith("alice #")
         assert first["subscription"]["quota_bytes"] == DEFAULT_QUOTA_BYTES
         assert authenticate(db_path, credential, 1_003) == request["device_id"]
         assert profile(db_path, credential, 1_004)["account"] == first["account"]
+        # Historical codes survive migration as data, but no longer grant access.
+        code = "historical-test-code"
+        with closing(db_connect(db_path)) as db:
+            db.execute("INSERT INTO activation_codes(code_hash, quota_bytes, expires_at) VALUES (?, ?, ?)",
+                       (secret_hash(code), DEFAULT_QUOTA_BYTES, 1_000 + 86400))
 
-        registration_code = code_create(db_path, timestamp=1_010)
-        registration_auth = secrets.token_urlsafe(32)
-        registration = activate(
-            db_path,
-            master,
-            cfg,
-            {
-                "account_name": "registered",
-                "tag": "A123",
-                "password": "register-password",
-                "code": registration_code,
-                "device_id": "registered_device_01",
-                "device_auth": registration_auth,
-                "platform": "android",
-                "client_version": "0.2.6",
-            },
-            1_011,
-        )
-        assert registration["account"]["display_name"] == "registered #A123"
-        assert registration["migration"]["claimed"] is True
-        assert registration["connection"]["auth"] == registration_auth
-        assert activate(
-            db_path,
-            master,
-            cfg,
-            {
-                "account_name": "registered",
-                "tag": "A123",
-                "password": "register-password",
-                "code": registration_code,
-                "device_id": "registered_device_01",
-                "device_auth": registration_auth,
-                "platform": "android",
-                "client_version": "0.2.6",
-            },
-            1_012,
-        )["account"]["display_name"] == "registered #A123"
-        assert verify_account_password(
-            db_path, "registered", "A123", "register-password"
-        ) is not None
-        collision_code = code_create(db_path, timestamp=1_012)
-        try:
-            activate(
-                db_path,
-                master,
-                cfg,
-                {
-                    "account_name": "collision",
-                    "tag": "A123",
-                    "password": "collision-password",
-                    "code": collision_code,
-                    "device_id": "collision_device_01",
-                    "device_auth": secrets.token_urlsafe(32),
-                    "platform": "windows",
-                    "client_version": "0.2.6",
-                },
-                1_013,
-            )
-            raise AssertionError("duplicate tag was accepted")
-        except ActivationError:
-            pass
-        with closing(db_connect(db_path)) as db:
-            assert db.execute(
-                "SELECT used_at FROM activation_codes WHERE code_hash = ?",
-                (secret_hash(collision_code),),
-            ).fetchone()["used_at"] is None
-            registered = db.execute(
-                "SELECT id, account_uid FROM accounts WHERE tag = 'A123'"
-            ).fetchone()
-            registered_id = registered["id"]
-            period_start, _ = month_bounds(1_014)
-            db.execute(
-                """INSERT INTO usage_monthly
-                       (account_id, period_start, tx, rx, charged_decibytes)
-                     VALUES (?, ?, 10, 20, 300)""",
-                (registered_id, period_start),
-            )
-            db.execute(
-                """INSERT INTO domain_observations
-                       (account_id, bucket_start, hostname, observed_seconds)
-                     VALUES (?, ?, 'example.test', 5)""",
-                (registered_id, 1_000),
-            )
-        cleaned = account_cleanup_for_registration(
-            db_path, registered_id, registered["account_uid"], timestamp=1_015
-        )
-        assert authenticate(db_path, registration_auth, 1_016) is None
-        with closing(db_connect(db_path)) as db:
-            retained = db.execute(
-                """SELECT password_hash,
-                          (SELECT COUNT(*) FROM usage_monthly WHERE account_id = a.id) AS usage,
-                          (SELECT COUNT(*) FROM domain_observations WHERE account_id = a.id) AS domains
-                     FROM accounts a WHERE id = ?""",
-                (registered_id,),
-            ).fetchone()
-            assert tuple(retained) == (None, 1, 1)
-        restored_auth = secrets.token_urlsafe(32)
-        restored = activate(
-            db_path,
-            master,
-            cfg,
-            {
-                "account_name": "registered",
-                "tag": "A123",
-                "password": "restored-password",
-                "code": cleaned["code"],
-                "device_id": "registered_device_02",
-                "device_auth": restored_auth,
-                "platform": "windows",
-                "client_version": "0.2.6",
-            },
-            1_016,
-        )
-        assert restored["account"]["display_name"] == "registered #A123"
-        assert verify_account_password(
-            db_path, "registered", "A123", "restored-password"
-        ) == registered_id
-        with closing(db_connect(db_path)) as db:
-            assert db.execute(
-                "SELECT COUNT(*) FROM accounts WHERE tag = 'A123'"
-            ).fetchone()[0] == 1
         session_hash = secret_hash("alice-api-session")
         unused_migration_hash = secret_hash("alice-unused-migration")
         used_migration_hash = secret_hash("alice-used-migration")
@@ -8584,87 +7854,22 @@ def self_test():
             hashlib.scrypt = original_scrypt
         assert scrypt_peak == 2
 
-        claim_code = code_create(db_path, timestamp=1_100)
-        claim_request = {
-            "account_name": "claimuser",
-            "code": claim_code,
-            "device_id": "claim_device_0001",
-            "platform": "android",
-        }
-        claim_activation = activate(
-            db_path, master, cfg, claim_request, timestamp=1_101
+        claim_password = "claim-password"
+        claim_request = {"device_id": "claim_device_0001", "platform": "android"}
+        claim_account, claim_auth = mounted_account(
+            "claimuser", claim_request["device_id"], "android", 1_101, claim_password
         )
-        claim_auth = claim_activation["connection"]["auth"]
-        claim_upgrade = session_upgrade(
-            db_path,
-            claim_auth,
-            {
-                "device_id": claim_request["device_id"],
-                "platform": "android",
-                "client_version": "0.2.0",
-            },
-            timestamp=1_102,
-        )
-        assert claim_upgrade["migration"] == {
-            "claimed": False,
-            "can_auto_claim": True,
+        claimed = session_login(db_path, {
+            "identity": f"claimuser#{claim_account['tag']}", "password": claim_password,
+            "device_id": claim_request["device_id"], "device_auth": claim_auth,
+            "platform": "android", "client_version": "0.2.0",
+        }, timestamp=1_103)
+        assert claimed["connection"] == {
+            "node_id": "test-node", "server": "node.example.com:17729-17749",
+            "tls": {"sni": "tls.example.com"}, "config_version": 3,
         }
-        assert claim_upgrade["connection"] == {
-            "node_id": "test-node",
-            "server": "node.example.com:17729-17749",
-            "tls": {"sni": "tls.example.com"},
-            "config_version": 3,
-        }
-        assert TOKEN_RE.fullmatch(claim_upgrade["session"]["token"])
-        assert claim_auth not in claim_upgrade["session"]["token"]
-        claim_barrier = threading.Barrier(2)
-        claim_results = []
-        claim_errors = []
-
-        def race_account_claim(password):
-            claim_barrier.wait()
-            try:
-                claim_results.append((
-                    password,
-                    account_claim(
-                        db_path,
-                        claim_upgrade["session"]["token"],
-                        password,
-                        timestamp=1_103,
-                    ),
-                ))
-            except Exception as exc:
-                claim_errors.append(exc)
-
-        claim_threads = [
-            threading.Thread(target=race_account_claim, args=(password,))
-            for password in ("claim-password-a", "claim-password-b")
-        ]
-        for thread in claim_threads:
-            thread.start()
-        for thread in claim_threads:
-            thread.join()
-        assert len(claim_results) == 1
-        assert len(claim_errors) == 1 and isinstance(claim_errors[0], ActivationError)
-        claim_password, claimed = claim_results[0]
-        assert claimed["migration"]["claimed"] is True
-        assert v2_profile(
-            db_path, claimed["session"]["token"], timestamp=1_104
-        )["connection"] == claim_upgrade["connection"]
-        try:
-            session_upgrade(
-                db_path,
-                claim_auth,
-                {
-                    "device_id": claim_request["device_id"],
-                    "platform": "android",
-                    "client_version": "0.2.0",
-                },
-                timestamp=1_104,
-            )
-            raise AssertionError("claimed account accepted credential-only upgrade")
-        except ActivationError:
-            pass
+        assert TOKEN_RE.fullmatch(claimed["session"]["token"])
+        assert claim_auth not in claimed["session"]["token"]
 
         login_auth = secrets.token_urlsafe(32)
         login_request = {
@@ -8730,114 +7935,20 @@ def self_test():
         )
         assert relogged["device"]["id"] == claim_request["device_id"]
 
-        multi_code = code_create(db_path, timestamp=1_200)
-        multi_request = {
-            "account_name": "multiuser",
-            "code": multi_code,
-            "device_id": "multi_device_0001",
-            "platform": "windows",
-        }
-        multi_activation = activate(
-            db_path, master, cfg, multi_request, timestamp=1_201
+        expired_account, expired_auth = mounted_account(
+            "expireduser", "expired_device_01", "android", 1_301, "expired-password"
         )
-        multi_auth = multi_activation["connection"]["auth"]
-        second_multi_auth = secrets.token_urlsafe(32)
-        credential_import(
-            db_path,
-            "multiuser",
-            "multi_device_0002",
-            "android",
-            second_multi_auth,
-            timestamp=1_202,
-        )
-        multi_upgrade = session_upgrade(
-            db_path,
-            multi_auth,
-            {
-                "device_id": multi_request["device_id"],
-                "platform": "windows",
-                "client_version": "0.2.0",
-            },
-            timestamp=1_203,
-        )
-        assert multi_upgrade["migration"]["can_auto_claim"] is False
+        plan_end = 1_301 + 30 * 86400
+        expired_login = session_login(db_path, {
+            "identity": f"expireduser#{expired_account['tag']}", "password": "expired-password",
+            "device_id": "expired_device_01", "device_auth": expired_auth,
+            "platform": "android", "client_version": "0.2.0",
+        }, timestamp=plan_end)
+        assert expired_login["access"] == {"allowed": False, "reason": "plan_inactive"}
+        assert authenticate(db_path, expired_auth, plan_end) is None
+        assert v2_profile(db_path, expired_login["session"]["token"], plan_end + 1)["access"]["reason"] == "plan_inactive"
         try:
-            account_claim(
-                db_path,
-                multi_upgrade["session"]["token"],
-                "multi-password",
-                timestamp=1_204,
-            )
-            raise AssertionError("multi-device account auto-claimed")
-        except ActivationError:
-            pass
-        with closing(db_connect(db_path)) as db:
-            multi_account = db.execute(
-                "SELECT id, tag FROM accounts WHERE name = 'multiuser'"
-            ).fetchone()
-        migration_code = migration_code_create(
-            db_path, multi_account["id"], timestamp=1_205
-        )
-        migrated_auth = secrets.token_urlsafe(32)
-        migration_request = {
-            "identity": f"multiuser#{multi_account['tag']}",
-            "migration_code": migration_code,
-            "password": "multi-password",
-            "device_id": "multi_device_0003",
-            "device_auth": migrated_auth,
-            "platform": "android",
-            "client_version": "0.2.0",
-        }
-        migrated = migration_claim(db_path, migration_request, timestamp=1_206)
-        for expected_device, auth in (
-            (multi_request["device_id"], multi_auth),
-            ("multi_device_0002", second_multi_auth),
-            ("multi_device_0003", migrated_auth),
-        ):
-            assert authenticate(db_path, auth, 1_207) == expected_device
-        try:
-            migration_claim(db_path, migration_request, timestamp=1_207)
-            raise AssertionError("migration code was reused")
-        except ActivationError:
-            pass
-
-        expired_code = code_create(db_path, timestamp=1_300)
-        expired_request = {
-            "account_name": "expireduser",
-            "code": expired_code,
-            "device_id": "expired_device_01",
-            "platform": "android",
-        }
-        expired_activation = activate(
-            db_path, master, cfg, expired_request, timestamp=1_301
-        )
-        with closing(db_connect(db_path)) as db:
-            db.execute(
-                "UPDATE accounts SET expires_at = 1302 WHERE name = 'expireduser'"
-            )
-        expired_upgrade = session_upgrade(
-            db_path,
-            expired_activation["connection"]["auth"],
-            {
-                "device_id": expired_request["device_id"],
-                "platform": "android",
-                "client_version": "0.2.0",
-            },
-            timestamp=1_303,
-        )
-        assert expired_upgrade["access"] == {"allowed": False, "reason": "expired"}
-        assert authenticate(
-            db_path, expired_activation["connection"]["auth"], 1_303
-        ) is None
-        assert v2_profile(
-            db_path, expired_upgrade["session"]["token"], timestamp=1_304
-        )["access"]["reason"] == "expired"
-        try:
-            v2_profile(
-                db_path,
-                expired_upgrade["session"]["token"],
-                timestamp=1_303 + ACCOUNT_SESSION_SECONDS,
-            )
+            v2_profile(db_path, expired_login["session"]["token"], plan_end + ACCOUNT_SESSION_SECONDS)
             raise AssertionError("expired API session remained valid")
         except ActivationError:
             pass
@@ -8853,60 +7964,11 @@ def self_test():
             "hysteria2://a%3Ab%20%2F%3F@192.0.2.1:17744/"
             "?sni=tls.example#Sam%20Hysteria%20%C2%B7%20%E5%8F%B0%E6%B9%BE"
         )
-        try:
-            activate(db_path, master, {**cfg}, {**request, "device_id": "other_device_1234"}, 1_004)
-            raise AssertionError("used code accepted for another device")
-        except ActivationError:
-            pass
-        expired = code_create(db_path, ttl_hours=1, timestamp=2_000)
-        try:
-            activate(db_path, master, cfg, {**request, "code": expired, "device_id": "expired_device_1"}, 5_600)
-            raise AssertionError("expired code accepted")
-        except ActivationError:
-            pass
-        custom_code = "hy2_123456789012"
-        assert code_create(db_path, code=custom_code, timestamp=3_000) == custom_code
-        for invalid_code in (123, "too-short", "hy2_invalid code"):
-            try:
-                code_create(db_path, code=invalid_code, timestamp=3_000)
-                raise AssertionError("invalid custom code accepted")
-            except ValueError:
-                pass
-        try:
-            code_create(db_path, code=custom_code, timestamp=3_000)
-            raise AssertionError("duplicate custom code accepted")
-        except ValueError:
-            pass
-        race_code = code_create(db_path, timestamp=6_000)
-        barrier = threading.Barrier(2)
-        results = []
-
-        def race(device_id):
-            barrier.wait()
-            try:
-                activate(
-                    db_path,
-                    master,
-                    cfg,
-                    {"account_name": "race", "code": race_code,
-                     "device_id": device_id, "platform": "android"},
-                    6_001,
-                )
-                results.append(True)
-            except ActivationError:
-                results.append(False)
-            except Exception as exc:
-                results.append(exc)
-
-        threads = [
-            threading.Thread(target=race, args=("race_device_0001",)),
-            threading.Thread(target=race, args=("race_device_0002",)),
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert len(results) == 2 and results.count(True) == 1 and results.count(False) == 1
+        # The live-clock stats loop and future timestamp fixtures use distinct plans.
+        account_topup(db_path, alice_id, DEFAULT_QUOTA_BYTES, timestamp=now_ts(),
+                      actor="self-test")
+        account_topup(db_path, alice_id, DEFAULT_QUOTA_BYTES, timestamp=1_800_000_000,
+                      actor="self-test")
         with closing(db_connect(db_path)) as db:
             db.execute(
                 "INSERT INTO usage_hourly (device_id, hour, tx) VALUES (?, 0, 1)",
@@ -8962,7 +8024,7 @@ def self_test():
         next_month = month_bounds(1_800_000_003)[1]
         assert profile(db_path, credential, next_month)["subscription"][
             "quota_bytes"
-        ] == DEFAULT_QUOTA_BYTES
+        ] == DEFAULT_QUOTA_BYTES + 3 * 1024 ** 3
         try:
             account_topup(db_path, alice_id, 1, timestamp=1_800_000_003)
             raise AssertionError("sub-gigabyte top-up accepted")
@@ -8978,7 +8040,7 @@ def self_test():
         ) == []
         with closing(db_connect(db_path)) as db:
             db.execute(
-                "UPDATE accounts SET bonus_bytes = 0 WHERE id = ?", (alice_id,)
+                "UPDATE account_plans SET charged_decibytes = quota_bytes * 10 WHERE account_id = ? AND starts_at = 1800000000", (alice_id,)
             )
         assert authenticate(db_path, credential, 1_800_000_006) is None
         assert record_stats(
@@ -9001,11 +8063,6 @@ def self_test():
                 (DEFAULT_QUOTA_BYTES, 1_800_000_010, alice_id),
             )
         assert_denied(1_800_000_010)
-        try:
-            activate(db_path, master, cfg, request, 1_800_000_010)
-            raise AssertionError("expired activation retry accepted")
-        except ActivationError:
-            pass
         assert record_stats(
             db_path, {}, {request["device_id"]: 1}, timestamp=1_800_000_010
         ) == [request["device_id"]]
@@ -9092,6 +8149,9 @@ def self_test():
             )
             assert "domain_observations_bucket_start" in plan
         account_add(db_path, "bob", timestamp=domain_time)
+        with closing(db_connect(db_path)) as db:
+            bob_plan_account = db.execute("SELECT id FROM accounts WHERE name = 'bob'").fetchone()[0]
+        account_topup(db_path, bob_plan_account, DEFAULT_QUOTA_BYTES, timestamp=now_ts(), actor="self-test")
         credential_import(
             db_path,
             "bob",
@@ -9188,7 +8248,6 @@ def self_test():
                 "SELECT 1 FROM domain_observations WHERE hostname = 'missing-secret-stale.example'"
             ).fetchone()
 
-        api_code = code_create(db_path)
         stats_secret_path = os.path.join(tmp, "stats-secret")
         with open(stats_secret_path, "w", encoding="utf-8") as secret_file:
             secret_file.write("self-test-secret")
@@ -10315,8 +9374,8 @@ def self_test():
         account_text = account_page.decode("utf-8")
         assert status == 200 and "域名观测" in account_text
         assert "current-connections" in account_text and "5000" in account_text
-        assert "最近 48 小时流量审计" in account_text and "迁移与登录" in account_text
-        assert "清理旧账号登录" in account_text
+        assert "最近 48 小时流量审计" in account_text and "挂载 / 追加额度" in account_text
+        assert "清理旧账号登录" not in account_text
         assert "account-title" in account_text and "永久删除账号" not in account_text
         status, headers, _ = public_request(
             "GET", f"/admin/account/{bob_id}/connections"
@@ -10436,91 +9495,29 @@ def self_test():
             assert not db.execute(
                 "SELECT 1 FROM accounts WHERE id = ?", (web_delete_id,)
             ).fetchone()
-        status, headers, _ = public_request(
-            "POST",
-            f"/admin/account/{bob_id}/quota",
-            urllib.parse.urlencode({"csrf": csrf, "quota_gb": "3"}),
-            action_headers,
-        )
-        assert status == 303 and headers["Location"] == f"/admin/account/{bob_id}"
-        status, headers, _ = public_request(
-            "POST",
-            f"/admin/account/{bob_id}/topup",
-            urllib.parse.urlencode({"csrf": csrf, "amount_gb": "2"}),
-            action_headers,
-        )
-        assert status == 303 and headers["Location"] == f"/admin/account/{bob_id}"
-        status, _, _ = public_request(
-            "POST",
-            f"/admin/account/{bob_id}/expiry",
-            urllib.parse.urlencode(
-                {"csrf": csrf, "expires_at": "2030-01-02T03:04"}
-            ),
-            action_headers,
-        )
-        assert status == 303
-        status, _, _ = public_request(
-            "POST",
-            f"/admin/account/{bob_id}/migration-code",
-            urllib.parse.urlencode({"csrf": csrf}),
-            action_headers,
-        )
-        assert status == 303
-        status, _, migration_flash = public_request(
-            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
-        )
-        migration_text = migration_flash.decode("utf-8")
-        migration_token = re.search(
-            r"迁移码（24 小时内使用）：([A-Za-z0-9_-]+)", migration_text
-        ).group(1)
-        assert migration_token not in public_request(
-            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
-        )[2].decode("utf-8")
-        status, _, _ = public_request(
-            "POST",
-            f"/admin/account/{bob_id}/password-reset",
-            urllib.parse.urlencode({"csrf": csrf}),
-            action_headers,
-        )
-        assert status == 303
-        status, _, password_flash = public_request(
-            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
-        )
-        password_text = password_flash.decode("utf-8")
-        reset_account_password = re.search(
-            r"新账号密码（仅显示一次）：([A-Za-z0-9_-]+)", password_text
-        ).group(1)
-        assert reset_account_password not in public_request(
-            "GET", f"/admin/account/{bob_id}", headers={"Cookie": cookie_pair}
-        )[2].decode("utf-8")
-        status, _, _ = public_request(
-            "POST",
-            "/admin/device/domain_device_0002/revoke",
-            urllib.parse.urlencode({"csrf": csrf}),
-            action_headers,
-        )
-        assert status == 303
         with closing(db_connect(db_path)) as db:
-            bob_identity = db.execute(
-                "SELECT name, tag FROM accounts WHERE id = ?", (bob_id,)
-            ).fetchone()
-            assert db.execute(
-                "SELECT quota_bytes FROM accounts WHERE id = ?", (bob_id,)
-            ).fetchone()["quota_bytes"] == 3 * 1024 ** 3
-            assert db.execute(
-                "SELECT bonus_bytes FROM accounts WHERE id = ?", (bob_id,)
-            ).fetchone()["bonus_bytes"] == 2 * 1024 ** 3
-            assert db.execute(
-                "SELECT expires_at FROM accounts WHERE id = ?", (bob_id,)
-            ).fetchone()["expires_at"] == int(
-                datetime.datetime(2030, 1, 2, 3, 4, tzinfo=BEIJING_TZ).timestamp()
-            )
-            assert db.execute(
-                "SELECT enabled FROM devices WHERE id = 'domain_device_0002'"
-            ).fetchone()["enabled"] == 0
-        assert verify_account_password(
-            db_path, bob_identity["name"], bob_identity["tag"], reset_account_password
-        ) is not None
+            before_retired = tuple(db.execute("SELECT quota_bytes, bonus_bytes, expires_at, password_hash FROM accounts WHERE id = ?", (bob_id,)).fetchone())
+            before_grants = db.execute("SELECT COUNT(*) FROM plan_grants WHERE account_id = ?", (bob_id,)).fetchone()[0]
+        for operation in ("quota", "expiry", "migration-code", "password-reset", "cleanup"):
+            assert public_request("POST", f"/admin/account/{bob_id}/{operation}",
+                urllib.parse.urlencode({"csrf": csrf, "quota_gb": "3", "expires_at": "2030-01-02T03:04"}), action_headers)[0] == 303
+        with closing(db_connect(db_path)) as db:
+            assert tuple(db.execute("SELECT quota_bytes, bonus_bytes, expires_at, password_hash FROM accounts WHERE id = ?", (bob_id,)).fetchone()) == before_retired
+            before_plan = dict(db.execute("SELECT * FROM account_plans WHERE account_id = ?", (bob_id,)).fetchone())
+        grant_body = urllib.parse.urlencode({"csrf": csrf, "amount_gb": "2", "request_id": "admin-test-grant-0001"})
+        for _ in range(2):
+            status, headers, _ = public_request("POST", f"/admin/account/{bob_id}/topup", grant_body, action_headers)
+            assert status == 303 and headers["Location"] == f"/admin/account/{bob_id}"
+        with closing(db_connect(db_path)) as db:
+            plan = db.execute("SELECT * FROM account_plans WHERE id = ?", (before_plan["id"],)).fetchone()
+            assert plan["quota_bytes"] == before_plan["quota_bytes"] + 2 * 1024 ** 3
+            assert plan["ends_at"] == before_plan["ends_at"]
+            assert db.execute("SELECT COUNT(*) FROM plan_grants WHERE account_id = ?", (bob_id,)).fetchone()[0] == before_grants + 1
+            assert db.execute("SELECT actor FROM plan_grants WHERE request_id = 'admin-test-grant-0001'").fetchone()[0] == f"{ADMIN_USERNAME}@127.0.0.1"
+        assert public_request("POST", "/admin/device/domain_device_0002/revoke",
+            urllib.parse.urlencode({"csrf": csrf}), action_headers)[0] == 303
+        with closing(db_connect(db_path)) as db:
+            assert db.execute("SELECT enabled FROM devices WHERE id = 'domain_device_0002'").fetchone()[0] == 0
         assert kick_requests == [["domain_device_0002"]]
         status, _, _ = public_request(
             "POST",
@@ -10572,7 +9569,9 @@ def self_test():
         status, _, flash_page = public_request(
             "GET", "/admin/", headers={"Cookie": cookie_pair}
         )
-        assert status == 200 and created_admin_code in flash_page.decode("utf-8")
+        assert status == 200 and created_admin_code not in flash_page.decode("utf-8")
+        with closing(db_connect(db_path)) as db:
+            assert not db.execute("SELECT 1 FROM activation_codes WHERE code_hash = ?", (secret_hash(created_admin_code),)).fetchone()
         status, _, no_flash_page = public_request(
             "GET", "/admin/", headers={"Cookie": cookie_pair}
         )
@@ -10678,21 +9677,9 @@ def self_test():
         )
         assert status == 302 and headers["Location"] == "/admin/login"
 
-        api_request = urllib.request.Request(
-            f"http://127.0.0.1:{public_server.server_port}/v1/activate",
-            data=json.dumps(
-                {
-                    "account_name": "apiuser",
-                    "code": api_code,
-                    "device_id": "http_device_0001",
-                    "platform": "ios",
-                }
-            ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(api_request, timeout=2) as response:
-            api_result = json.load(response)
+        api_account, api_auth = mounted_account("apiuser", "http_device_0001", "ios", now_ts(), "api-password")
+        api_result = profile(db_path, api_auth)
+        api_result["connection"] = {"auth": api_auth}
         profile_request = urllib.request.Request(
             f"http://127.0.0.1:{public_server.server_port}/v1/profile",
             headers={"Authorization": f"Bearer {api_result['connection']['auth']}"},
@@ -10735,41 +9722,19 @@ def self_test():
             pass
         gate_sessions = {}
         for platform in ("android", "windows"):
-            gate_code = code_create(db_path)
+            gate_account, gate_auth = mounted_account(f"gate-{platform}", f"gate_{platform}_device", platform, now_ts(), "gate-password")
             gate_payload = {
-                "account_name": f"gate-{platform}",
-                "code": gate_code,
-                "device_id": f"gate_{platform}_device",
-                "platform": platform,
+                "identity": f"gate-{platform}#{gate_account['tag']}", "password": "gate-password",
+                "device_auth": gate_auth, "device_id": f"gate_{platform}_device",
+                "platform": platform, "client_version": "0.2.2",
             }
-            for client_version in (None, "0.2.2"):
-                candidate = dict(gate_payload)
-                if client_version is not None:
-                    candidate["client_version"] = client_version
-                status, headers, body = api_json(
-                    "POST", "/v1/activate", candidate
-                )
-                assert status == 426 and headers["Cache-Control"] == "no-store"
-                assert body == {
-                    "error": "client_update_required",
-                    "minimum_version": "0.2.3",
-                    "download_url": "/download/",
-                }
+            status, headers, body = api_json("POST", "/api/v2/session/login", gate_payload)
+            assert status == 426 and headers["Cache-Control"] == "no-store"
+            assert body == {"error": "client_update_required", "minimum_version": "0.2.3", "download_url": "/download/"}
             gate_payload["client_version"] = "0.2.3"
-            status, _, activated = api_json("POST", "/v1/activate", gate_payload)
+            status, _, logged_gate = api_json("POST", "/api/v2/session/login", gate_payload)
             assert status == 200
-            upgraded = session_upgrade(
-                db_path,
-                activated["connection"]["auth"],
-                {
-                    "device_id": gate_payload["device_id"],
-                    "platform": platform,
-                    "client_version": "0.2.3",
-                },
-            )
-            gate_sessions[platform] = (
-                gate_payload["device_id"], upgraded["session"]["token"]
-            )
+            gate_sessions[platform] = (gate_payload["device_id"], logged_gate["session"]["token"])
         gate_device, gate_token = gate_sessions["android"]
         windows_gate_device, windows_gate_token = gate_sessions["windows"]
         with closing(db_connect(db_path)) as db:
@@ -10785,8 +9750,8 @@ def self_test():
             assert gate_snapshot[windows_gate_device] == "disabled"
             assert gate_snapshot["http_device_0001"] == "allowed"
         try:
-            account_claim(db_path, gate_token, "gate-password")
-            raise AssertionError("under-minimum account claim was accepted")
+            v2_profile(db_path, gate_token)
+            raise AssertionError("under-minimum account profile was accepted")
         except ClientUpdateRequired:
             pass
         for method, path, payload in (
@@ -10818,132 +9783,31 @@ def self_test():
                 "SELECT client_version FROM devices WHERE id = ?",
                 (windows_gate_device,),
             ).fetchone()[0] == "0.2.3"
-        assert account_claim(
-            db_path, gate_token, "gate-password"
-        )["migration"]["claimed"] is True
+        assert v2_profile(db_path, gate_token)["access"]["allowed"] is True
         minimum_client_version_set(db_path, "android", "off")
         minimum_client_version_set(db_path, "windows", "off")
-        legacy_gate_payload = {
-            "account_name": "gate-legacy",
-            "code": code_create(db_path),
-            "device_id": "gate_legacy_device",
-            "platform": "android",
-        }
-        assert api_json("POST", "/v1/activate", legacy_gate_payload)[0] == 200
         with closing(db_connect(db_path)) as db:
+            before_retirement = tuple(db.execute("SELECT (SELECT COUNT(*) FROM accounts), (SELECT COUNT(*) FROM devices), (SELECT COUNT(*) FROM account_sessions)").fetchone())
+        for path in ("/v1/activate", "/api/v2/session/upgrade", "/api/v2/account/claim", "/api/v2/account/claim/migration"):
+            status, headers, body = api_json("POST", path, {}, api_auth)
+            assert status == 410 and headers["Cache-Control"] == "no-store"
+            assert body["error"] == "retired_account_flow" and body["portal"].startswith("https://")
+        with closing(db_connect(db_path)) as db:
+            assert tuple(db.execute("SELECT (SELECT COUNT(*) FROM accounts), (SELECT COUNT(*) FROM devices), (SELECT COUNT(*) FROM account_sessions)").fetchone()) == before_retirement
             assert minimum_client_version(db, "android") is None
-
-        upgrade_payload = {
-            "device_id": "http_device_0001",
-            "platform": "ios",
-            "client_version": "0.2.0",
-        }
-        status, headers, api_upgrade = api_json(
-            "POST",
-            "/api/v2/session/upgrade",
-            upgrade_payload,
-            api_result["connection"]["auth"],
-        )
-        assert status == 200 and headers["Cache-Control"] == "no-store"
-        assert api_upgrade["migration"]["can_auto_claim"] is False
-        assert "auth" not in api_upgrade["connection"]
-        status, _, api_v2_profile = api_json(
-            "GET", "/api/v2/profile", bearer=api_upgrade["session"]["token"]
-        )
-        assert status == 200
+        api_upgrade = session_login(db_path, {
+            "identity": f"apiuser#{api_account['tag']}", "password": "api-password",
+            "device_id": "http_device_0001", "device_auth": api_auth,
+            "platform": "ios", "client_version": "0.2.0",
+        })
+        status, _, api_v2_profile = api_json("GET", "/api/v2/profile", bearer=api_upgrade["session"]["token"])
+        assert status == 200 and api_v2_profile["account"] == api_upgrade["account"]
         assert api_v2_profile["connection"]["config_version"] == 3
-        assert api_v2_profile["account"] == api_upgrade["account"]
-
-        http_claim_request = {
-            "account_name": "httpclaim",
-            "code": code_create(db_path),
-            "device_id": "http_claim_dev01",
-            "platform": "android",
-        }
-        http_claim_activation = activate(db_path, master, cfg, http_claim_request)
-        status, _, http_claim_upgrade = api_json(
-            "POST",
-            "/api/v2/session/upgrade",
-            {
-                "device_id": http_claim_request["device_id"],
-                "platform": "android",
-                "client_version": "0.2.0",
-            },
-            http_claim_activation["connection"]["auth"],
-        )
-        assert status == 200 and http_claim_upgrade["migration"]["can_auto_claim"]
-        status, _, http_claimed = api_json(
-            "POST",
-            "/api/v2/account/claim",
-            {"password": "http-claim-password"},
-            http_claim_upgrade["session"]["token"],
-        )
-        assert status == 200 and http_claimed["migration"]["claimed"]
-        assert authenticate(
-            db_path, http_claim_activation["connection"]["auth"]
-        ) == http_claim_request["device_id"]
-        with closing(db_connect(db_path)) as db:
-            http_claim_account = db.execute(
-                "SELECT id, tag FROM accounts WHERE name = 'httpclaim'"
-            ).fetchone()
-        claimed_migration_auth = secrets.token_urlsafe(32)
-        status, _, claimed_migrated = api_json(
-            "POST",
-            "/api/v2/account/claim/migration",
-            {
-                "identity": f"httpclaim#{http_claim_account['tag']}",
-                "migration_code": migration_code_create(
-                    db_path, http_claim_account["id"]
-                ),
-                "device_id": "http_claim_dev02",
-                "device_auth": claimed_migration_auth,
-                "platform": "android",
-                "client_version": "0.2.0",
-            },
-        )
-        assert status == 200 and claimed_migrated["migration"]["claimed"]
-        assert authenticate(db_path, claimed_migration_auth) == "http_claim_dev02"
-
-        http_multi_request = {
-            "account_name": "httpmulti",
-            "code": code_create(db_path),
-            "device_id": "http_multi_dev01",
-            "platform": "windows",
-        }
-        http_multi_activation = activate(db_path, master, cfg, http_multi_request)
-        credential_import(
-            db_path,
-            "httpmulti",
-            "http_multi_dev02",
-            "android",
-            secrets.token_urlsafe(32),
-        )
-        with closing(db_connect(db_path)) as db:
-            http_multi_account = db.execute(
-                "SELECT id, tag FROM accounts WHERE name = 'httpmulti'"
-            ).fetchone()
-        http_migration_code = migration_code_create(
-            db_path, http_multi_account["id"]
-        )
-        http_migrated_auth = secrets.token_urlsafe(32)
-        http_migration_payload = {
-            "identity": f"httpmulti#{http_multi_account['tag']}",
-            "migration_code": http_migration_code,
-            "password": "http-multi-password",
-            "device_id": "http_multi_dev03",
-            "device_auth": http_migrated_auth,
-            "platform": "android",
-            "client_version": "0.2.0",
-        }
-        status, _, http_migrated = api_json(
-            "POST", "/api/v2/account/claim/migration", http_migration_payload
-        )
-        assert status == 200 and "auth" not in http_migrated["connection"]
-        assert authenticate(db_path, http_migrated_auth) == "http_multi_dev03"
+        http_multi_account, _ = mounted_account("httpmulti", "http_multi_dev03", "android", now_ts(), "http-multi-password")
         http_login_auth = secrets.token_urlsafe(32)
         http_login_payload = {
-            "identity": http_migration_payload["identity"],
-            "password": http_migration_payload["password"],
+            "identity": f"httpmulti#{http_multi_account['tag']}",
+            "password": "http-multi-password",
             "device_id": "http_multi_dev04",
             "device_auth": http_login_auth,
             "platform": "windows",
@@ -10960,29 +9824,8 @@ def self_test():
         status, _, body = api_json("POST", "/api/v2/session/login", bad_login)
         assert status == 401
         failed_responses.append(body)
-        bad_migration = {
-            **http_migration_payload,
-            "migration_code": secrets.token_urlsafe(18),
-            "device_id": "http_multi_dev05",
-            "device_auth": secrets.token_urlsafe(32),
-        }
-        status, _, body = api_json(
-            "POST", "/api/v2/account/claim/migration", bad_migration
-        )
-        assert status == 401
-        failed_responses.append(body)
-        status, _, body = api_json(
-            "POST",
-            "/api/v2/account/claim",
-            {"password": "another-password"},
-            "invalid-session-token",
-        )
-        assert status == 401
-        failed_responses.append(body)
-        for _ in range(2):
-            status, _, body = api_json(
-                "POST", "/api/v2/session/login", bad_login
-            )
+        for _ in range(4):
+            status, _, body = api_json("POST", "/api/v2/session/login", bad_login)
             assert status == 401
             failed_responses.append(body)
         assert all(
@@ -11014,18 +9857,10 @@ def self_test():
             assert "未加密 DNS" in page and "明文 HTTP" in page
             assert "/ios/" in page and "保存不超过 24 小时" in page
             assert "URL 路径" in page and "不是网页停留时间" in page
-        ios_url = f"http://127.0.0.1:{public_server.server_port}/ios/"
-        with urllib.request.urlopen(ios_url, timeout=2) as response:
-            ios_page = response.read().decode("utf-8")
-            assert response.headers["Cache-Control"] == "no-store"
-            assert "Hiddify" in ios_page and "Shadowrocket" in ios_page
-            assert "香港排在第一位" in ios_page and "刷新原订阅" in ios_page
-            assert "platform:\"ios\"" in ios_page
-            assert api_result["connection"]["auth"] not in ios_page
-        ios_head = urllib.request.Request(ios_url, method="HEAD")
-        with urllib.request.urlopen(ios_head, timeout=2) as response:
-            assert int(response.headers["Content-Length"]) > 0
-            assert response.read() == b""
+        for method in ("GET", "HEAD"):
+            status, headers, body = public_request(method, "/ios/")
+            assert status == 302 and headers["Location"] == "https://download.samutcheck.pro/portal#devices"
+            assert headers["Cache-Control"] == "no-store" and not body
 
         subscription_time = now_ts()
 
@@ -11338,6 +10173,17 @@ def self_test():
                     ),
                 ),
             )
+
+        # Signed event fixtures start with explicitly mounted, already-synchronised plans.
+        with closing(db_connect(central_path)) as db:
+            for account_id in (1, 2):
+                plan_id = db.execute(
+                    "INSERT INTO account_plans(account_id, starts_at, ends_at, quota_bytes) VALUES (?, ?, ?, ?)",
+                    (account_id, central_setup_time - 86400, central_setup_time + 29 * 86400, DEFAULT_QUOTA_BYTES),
+                ).lastrowid
+                db.execute("INSERT INTO plan_grants VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (f"central-fixture-{account_id:04}", account_id, plan_id, DEFAULT_QUOTA_BYTES,
+                     DEFAULT_QUOTA_BYTES, central_setup_time - 86400, "self-test"))
 
         key_dir = os.path.join(tmp, "node-keys")
         os.mkdir(key_dir, 0o700)
@@ -12400,7 +11246,7 @@ def self_test():
             policy_time = now_ts()
             with closing(db_connect(central_path)) as db:
                 db.execute(
-                    "UPDATE accounts SET expires_at = ? WHERE id = 2",
+                    "UPDATE account_plans SET ends_at = ? WHERE account_id = 2",
                     (policy_time - 1800,),
                 )
             delayed_policy = {
@@ -12446,7 +11292,7 @@ def self_test():
             except ValueError:
                 pass
             with closing(db_connect(central_path)) as db:
-                db.execute("UPDATE accounts SET expires_at = NULL WHERE id = 2")
+                db.execute("UPDATE account_plans SET ends_at = ? WHERE account_id = 2", (central_setup_time + 29 * 86400,))
                 db.execute(
                     """INSERT INTO node_usage_rates
                               (node_id, effective_at, multiplier_tenths, created_at)
@@ -12699,10 +11545,10 @@ def self_test():
                 )
             assert v2_profile(
                 central_path, session_token, next_period_start
-            )["subscription"]["used_bytes"] == 0
+            )["subscription"]["used_bytes"] == 495
 
             with closing(db_connect(central_path)) as db:
-                db.execute("UPDATE accounts SET quota_bytes = 280 WHERE id = 2")
+                db.execute("UPDATE account_plans SET quota_bytes = 280 WHERE account_id = 2")
             quota_check = {
                 "sampled_at": multiplier_effective_at + 2,
                 "interval_seconds": 5,
@@ -13026,6 +11872,7 @@ def self_test():
                 "node_id", "display_name", "line_description", "accent_token",
                 "usage_multiplier_tenths", "default", "selectable",
                 "available", "status", "unavailable_reason",
+                "cpu_percent", "cpu_sampled_at",
             } for item in directory["nodes"])
             directory_nodes = {
                 item["node_id"]: item for item in directory["nodes"]
@@ -13041,6 +11888,8 @@ def self_test():
                 "available": True,
                 "status": "degraded",
                 "unavailable_reason": None,
+                "cpu_percent": None,
+                "cpu_sampled_at": None,
             }
             assert directory_nodes["node-b"]["default"] is True
             assert directory_nodes["node-b"]["line_description"] == (
@@ -13804,9 +12653,6 @@ def build_parser():
     add.add_argument("name")
     disable = sub.add_parser("account-disable")
     disable.add_argument("name")
-    code = sub.add_parser("code-create")
-    code.add_argument("--ttl-hours", type=int, default=24, choices=range(1, 169))
-    code.add_argument("--quota-gb", type=int, default=200)
     imported = sub.add_parser("credential-import")
     imported.add_argument("account")
     imported.add_argument("device_id")
@@ -13902,10 +12748,6 @@ def main():
         account_add(cfg["db"], args.name)
     elif args.command == "account-disable":
         account_disable(cfg["db"], args.name)
-    elif args.command == "code-create":
-        if not 1 <= args.quota_gb <= 10240:
-            raise SystemExit("--quota-gb must be between 1 and 10240")
-        print(code_create(cfg["db"], args.ttl_hours, args.quota_gb * 1024 ** 3))
     elif args.command == "credential-import":
         credential = sys.stdin.read().strip()
         credential_import(cfg["db"], args.account, args.device_id, args.platform, credential)

@@ -18,6 +18,10 @@ from email.message import EmailMessage
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS portal_registrations (
+ token_hash BLOB PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
+ expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS portal_emails (
  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
  email TEXT NOT NULL UNIQUE, verified_at INTEGER NOT NULL
@@ -32,8 +36,8 @@ CREATE TABLE IF NOT EXISTS portal_mail_tokens (
  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS portal_subscriptions (
- account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
- device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE
+ account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+ device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS portal_limits (
  key_hash BLOB NOT NULL, created_at INTEGER NOT NULL
@@ -47,7 +51,22 @@ CREATE TABLE IF NOT EXISTS portal_node_guides (
  node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
  why_text TEXT NOT NULL DEFAULT '', specs TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS node_benchmarks (
+ node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+ sampled_at INTEGER NOT NULL, rtt_ms INTEGER, response_ms INTEGER, download_bps INTEGER,
+ source TEXT NOT NULL, PRIMARY KEY(node_id, sampled_at)
+);
 """
+
+
+ASSETS = {
+    '/': ('index.html', 'text/html; charset=utf-8'),
+    '/portal.js': ('portal.js', 'text/javascript; charset=utf-8'),
+    '/Geist-Variable.woff2': ('Geist-Variable.woff2', 'font/woff2'),
+    '/docs/nodes': ('docs.html', 'text/html; charset=utf-8'),
+    '/docs.js': ('docs.js', 'text/javascript; charset=utf-8'),
+    '/docs.css': ('docs.css', 'text/css; charset=utf-8'),
+}
 
 
 class Error(ValueError):
@@ -177,12 +196,52 @@ class Portal:
         with self.db() as db:
             self.audit(db, account_id, purpose + '-email-accepted-by-smtp')
 
+    def register(self, name, email):
+        if not isinstance(name, str) or not self.core.ACCOUNT_RE.fullmatch(name):
+            raise Error('Enter a valid account name.')
+        email = email_address(email)
+        if not self.mail_ready():
+            raise Error('Email service is not configured. Contact support.', 503)
+        self.limit('register-name:' + name, 'mail-to:' + email)
+        token, now = secrets.token_urlsafe(32), int(time.time())
+        digest = self.core.secret_hash(token)
+        with self.db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM accounts WHERE name = ?', (name,)).fetchone() or db.execute('SELECT 1 FROM portal_emails WHERE email = ?', (email,)).fetchone():
+                raise Error('Account name or email is already in use. Sign in or use another.', 409)
+            db.execute('DELETE FROM portal_registrations WHERE expires_at <= ?', (now,))
+            db.execute('INSERT INTO portal_registrations VALUES (?, ?, ?, ?, ?)', (digest, name, email, now + 1800, now))
+        try:
+            self.send_mail(email, token)
+        except Exception:
+            with self.db() as db:
+                db.execute('DELETE FROM portal_registrations WHERE token_hash = ?', (digest,))
+            raise
+
     def finish_mail(self, token, password):
         if not isinstance(token, str) or not self.core.TOKEN_RE.fullmatch(token):
             raise Error('This link is invalid or expired.')
         token_hash, now = self.core.secret_hash(token), int(time.time())
         with self.db() as db:
             record = db.execute('SELECT * FROM portal_mail_tokens WHERE token_hash = ? AND expires_at > ?', (token_hash, now)).fetchone()
+            registration = db.execute('SELECT * FROM portal_registrations WHERE token_hash = ? AND expires_at > ?', (token_hash, now)).fetchone()
+        if registration:
+            salt, digest = self.core.password_record(self.core.validate_new_password(password))
+            with self.db() as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                registration = db.execute('SELECT * FROM portal_registrations WHERE token_hash = ? AND expires_at > ?', (token_hash, int(time.time()))).fetchone()
+                if not registration:
+                    raise Error('This link is invalid or expired.')
+                if db.execute('SELECT 1 FROM accounts WHERE name = ?', (registration['name'],)).fetchone() or db.execute('SELECT 1 FROM portal_emails WHERE email = ?', (registration['email'],)).fetchone():
+                    raise Error('Account name or email is already in use.', 409)
+                tag = self.core.allocate_tag(db)
+                account_id = db.execute('INSERT INTO accounts(name, tag, account_uid, quota_bytes, created_at) VALUES (?, ?, ?, 0, ?)',
+                                        (registration['name'], tag, self.core.new_account_uid(db), now)).lastrowid
+                self.core.store_account_password(db, account_id, salt, digest, now, True)
+                db.execute('INSERT INTO portal_emails VALUES (?, ?, ?)', (account_id, registration['email'], now))
+                db.execute('DELETE FROM portal_registrations WHERE name = ? OR email = ?', (registration['name'], registration['email']))
+                self.audit(db, account_id, 'registration-completed')
+                return registration['name'] + '#' + tag
         if not record:
             raise Error('This link is invalid or expired.')
         salt, digest = self.core.password_record(self.core.validate_new_password(password)) if record['purpose'] != 'email' else (None, None)
@@ -204,6 +263,8 @@ class Portal:
                 self.core.store_account_password(db, row['account_id'], salt, digest, now, row['purpose'] == 'claim')
             invalidate(db, row['account_id'])
             self.audit(db, row['account_id'], row['purpose'] + '-completed')
+            account = db.execute('SELECT name, tag FROM accounts WHERE id = ?', (row['account_id'],)).fetchone()
+            return account['name'] + '#' + account['tag']
 
     def login(self, identity, password):
         row = self.identity(identity)
@@ -230,7 +291,9 @@ class Portal:
     def csrf(self, token):
         return hmac.new(self.key, ('portal-csrf:' + token).encode(), hashlib.sha256).hexdigest()
 
-    def subscription(self, account_id, rotate=False, expected_password=None):
+    def subscription(self, account_id, rotate=False, expected_password=None, device_id=None, name=None):
+        if name is not None and (not isinstance(name, str) or not 1 <= len(name.strip()) <= 64 or not name.isprintable()):
+            raise Error('Device name must contain 1–64 printable characters.')
         with self.db() as db, db:
             db.execute('BEGIN IMMEDIATE')
             account = db.execute('SELECT enabled, password_hash FROM accounts WHERE id = ?', (account_id,)).fetchone()
@@ -238,7 +301,13 @@ class Portal:
                 raise Error('Account is disabled.', 403)
             if expected_password is not None and account['password_hash'] != expected_password:
                 raise Error('Please sign in again.', 401)
-            current = db.execute('SELECT p.device_id, d.enabled FROM portal_subscriptions p JOIN devices d ON d.id = p.device_id WHERE p.account_id = ?', (account_id,)).fetchone()
+            current = None
+            if device_id is not None:
+                current = db.execute('SELECT p.device_id, d.enabled, d.display_name FROM portal_subscriptions p JOIN devices d ON d.id = p.device_id WHERE p.account_id = ? AND p.device_id = ?', (account_id, device_id)).fetchone()
+                if not current:
+                    raise Error('Subscription device not found.', 404)
+            elif name is None:
+                current = db.execute('SELECT p.device_id, d.enabled, d.display_name FROM portal_subscriptions p JOIN devices d ON d.id = p.device_id WHERE p.account_id = ? ORDER BY d.enabled DESC, d.activated_at DESC LIMIT 1', (account_id,)).fetchone()
             if current and not current['enabled'] and not rotate:
                 raise Error('Subscription access was revoked. Contact support.', 403)
             if current and not rotate:
@@ -246,15 +315,53 @@ class Portal:
             else:
                 if current:
                     db.execute('UPDATE devices SET enabled = 0 WHERE id = ?', (current['device_id'],))
+                self.core.require_device_capacity(db, account_id)
                 device_id = 'portal_' + secrets.token_urlsafe(18)
                 credential = self.subscription_credential(device_id)
-                db.execute('INSERT INTO devices(id, account_id, platform, credential_hash, activated_at) VALUES (?, ?, ?, ?, ?)', (device_id, account_id, 'subscription', self.core.secret_hash(credential), int(time.time())))
-                db.execute('INSERT INTO portal_subscriptions VALUES (?, ?) ON CONFLICT(account_id) DO UPDATE SET device_id = excluded.device_id', (account_id, device_id))
+                display_name = name.strip() if name is not None else current['display_name'] if current else 'Subscription device'
+                db.execute('INSERT INTO devices(id, account_id, platform, credential_hash, activated_at, display_name) VALUES (?, ?, ?, ?, ?, ?)', (device_id, account_id, 'subscription', self.core.secret_hash(credential), int(time.time()), display_name))
+                db.execute('INSERT INTO portal_subscriptions(account_id, device_id) VALUES (?, ?)', (account_id, device_id))
+                self.core.next_auth_revision(db)
                 self.audit(db, account_id, 'subscription-rotated' if current else 'subscription-created')
         return 'https://' + self.cfg['api_host'] + '/v1/sub/' + self.subscription_credential(device_id)
 
     def subscription_credential(self, device_id):
         return base64.urlsafe_b64encode(hmac.new(self.key, ('portal-sub:' + device_id).encode(), hashlib.sha256).digest()).rstrip(b'=').decode()
+
+    def device_action(self, account_id, device_id, action, name=None, expected_password=None):
+        if action not in ('revoke', 'rename'):
+            raise Error('Invalid device action.')
+        if action == 'rename' and (not isinstance(name, str) or not 1 <= len(name.strip()) <= 64 or not name.isprintable()):
+            raise Error('Device name must contain 1–64 printable characters.')
+        with self.db() as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT enabled, password_hash FROM accounts WHERE id = ?', (account_id,)).fetchone()
+            if not current or not current['enabled'] or (expected_password is not None and current['password_hash'] != expected_password):
+                raise Error('Please sign in again.', 401)
+            if not db.execute('SELECT 1 FROM devices WHERE id = ? AND account_id = ?', (device_id, account_id)).fetchone():
+                raise Error('Device not found.', 404)
+            if action == 'rename':
+                db.execute('UPDATE devices SET display_name = ? WHERE id = ?', (name.strip(), device_id))
+            else:
+                db.execute('UPDATE devices SET enabled = 0 WHERE id = ?', (device_id,))
+                db.execute('DELETE FROM account_sessions WHERE device_id = ?', (device_id,))
+                self.core.next_auth_revision(db)
+            self.audit(db, account_id, 'device-' + action + ':' + device_id)
+
+    def documentation(self):
+        timestamp = int(time.time())
+        nodes = []
+        with self.db() as db:
+            maintenance = self.core.maintenance_enabled(db)
+            for row in db.execute('SELECT n.*, g.why_text, g.specs FROM nodes n LEFT JOIN portal_node_guides g ON g.node_id = n.id WHERE n.enabled = 1 ORDER BY n.selectable DESC, n.priority, n.display_name'):
+                rate = self.core.node_usage_rate(db, row['id'], timestamp)
+                multiplier = 10 if rate is None else rate['multiplier_tenths']
+                nodes.append({key: row[key] for key in ('id', 'display_name', 'line_description')} | {
+                    'available': self.core.node_availability(row, timestamp, maintenance)['available'],
+                    'usage_multiplier_tenths': multiplier, 'why': row['why_text'] or '', 'specs': row['specs'] or '',
+                    'measurements': [dict(item) for item in db.execute('SELECT sampled_at, rtt_ms, response_ms, download_bps, source FROM node_benchmarks WHERE node_id = ? AND sampled_at >= ? ORDER BY sampled_at DESC LIMIT 96', (row['id'], timestamp - 86400))],
+                })
+        return {'generated_at': timestamp, 'nodes': nodes}
 
     def profile(self, account, token):
         with self.db() as db:
@@ -263,6 +370,7 @@ class Portal:
                     'subscription': {'used_bytes': charged // 10, 'quota_bytes': quota, 'period_start': start, 'period_end': end, 'status': reason or 'active'}}
             bound = db.execute('SELECT email FROM portal_emails WHERE account_id = ?', (account['id'],)).fetchone()
             guides = {row['node_id']: dict(row) for row in db.execute('SELECT * FROM portal_node_guides')}
+            data['devices'] = [dict(row) for row in db.execute('SELECT d.id, d.display_name, d.platform, d.enabled, d.activated_at, d.last_seen_at, d.last_profile_at, p.device_id IS NOT NULL AS subscription FROM devices d LEFT JOIN portal_subscriptions p ON p.device_id = d.id WHERE d.account_id = ? ORDER BY d.enabled DESC, d.activated_at DESC', (account['id'],))]
         routes = self.core.admin_overview(self.cfg['db'])['nodes']
         data.update(email=bound['email'] if bound else None, csrf=self.csrf(token), support=self.support,
                     nodes=[{key: row[key] for key in ('id', 'display_name', 'line_description', 'available')} | {'usage_multiplier_tenths': row['current_rate']['multiplier_tenths'] if 'current_rate' in row else row['usage_multiplier_tenths'], 'why': guides.get(row['id'], {}).get('why_text', ''), 'specs': guides.get(row['id'], {}).get('specs', '')} for row in routes])
@@ -296,39 +404,31 @@ class Portal:
                 self.audit(db, None, 'admin-node-guide:' + form['node_id'])
             return '节点介绍已更新。'
         if action == 'create':
-            name, quota = form.get('name', ''), int(form.get('quota_gb', '0'))
-            if not self.core.ACCOUNT_RE.fullmatch(name) or not 1 <= quota <= 10240:
-                raise Error('账号名称或额度无效。')
+            name = form.get('name', '')
+            if not self.core.ACCOUNT_RE.fullmatch(name):
+                raise Error('账号名称无效。')
+            if form.get('transfer') == 'yes':
+                raise Error('旧余额不承接。新账号从 -/- GB 开始。')
             replacement = int(form.get('replace_id') or '0')
             with self.db() as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT 1 FROM accounts WHERE name = ?', (name,)).fetchone():
                     raise Error('请使用新的账号名称。')
                 tag = self.core.allocate_tag(db)
-                transfer = 0
                 if replacement:
                     old = db.execute('SELECT * FROM accounts WHERE id = ? AND enabled = 1', (replacement,)).fetchone()
                     if not old:
                         raise Error('原账号不存在或已停用。')
-                    if form.get('transfer') == 'yes':
-                        _, _, _, _, _, charged, _, total, _ = self.core.account_billing_state(db, replacement, now)
-                        transfer = max(0, (total * 10 - charged) // 10)
                     self.disable(db, replacement)
                 columns = ['name', 'tag', 'quota_bytes', 'created_at', 'expires_at']
-                values = [name, tag, quota * 1024**3, now, now + 30*86400]
+                values = [name, tag, 0, now, None]
                 if hasattr(self.core, 'new_account_uid'):
                     columns.append('account_uid')
                     values.append(self.core.new_account_uid(db))
                 cursor = db.execute('INSERT INTO accounts(' + ','.join(columns) + ') VALUES (' + ','.join('?' for _ in values) + ')', values)
                 account_id = cursor.lastrowid
-                if replacement and form.get('transfer') == 'yes':
-                    # Carry the old balance, not a fresh full allowance plus that balance.
-                    period, _ = self.core.month_bounds(now)
-                    base = quota * 1024**3
-                    db.execute('UPDATE accounts SET bonus_period_start = ?, bonus_bytes = ? WHERE id = ?', (period, max(0, transfer - base), account_id))
-                    db.execute('INSERT INTO usage_monthly(account_id, period_start, tx, rx, charged_decibytes) VALUES (?, ?, 0, 0, ?)', (account_id, period, max(0, base - transfer)*10))
                 self.audit(db, account_id, 'admin-account-created' + (':replaces:' + str(replacement) if replacement else ''))
-            return '账号已创建：' + name + '#' + tag + '。用户可在 Portal 绑定邮箱设置密码。'
+            return '账号已创建：' + name + '#' + tag + '。无基础额度；挂载后激活 30 天套餐。用户可在 Portal 绑定邮箱设置密码。'
         account_id = int(form.get('account_id', '0'))
         with self.db() as db:
             bound = db.execute('SELECT email FROM portal_emails WHERE account_id = ?', (account_id,)).fetchone()
@@ -352,6 +452,8 @@ class Portal:
             with self.db() as db, db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute("UPDATE devices SET enabled = 0 WHERE account_id = ? AND (platform NOT IN ('windows','macos','android') OR id IN (SELECT device_id FROM portal_subscriptions WHERE account_id = ?))", (account_id, account_id))
+                db.execute('DELETE FROM account_sessions WHERE account_id = ? AND device_id IN (SELECT id FROM devices WHERE enabled = 0)', (account_id,))
+                self.core.next_auth_revision(db)
                 self.audit(db, account_id, 'admin-subscriptions-revoked')
             return '订阅凭据已撤销。'
         raise Error('未知操作。')
@@ -367,7 +469,7 @@ class Portal:
                 rows = db.execute('SELECT a.id, a.name, a.tag, a.enabled, a.password_set_at, e.email FROM accounts a LEFT JOIN portal_emails e ON e.account_id = a.id ORDER BY a.id DESC').fetchall()
                 nodes = db.execute('SELECT n.id, n.display_name, g.why_text, g.specs FROM nodes n LEFT JOIN portal_node_guides g ON g.node_id = n.id ORDER BY n.priority').fetchall()
             content = '<section><h2>邮件与 Support</h2><p>发信：' + ('已配置（投递结果以服务商为准）' if self.mail_ready() else '未配置 SMTP') + ' · Support：' + esc(self.support) + '</p><p>收信转发在邮件服务商配置；后台不读取你的邮箱。</p></section>'
-            content += '<section><h2>创建账号 / 替换旧账号</h2>' + form('create', '创建账号', '<label>新账号名<input name="name" required maxlength="32"></label><label>月额度 GB<input name="quota_gb" type="number" min="1" max="10240" value="250" required></label><label>替换旧账号 ID（留空为新增）<input name="replace_id" type="number" min="1"></label><label><input name="transfer" type="checkbox" value="yes">替换时保留原账号本月剩余额度</label>', True) + '</section>'
+            content += '<section><h2>创建账号 / 替换旧账号</h2>' + form('create', '创建账号', '<label>新账号名<input name="name" required maxlength="32"></label><label>替换旧账号 ID（留空为新增）<input name="replace_id" type="number" min="1"></label>', True) + '</section>'
             content += '<section><h2>账号邮箱</h2><table><thead><tr><th>账号 / ID</th><th>邮箱</th><th>状态</th></tr></thead><tbody>'
             for row in rows:
                 content += '<tr><td><a href="/admin/account/' + str(row['id']) + '">' + esc(row['name'] + '#' + row['tag']) + '</a> / ' + str(row['id']) + '</td><td>' + esc(row['email'] or '未验证') + '</td><td>' + ('已停用' if not row['enabled'] else '已设置密码' if row['password_set_at'] else '待认领') + '</td></tr>'
@@ -401,7 +503,7 @@ class Portal:
 
     def handle(self, handler):
         target = urllib.parse.urlsplit(handler.path)
-        if target.path not in ('/', '/portal.js', '/Geist-Variable.woff2') and not target.path.startswith('/portal-api/'):
+        if target.path not in ASSETS and not target.path.startswith('/portal-api/'):
             self.respond(handler, 404, {'error': 'Not found.'})
             return
         try:
@@ -410,10 +512,9 @@ class Portal:
             if not target.path.startswith('/portal-api/'):
                 if handler.command not in ('GET', 'HEAD'):
                     raise Error('Method not allowed.', 405)
-                filename = 'index.html' if target.path == '/' else target.path[1:]
+                filename, kind = ASSETS[target.path]
                 with open(os.path.join(self.assets, filename), 'rb') as source:
                     body = source.read()
-                kind = {'index.html': 'text/html; charset=utf-8', 'portal.js': 'text/javascript; charset=utf-8', 'Geist-Variable.woff2': 'font/woff2'}[filename]
                 handler.send_response(200)
                 for key, value in [('Content-Type', kind), ('Content-Length', str(len(body))), ('Cache-Control', 'no-store'), ('Referrer-Policy', 'no-referrer'), ('X-Content-Type-Options', 'nosniff'), ('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]:
                     handler.send_header(key, value)
@@ -422,6 +523,9 @@ class Portal:
                     handler.wfile.write(body)
                 return
             cookies = http.cookies.SimpleCookie()
+            if handler.command == 'GET' and target.path == '/portal-api/documentation':
+                self.respond(handler, 200, self.documentation())
+                return
             cookies.load(handler.headers.get('Cookie', ''))
             token = cookies['__Host-sam_portal'].value if '__Host-sam_portal' in cookies else ''
             if handler.command == 'GET' and target.path == '/portal-api/profile':
@@ -435,16 +539,21 @@ class Portal:
                 raise Error('Invalid request framing.')
             data = handler.read_json()
             action = target.path.removeprefix('/portal-api/')
-            fields = {'identify': {'identity'}, 'login': {'identity', 'password'}, 'claim': {'identity','email'},
+            fields = {'register': {'name', 'email'}, 'identify': {'identity'}, 'login': {'identity', 'password'}, 'claim': {'identity','email'},
                       'reset': {'identity'}, 'verify': {'token','password'}, 'verify-info': {'token'},
-                      'logout': set(), 'email': {'email','password'}, 'subscription': set(), 'subscription/rotate': {'password'}}
+                      'logout': set(), 'email': {'email','password'}, 'subscription': set(), 'subscription/rotate': {'password'},
+                      'devices/create': {'name'}, 'devices/show': {'device_id'}, 'devices/rotate': {'device_id','password'},
+                      'devices/revoke': {'device_id'}, 'devices/rename': {'device_id','name'}}
             if action not in fields or set(data) != fields[action]:
                 raise Error('Invalid request.')
-            if action in ('identify', 'login', 'claim', 'reset', 'verify', 'verify-info'):
+            if action in ('register', 'identify', 'login', 'claim', 'reset', 'verify', 'verify-info'):
                 self.limit('ip:' + handler.source_address(), maximum=30)
                 if action in ('identify', 'login', 'claim', 'reset'):
                     self.limit('identity:' + str(data.get('identity', '')).strip().replace(' #', '#'), maximum=15)
-                if action == 'identify':
+                if action == 'register':
+                    self.register(data['name'], data['email'])
+                    self.respond(handler, 200, {'ok': True, 'message': 'Check your email to set your password and finish creating your account.'})
+                elif action == 'identify':
                     row = self.identity(data.get('identity'))
                     self.respond(handler, 200, {'step': 'email' if row and row['password_hash'] is None else 'password'})
                 elif action == 'login':
@@ -456,12 +565,14 @@ class Portal:
                         raise Error('This link is invalid or expired.')
                     with self.db() as db:
                         record = db.execute('SELECT purpose FROM portal_mail_tokens WHERE token_hash = ? AND expires_at > ?', (self.core.secret_hash(candidate), int(time.time()))).fetchone()
+                        if not record:
+                            record = db.execute("SELECT 'register' AS purpose FROM portal_registrations WHERE token_hash = ? AND expires_at > ?", (self.core.secret_hash(candidate), int(time.time()))).fetchone()
                     if not record:
                         raise Error('This link is invalid or expired.')
                     self.respond(handler, 200, {'needs_password': record['purpose'] != 'email'})
                 elif action == 'verify':
-                    self.finish_mail(data.get('token'), data.get('password'))
-                    self.respond(handler, 200, {'ok': True}, '')
+                    identity = self.finish_mail(data.get('token'), data.get('password'))
+                    self.respond(handler, 200, {'ok': True, 'identity': identity}, '')
                 else:
                     if not self.mail_ready():
                         raise Error('Email service is not configured. Contact support.', 503)
@@ -484,7 +595,7 @@ class Portal:
                 with self.db() as db:
                     db.execute('DELETE FROM portal_sessions WHERE token_hash = ?', (self.core.secret_hash(token),))
                 self.respond(handler, 200, {'ok': True}, '')
-            elif action in ('email', 'subscription/rotate'):
+            elif action in ('email', 'subscription/rotate', 'devices/rotate'):
                 self.limit('sensitive:' + str(account['id']), maximum=15)
                 verified = self.core.account_password_credentials(self.cfg['db'], account['name'], account['tag'], data.get('password'))
                 if not verified or verified[1] != account['password_hash']:
@@ -493,9 +604,17 @@ class Portal:
                     self.request_mail(account['id'], data.get('email'), 'email', verified[1])
                     self.respond(handler, 200, {'ok': True})
                 else:
-                    self.respond(handler, 200, {'url': self.subscription(account['id'], True, verified[1])})
+                    self.respond(handler, 200, {'url': self.subscription(account['id'], True, verified[1], device_id=data.get('device_id'))})
+            elif action == 'devices/create':
+                self.limit('device-create:' + str(account['id']), maximum=32)
+                self.respond(handler, 200, {'url': self.subscription(account['id'], expected_password=account['password_hash'], name=data['name'])})
+            elif action == 'devices/show':
+                self.respond(handler, 200, {'url': self.subscription(account['id'], expected_password=account['password_hash'], device_id=data['device_id'])})
+            elif action in ('devices/revoke', 'devices/rename'):
+                self.device_action(account['id'], data['device_id'], action.split('/')[1], data.get('name'), account['password_hash'])
+                self.respond(handler, 200, {'ok': True})
             elif action == 'subscription':
-                self.respond(handler, 200, {'url': self.subscription(account['id'])})
+                self.respond(handler, 200, {'url': self.subscription(account['id'], expected_password=account['password_hash'])})
             else:
                 raise Error('Not found.', 404)
         except Error as error:

@@ -315,8 +315,8 @@ internal fun accessError(access: AccessInfo): String? {
     if (access.allowed) return null
     return when (access.reason) {
         "login_required" -> "请重新登录账号；未设置密码请前往 United Portal"
-        "expired" -> "账号已到期"
-        "quota_exhausted" -> "本月流量已用完"
+        "expired", "plan_inactive" -> "未挂载有效套餐，请前往 United Portal"
+        "quota_exhausted" -> "当前套餐流量已用完"
         "disabled" -> "账号已停用"
         else -> "账号暂时不可用"
     }
@@ -325,7 +325,7 @@ internal fun accessError(access: AccessInfo): String? {
 internal fun sessionAccessError(session: ClientSession): String? =
     accessError(session.access) ?: if (
         session.subscription.usedBytes >= session.subscription.quotaBytes
-    ) "本月流量已用完" else if (accountLoginRequired(session)) "请使用账号密码登录；未设置密码请前往 United Portal" else null
+    ) "当前套餐流量已用完" else if (accountLoginRequired(session)) "请使用账号密码登录；未设置密码请前往 United Portal" else null
 
 internal fun accountAccessNotice(session: ClientSession?, updateRequired: Boolean): String? = when {
     updateRequired -> UPDATE_REQUIRED_MESSAGE
@@ -596,27 +596,6 @@ internal class SessionStore(context: Context) {
 internal object ControlApi {
     private const val BASE_URL = "https://samutcheck.pro"
 
-    suspend fun register(
-        code: String,
-        accountName: String,
-        tag: String,
-        password: String,
-        device: PendingDevice,
-    ): ClientSession =
-        withContext(Dispatchers.IO) {
-            val body = JSONObject()
-                .put("code", code)
-                .put("account_name", accountName)
-                .put("tag", tag)
-                .put("password", password)
-                .put("device_id", device.id)
-                .put("device_auth", device.auth)
-                .put("platform", "android")
-                .put("client_version", BuildConfig.VERSION_NAME)
-            val response = request(BASE_URL, "POST", "/v1/activate", body = body)
-            ClientSession.fromV2(response, device.auth)
-        }
-
     suspend fun profile(session: ClientSession): ClientSession = withContext(Dispatchers.IO) {
         val token = requireAccountToken(session)
         session.withV2Profile(
@@ -697,6 +676,7 @@ internal object ControlApi {
     private fun deviceBody(deviceId: String, deviceAuth: String? = null) = JSONObject()
         .put("device_id", deviceId)
         .put("platform", "android")
+        .put("device_name", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".filterNot { it.isISOControl() }.trim().take(64).ifBlank { "Android device" })
         .put("client_version", BuildConfig.VERSION_NAME)
         .apply { deviceAuth?.let { put("device_auth", it) } }
 

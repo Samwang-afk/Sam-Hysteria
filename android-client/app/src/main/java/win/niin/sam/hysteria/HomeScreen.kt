@@ -320,24 +320,7 @@ fun SamHysteriaApp() {
                         },
                     )
                 } else {
-                    RegistrationScreen(
-                        onShowLogin = { showAccountEntry = true },
-                    ) { code, accountName, tag, password, onResult ->
-                        scope.launch {
-                            try {
-                                val device = withContext(Dispatchers.IO) { store.pendingDevice() }
-                                val activated = ControlApi.register(
-                                    code, accountName, tag, password, device,
-                                )
-                                val committed = withContext(Dispatchers.IO) { store.save(activated, device.id) }
-                                session = committed
-                                onResult(null)
-                            } catch (error: Exception) {
-                                if (error is kotlinx.coroutines.CancellationException) throw error
-                                onResult(error.message ?: "激活失败，请重试")
-                            }
-                        }
-                    }
+                    RegistrationScreen(onShowLogin = { showAccountEntry = true })
                 }
             } else {
                 HomeScreen(
@@ -480,111 +463,13 @@ fun SamHysteriaApp() {
 }
 
 @Composable
-private fun RegistrationScreen(
-    onShowLogin: () -> Unit,
-    onRegister: (String, String, String, String, (String?) -> Unit) -> Unit,
-) {
-    var code by remember { mutableStateOf("") }
-    var account by remember { mutableStateOf("") }
-    var tag by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    fun submit() {
-        if (loading) return
-        if (!Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$").matches(account) ||
-            !Regex("^[A-Za-z0-9_-]{16,128}$").matches(code) ||
-            !Regex("^[A-Za-z0-9]{4}$").matches(tag) ||
-            password.length !in 8..128
-        ) {
-            error = "请检查激活码、账号、tag 和密码"
-            return
-        }
-        loading = true
-        error = null
-        onRegister(code, account, tag, password) { message ->
-            loading = false
-            error = message
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
-            .navigationBarsPadding().imePadding().padding(horizontal = 28.dp, vertical = 24.dp),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Image(
-            painter = painterResource(R.drawable.avatar),
-            contentDescription = "Sam",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(72.dp).clip(CircleShape).border(8.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
-        )
-        Spacer(Modifier.height(24.dp))
-        Text("创建 Sam's Hysteria2 账号", color = MaterialTheme.colorScheme.onSurface, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(8.dp))
-        Text("激活码仅在注册时使用，之后使用完整账号和密码登录。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp, lineHeight = 22.sp)
-        Spacer(Modifier.height(28.dp))
-        OutlinedTextField(
-            value = code,
-            onValueChange = { code = it.trim() },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("激活码") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        )
-        Spacer(Modifier.height(14.dp))
-        OutlinedTextField(
-            value = account,
-            onValueChange = { account = it.trim() },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("账号名") },
-            supportingText = { Text("1–32 位英文字母、数字、点、下划线或连字符") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        )
-        Spacer(Modifier.height(14.dp))
-        OutlinedTextField(
-            value = tag,
-            onValueChange = { tag = it.trim().take(4) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("自选 tag") },
-            supportingText = { Text("4 位英文字母或数字；完整账号为 name#tag") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        )
-        Spacer(Modifier.height(14.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("密码（至少 8 位）") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { submit() }),
-        )
-        if (error != null) {
-            Spacer(Modifier.height(8.dp))
-            Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
-        }
-        Spacer(Modifier.height(20.dp))
-        Button(
-            onClick = { submit() },
-            enabled = !loading,
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-        ) {
-            if (loading) {
-                CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-            } else {
-                Text("创建账号", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-        TextButton(onClick = onShowLogin, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-            Text("已有账号？登录")
-        }
+private fun RegistrationScreen(onShowLogin: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+        Text("创建账号", style = MaterialTheme.typography.headlineMedium)
+        Text("在 United Portal 验证邮箱并设置密码。账号创建后无基础额度，首次挂载额度时开始 30 天套餐。",
+            modifier = Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        PortalLink("前往 United Portal 注册 ↗", register = true)
+        TextButton(onClick = onShowLogin) { Text("已有账号，返回登录") }
     }
 }
 
@@ -1013,12 +898,12 @@ private fun TrafficCard(session: ClientSession) {
     Surface(color = MaterialTheme.colorScheme.surface, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp)) {
             Text("剩余流量", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(formatBytes((quota - used).coerceAtLeast(0L)), style = MaterialTheme.typography.headlineLarge,
+            Text(if (quota > 0) formatBytes((quota - used).coerceAtLeast(0L)) else "-/- GB", style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.padding(vertical = 8.dp))
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp),
                 color = if (target >= 0.9f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHigh)
-            Text("已用 ${formatBytes(used)} / ${formatBytes(quota)}",
+            Text(if (quota > 0) "已用 ${formatBytes(used)} / ${formatBytes(quota)}" else "未挂载套餐",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 10.dp))
             HorizontalDivider(Modifier.padding(vertical = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -1042,11 +927,11 @@ private fun SettingsCard() {
 }
 
 @Composable
-private fun PortalLink(label: String) {
+private fun PortalLink(label: String, register: Boolean = false) {
     val uriHandler = LocalUriHandler.current
     var error by remember { mutableStateOf(false) }
     Column {
-        TextButton(onClick = { error = runCatching { uriHandler.openUri(PORTAL_URL) }.isFailure }) { Text(label) }
+        TextButton(onClick = { error = runCatching { uriHandler.openUri(PORTAL_URL + if (register) "#register" else "") }.isFailure }) { Text(label) }
         if (error) Text("无法打开浏览器，请访问 download.samutcheck.pro/portal", color = MaterialTheme.colorScheme.error)
     }
 }

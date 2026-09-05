@@ -161,6 +161,37 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+    request_read_deadline = TIMEOUT
+
+    def handle_one_request(self):
+        self._read_lock = threading.Lock()
+        self._read_expired = False
+
+        def expire():
+            with self._read_lock:
+                if self._read_timer is None:
+                    return
+                self._read_expired = True
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        self._read_timer = threading.Timer(self.request_read_deadline, expire)
+        self._read_timer.daemon = True
+        self._read_timer.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self.cancel_read_deadline()
+
+    def cancel_read_deadline(self):
+        with self._read_lock:
+            timer, self._read_timer = self._read_timer, None
+            if timer is not None:
+                timer.cancel()
+            return self._read_expired
 
     def log_message(self, format, *args):
         pass
@@ -195,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self, upstream_name, target):
         try:
             body = self.request_body() if self.command == "POST" else None
+            if self.cancel_read_deadline():
+                return
         except OverflowError:
             self.send_local(413, "request too large")
             return
@@ -258,6 +291,8 @@ class Handler(BaseHTTPRequestHandler):
             connection.close()
 
     def handle_public(self):
+        if self.command != "POST" and self.cancel_read_deadline():
+            return
         self.connection.settimeout(TIMEOUT)
         if self.path == "/healthz" and self.command in {"GET", "HEAD"}:
             try:
@@ -455,7 +490,64 @@ def network_self_test(cfg):
         assert not thread.is_alive()
 
 
+def slow_read_self_test():
+    class FastDeadline(Handler):
+        request_read_deadline = 0.3
+
+    class CompletedTLS:
+        # Exercise post-handshake reads without certificates or external hosts.
+        def wrap_socket(self, request, server_side):
+            return request
+
+    server = Server(('127.0.0.1', 0), FastDeadline, max_threads=1)
+    server.cfg = {'tls_context': CompletedTLS()}
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        for prefix in (
+            b'GET /healthz HTTP/1.0\r\nX-Slow: ',
+            b'POST /v1/activate HTTP/1.0\r\nContent-Length: 100\r\n\r\n',
+        ):
+            with socket.create_connection(server.server_address, timeout=2) as client:
+                client.sendall(prefix)
+                stop = threading.Event()
+
+                def drip():
+                    while not stop.wait(0.05):
+                        try:
+                            client.sendall(b'x')
+                        except OSError:
+                            return
+
+                sender = threading.Thread(target=drip, daemon=True)
+                sender.start()
+                started = time.monotonic()
+                try:
+                    while client.recv(4096):
+                        pass
+                except (ConnectionResetError, ConnectionAbortedError):
+                    pass
+                finally:
+                    stop.set()
+                    sender.join(1)
+                assert time.monotonic() - started < 1.5, 'Slow HTTP read held its worker'
+            assert server._slots.acquire(timeout=1), 'Expired request did not release worker'
+            server._slots.release()
+        connection = http.client.HTTPConnection(*server.server_address, timeout=2)
+        try:
+            connection.request('GET', '/healthz')
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == b'{"ok":true}'
+        finally:
+            connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(2)
+
+
 def self_test(cfg=None):
+    slow_read_self_test()
     assert route("POST", "/v1/activate") == ("api", "/v1/activate")
     assert route("GET", "/v1/profile") == ("api", "/v1/profile")
     assert route("POST", "/api/v2/session/upgrade") == (

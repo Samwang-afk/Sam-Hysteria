@@ -17,7 +17,7 @@ async (page) => {
       };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         window.runtimeCalls.push({ command, args });
-        if (command === 'activate') window.runtimeState.activated = true;
+        if (command === 'login_account') window.runtimeState.activated = true;
         if (command === 'disconnect') window.runtimeState.status = 'stopped';
         if (command === 'dismiss_update') window.runtimeState.updateNotice = null;
         if (command === 'logout') window.runtimeState.activated = false;
@@ -26,22 +26,14 @@ async (page) => {
       } };
     });
     await desktop.goto(origin);
-    await desktop.locator('#switch-auth').click();
-    await desktop.locator('#identity').fill('friend');
+    await desktop.locator('#create-account').click();
+    check(await desktop.evaluate(() => runtimeCalls.some(call => call.command === 'open_portal' && call.args.register === true)), 'Registration did not open Portal');
+    check(await desktop.locator('#activation-code').count() === 0, 'Old activation form remains');
+    await desktop.locator('#identity').fill('friend#Ab12');
     await desktop.locator('#password').fill('test-password-only');
-    await desktop.locator('#confirm-password').fill('test-password-only');
-    await desktop.locator('#activation-code').fill('test-code-only');
-    await desktop.locator('#tag').fill('bad');
-    await desktop.locator('#auth-form button[type=submit]').click();
-    check(await desktop.locator('#tag-error').textContent() !== '', 'Invalid tag was accepted');
-    check(await desktop.evaluate(() => !runtimeCalls.some(call => call.command === 'activate')), 'Invalid registration reached the runtime');
-    await desktop.locator('#tag').fill('Ab12');
     await desktop.locator('#auth-form button[type=submit]').click();
     await desktop.locator('.client-shell').waitFor();
-    check(await desktop.evaluate(() => {
-      const calls = runtimeCalls.filter(call => ['activate', 'claim_account'].includes(call.command));
-      return calls.length === 1 && calls[0].command === 'activate' && JSON.stringify(calls[0].args) === JSON.stringify({ code: 'test-code-only', accountName: 'friend', tag: 'Ab12', password: 'test-password-only' });
-    }), 'Registration did not use the atomic 0.2.7 contract');
+    check(await desktop.evaluate(() => runtimeCalls.filter(call => call.command === 'login_account').length === 1), 'Login did not use the password contract');
     await desktop.locator('#select-node').click();
     await desktop.locator('[data-node="my-prem"]').waitFor();
     check(await desktop.locator('.fast-node .bolt-flow').count() === 1, 'KL styling only works in preview');

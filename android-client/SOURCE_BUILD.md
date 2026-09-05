@@ -58,10 +58,10 @@ and output data on a volume with enough free space:
 
 ```powershell
 ./android-client/package-source.ps1 `
-  -OutputPath D:/release/Sam-Hysteria-0.2.7-source.zip `
+  -OutputPath D:/release/Sam-Hysteria-0.2.9-source.zip `
   -WorkDirectory D:/release/source-work `
   -Revision HEAD `
-  -Version 0.2.7
+  -Version 0.2.9
 ```
 
 The script downloads only the two pinned official GitHub source snapshots,

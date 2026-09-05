@@ -28,8 +28,8 @@ async (page) => {
     await page.locator('[data-tab="account"]').click();
     check(await page.locator('.quota-progress').evaluate(el => Math.abs(el.value - 12.64) < .01 && el.max === 100 && el.getAttribute('aria-valuetext') === '126.4 GB used of 1000.0 GB'), 'Usage bar does not represent the account quota');
     check(await page.locator('.quota-remaining').textContent() === '873.6 GB remaining', 'Remaining quota is missing');
-    await page.locator('#copy-account').click();
-    check(await page.evaluate(() => window.copiedSettingsText === 'sammod #6738'), 'Copy account used the wrong value');
+    check(await page.locator('#copy-account').count() === 0, 'Removed Copy account action returned');
+    check(await page.getByText('Sign in again', { exact: true }).count() === 0, 'Removed Sign in again action returned');
     await page.locator('#refresh-account').click();
     await page.waitForFunction(() => !document.querySelector('#refresh-account').disabled);
     check(await page.locator('.settings-page').evaluate(el => el.getAnimations().length === 0), 'Refreshing usage replayed the page entrance');

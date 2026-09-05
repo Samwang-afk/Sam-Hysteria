@@ -43,6 +43,8 @@ def run():
                 account = db.execute("SELECT * FROM accounts WHERE name = 'alice'").fetchone()
             identity = account['name'] + '#' + account['tag']
             account_id = account['id']
+            assert service.profile(account, 'unused')['subscription']['quota_bytes'] == 0
+            control.account_topup(cfg['db'], account_id, 250 * 1024 ** 3)
             old_credential = 'A'*43
             control.credential_import(cfg['db'], 'alice', 'shadowrocket_old_device', 'shadowrocket', old_credential)
             service.request_mail(account_id, 'alice@example.com', 'claim')
@@ -103,9 +105,9 @@ def run():
             server = control.LimitedHTTPServer(('127.0.0.1',0), control.make_handler(cfg,b'x'*32,True,control.NodeRuntimeState()))
             thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
-            def request(path, data=None, cookie='', csrf='', origin=None, host='united.example.com'):
+            def request(path, data=None, cookie='', csrf='', origin=None, host='united.example.com', address='192.0.2.3'):
                 connection = http.client.HTTPConnection(*server.server_address,timeout=10)
-                headers = {'Host':host,'X-Real-IP':'192.0.2.3','X-Forwarded-Proto':'https','Cookie':cookie,'X-CSRF-Token':csrf}
+                headers = {'Host':host,'X-Real-IP':address,'X-Forwarded-Proto':'https','Cookie':cookie,'X-CSRF-Token':csrf}
                 body = None
                 if data is not None:
                     headers.update({'Origin':origin or cfg['portal_origin'],'Content-Type':'application/json'})
@@ -116,10 +118,17 @@ def run():
                 connection.close()
                 return result
             try:
+                for retired in ('/v1/activate', '/api/v2/session/upgrade', '/api/v2/account/claim', '/api/v2/account/claim/migration'):
+                    assert request(retired, {}, host=cfg['api_host'])[0] == 410, retired
+                status, headers, _ = request('/ios/', host=cfg['download_host'])
+                assert status == 302 and headers['Location'].endswith('/portal#devices')
                 status, headers, body = request('/portal', host=cfg['download_host'])
                 assert status == 302 and headers['Location'] == cfg['portal_origin'] + '/'
                 assert headers['Cache-Control'] == 'no-store' and body == b''
                 assert request('/')[0] == 200
+                for asset in portal.ASSETS:
+                    assert request(asset)[0] == 200, asset
+                assert request('/portal-api/documentation')[0] == 200
                 assert request('/admin/',host='united.example.com')[0] == 421
                 assert request('/portal-api/profile',host='api.example.com')[0] == 404
                 assert request('/portal-api/profile')[0] == 401
@@ -164,23 +173,46 @@ def run():
                 assert admin_request('/admin/portal/node-guide',{'node_id':'test','why':long_guide,'specs':long_guide,'csrf':csrf},admin_cookie)[0] == 303
                 with service.db() as db:
                     assert db.execute("SELECT why_text FROM portal_node_guides WHERE node_id = 'test'").fetchone()[0] == long_guide
+                    db.execute("UPDATE nodes SET active = 1, selectable = 1 WHERE id = 'test'")
+                native = {'identity': identity, 'password': 'third-password', 'device_id': 'native-http-device-01', 'device_auth': control.secrets.token_urlsafe(32), 'platform': 'android', 'client_version': '0.2.8', 'device_name': 'OnePlus 15'}
+                for index in range(6):
+                    bad = {**native, 'identity': f'attacker{index}#1234', 'password': 'incorrect-password'}
+                    for _ in range(5):
+                        assert request('/api/v2/session/login', bad, host=cfg['api_host'], address=f'192.0.2.{10 + index}')[0] == 401
+                    assert request('/api/v2/session/login', bad, host=cfg['api_host'], address=f'192.0.2.{10 + index}')[0] == 429
+                status, _, body = request('/api/v2/session/login', native, host=cfg['api_host'])
+                assert status == 200, body
+                with patch.object(control, 'MAX_ACTIVE_ACCOUNT_DEVICES', 1):
+                    assert request('/api/v2/session/login', {**native, 'device_id': 'over-limit-device-01'}, host=cfg['api_host'])[0] == 409
+                    assert request('/api/v2/session/login', native, host=cfg['api_host'])[0] == 200
+                assert json.loads(body)['subscription']['period_end_ts'] > time.time()
+                with service.db() as db:
+                    assert db.execute('SELECT display_name FROM devices WHERE id = ?', (native['device_id'],)).fetchone()[0] == 'OnePlus 15'
+                service.device_action(account_id, native['device_id'], 'rename', 'Travel phone')
+                assert request('/api/v2/session/login', native, host=cfg['api_host'])[0] == 200
+                with service.db() as db:
+                    assert db.execute('SELECT display_name FROM devices WHERE id = ?', (native['device_id'],)).fetchone()[0] == 'Travel phone'
+                assert request('/api/v2/session/login', {**native, 'device_name': '\x00bad'}, host=cfg['api_host'])[0] == 401
+                service.device_action(account_id, native['device_id'], 'revoke')
+                assert request('/api/v2/session/login', native, host=cfg['api_host'])[0] == 401
             finally:
                 server.shutdown(); server.server_close(); thread.join()
             # Exhausted users can still read their balance and reach support.
             with service.db() as db:
-                period,_ = control.month_bounds(int(time.time()))
-                db.execute('INSERT INTO usage_monthly(account_id,period_start,charged_decibytes) VALUES (?,?,?)', (account_id,period,250*1024**3*10))
+                db.execute('UPDATE account_plans SET charged_decibytes = ? WHERE account_id = ?', (250*1024**3*10, account_id))
             assert service.profile(account,'unused')['subscription']['status'] == 'quota_exhausted'
             with service.db() as db:
-                db.execute('UPDATE usage_monthly SET charged_decibytes = ?', (100*1024**3*10,))
-            service.admin_action('create',{'name':'replacement','quota_gb':'250','replace_id':str(account_id),'transfer':'yes'})
+                db.execute('UPDATE account_plans SET charged_decibytes = ?', (100*1024**3*10,))
+            rejects(lambda: service.admin_action('create',{'name':'replacement','replace_id':str(account_id),'transfer':'yes'}))
+            service.admin_action('create',{'name':'replacement','replace_id':str(account_id)})
             rejects(lambda: service.login(identity,'third-password'),401)
             assert not control.authenticate(cfg['db'],old_credential)
             assert not control.authenticate(cfg['db'],rotated.rsplit('/',1)[1])
             with service.db() as db:
                 replacement = db.execute("SELECT * FROM accounts WHERE name = 'replacement'").fetchone()
             data = service.profile(replacement,'unused')['subscription']
-            assert data['quota_bytes'] - data['used_bytes'] == 150*1024**3
+            assert data['quota_bytes'] == data['used_bytes'] == 0
+            assert data['status'] == 'plan_inactive'
             service.limit('rate-test',maximum=1)
             rejects(lambda: service.limit('rate-test',maximum=1),429)
         secret_file = os.path.join(directory,'smtp-password')
