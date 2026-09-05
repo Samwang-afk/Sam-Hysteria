@@ -35,7 +35,7 @@ RTT 当前实现覆盖已部署的 IPv4 节点。CPU 数据由节点采样，超
 
 1. 后端全量 `control.py self-test` 已在 Windows 和隔离 Linux 环境通过；旧夹具已更新，安全、审计和 HTTP 覆盖保留。最新 Linux 13 项隔离检查全部通过，含发布配置、旧账号清理和并发测试，见 `output/readiness-0.2.9/linux-checks-final.json`。
 2. 新旧账号映射、保护当前联网账号的切换演练、确认后清理旧账号；尚未执行生产清理。
-3. 候选环境部署、真实各节点 RTT/CPU、文档观测、订阅刷新与既有连接吊销验证。
+3. 候选服务已在生产服务器的私有数据库副本启动并通过 HTTP 检查；真实各节点 RTT/CPU、文档观测、订阅刷新与既有连接吊销仍待验证。
 4. Windows 实际安装/连接/退出/卸载；Mac Intel/Apple Silicon 与 OnePlus 15 真机生命周期验收。
 5. 0.2.9 三端候选包、源码、哈希和本地下载清单已生成；仍需生产部署、发布清单和真机/第三方端到端验收。源码审计、端口检查和隔离控制面并发测试已经执行。
 6. 邮件与 DNS 仍按用户要求留作最后外部接入项。
@@ -58,3 +58,10 @@ RTT 当前实现覆盖已部署的 IPv4 节点。CPU 数据由节点采样，超
 - 15 账号、8 worker、300 次资料读取发现并修复 Windows CRT 文件锁争抢超时。Windows 复测 15 次登录成功、无断连，HTTP P95 1485 ms；Linux 复测 15 次登录成功、300 次身份匹配读取，27 次受控过载重试，P95 24.5 ms，整个登录/读取阶段 1.97 秒。证据 `load-check.json` / `linux-load-check.json`。这是临时 SQLite/loopback HTTP 测试，不是实际 VPN 吞吐量或真机全流程验收。
 
 截图位于本地未发布目录：`output/playwright/portal-node-docs.png`、`output/playwright/desktop-compact-connected.png`。其中使用的账号、节点和图表输入是隔离验收数据，不是生产实测。
+
+## 候选服务启动演练
+
+- 0.2.9 四个产物及四份哈希已上传到私有构建仓库的 draft release，并下载到服务器私有 `/srv/sam-release-stage-0.2.9`；八个文件逐一验证大小和 SHA-256。没有修改公开下载清单。
+- 从生产 SQLite 在线备份新的隔离副本，包含 20 个账号、29 台设备、5 个节点。以实际 `sam-control` 用户、真实配置副本、真实候选产物运行 `control.py central-serve`，仅监听 `127.0.0.1:18929`。
+- Portal/Docs 全部静态资源、文档数据、未登录拒绝、测试账号登录、未挂载状态、挂载 200 GB、追加 50 GB 不延长到期日、订阅 HTTP 响应、Host 隔离与注销后会话失效通过；数据库完整性和外键检查通过。账号和额度操作只在副本执行，未验证真实隧道。
+- 首次演练因备份脚本未显式关闭 SQLite 连接而影响服务用户打开副本，已修正并重新演练通过。候选进程在检查后关闭；生产 `sam-control` 仍为 active。证据 `output/readiness-0.2.9/candidate-startup.json`，复验脚本 `stage-candidate-remote.py`。
