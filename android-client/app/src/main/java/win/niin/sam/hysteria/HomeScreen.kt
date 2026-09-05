@@ -14,30 +14,25 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -52,20 +47,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Assessment
-import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -81,21 +68,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.stateDescription
@@ -105,7 +95,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -114,16 +103,34 @@ import kotlinx.coroutines.launch
 import io.nekohasekai.libbox.Libbox
 import java.util.Locale
 
-private val Ink = Color(0xFF101713)
-private val GreenInk = Color(0xFF164F36)
-private val GreenCard = Color(0xFFD6ECD2)
-private val PremiumInk = Color(0xFF5E3CC6)
-private val PremiumCard = Color(0xFFE9E2FF)
-private val DisconnectedCard = Color(0xFFE5E9E2)
-private val ScreenBackground = Color(0xFFFAF9F5)
-private val QuietCard = Color(0xFFF4F3EF)
-private val Hairline = Color(0x29164F36)
-private val CardShape = RoundedCornerShape(24.dp)
+private val CardShape = RoundedCornerShape(20.dp)
+private const val PORTAL_URL = "https://united.samutcheck.pro/"
+
+internal fun samColorScheme(dark: Boolean): ColorScheme = if (dark) darkColorScheme(
+    primary = Color(0xFFC8B3E6), onPrimary = Color(0xFF30233F),
+    primaryContainer = Color(0xFF302B3B), onPrimaryContainer = Color(0xFFE9DFF5),
+    secondary = Color(0xFFC0BBC9), onSecondary = Color(0xFF2E2B35),
+    background = Color(0xFF111216), onBackground = Color(0xFFE8E7ED),
+    surface = Color(0xFF191A20), onSurface = Color(0xFFE8E7ED),
+    surfaceContainerLow = Color(0xFF191A20), surfaceContainer = Color(0xFF202127),
+    surfaceContainerHigh = Color(0xFF272830), onSurfaceVariant = Color(0xFFB4B2C0),
+    outline = Color(0xFF85818F), outlineVariant = Color(0xFF38363F),
+) else lightColorScheme(
+    primary = Color(0xFF6B548C), onPrimary = Color.White,
+    primaryContainer = Color(0xFFECE5F4), onPrimaryContainer = Color(0xFF30233F),
+    secondary = Color(0xFF625D6A), onSecondary = Color.White,
+    background = Color(0xFFF7F7FA), onBackground = Color(0xFF24222A),
+    surface = Color(0xFFFFFFFF), onSurface = Color(0xFF24222A),
+    surfaceContainerLow = Color(0xFFFFFFFF), surfaceContainer = Color(0xFFF0EEF4),
+    surfaceContainerHigh = Color(0xFFE9E6EF), onSurfaceVariant = Color(0xFF66616F),
+    outline = Color(0xFF807887), outlineVariant = Color(0xFFDDD8E3),
+)
+
+@Composable
+internal fun SamTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = samColorScheme(dark), typography = ManropeTypography, content = content)
+}
+
 private val ManropeFamily = FontFamily(Font(R.font.manrope_variable))
 private val ManropeTypography = Typography().let { base ->
     Typography(
@@ -168,8 +175,7 @@ fun SamHysteriaApp() {
     val context = LocalContext.current
     val store = remember { SessionStore(context) }
     var session by remember { mutableStateOf(store.load()) }
-    var tip by remember { mutableStateOf(if (session != null) store.tipForLaunch() else null) }
-    var showAccountEntry by remember { mutableStateOf(false) }
+    var showAccountEntry by remember { mutableStateOf(true) }
     var accountNotice by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val tunnelStatus = TunnelRuntime.status
@@ -271,43 +277,19 @@ fun SamHysteriaApp() {
         TunnelRuntime.activeNodeId ?: it.selectedNodeId ?: it.connection.nodeId
     }.orEmpty()
     val premiumTheme = activeSession != null && isPremiumLine(selectedNodeId, nodes)
-    val accent = if (premiumTheme) PremiumInk else GreenInk
 
-    MaterialTheme(
-        colorScheme = lightColorScheme(
-            primary = accent,
-            primaryContainer = if (premiumTheme) PremiumCard else GreenCard,
-            onPrimaryContainer = if (premiumTheme) Color(0xFF281854) else Color(0xFF10271B),
-            secondary = if (premiumTheme) Color(0xFF624E91) else Color(0xFF275F43),
-            outlineVariant = if (premiumTheme) Color(0x295E3CC6) else Hairline,
-            background = ScreenBackground,
-            surface = ScreenBackground,
-            onBackground = Ink,
-            onSurface = Ink,
-        ),
-        typography = ManropeTypography,
-    ) {
-        Surface(modifier = Modifier.fillMaxSize(), color = ScreenBackground) {
+    SamTheme {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             if (activeSession == null) {
                 if (showAccountEntry) {
                     AccountEntryScreen(
                         onBack = { showAccountEntry = false },
-                        onSubmit = { identity, password, migrationCode, onResult ->
+                        onSubmit = { identity, password, onResult ->
                             scope.launch {
                                 try {
                                     val device = store.pendingDevice()
-                                    val loggedIn = if (migrationCode.isEmpty()) {
-                                        ControlApi.login(identity, password, device)
-                                    } else {
-                                        ControlApi.migrationClaim(
-                                            identity,
-                                            migrationCode,
-                                            password.takeIf { it.isNotEmpty() },
-                                            device,
-                                        )
-                                    }
+                                    val loggedIn = ControlApi.login(identity, password, device)
                                     val committed = store.save(loggedIn, device.id)
-                                    tip = store.tipForLaunch()
                                     accountNotice = null
                                     session = committed
                                     onResult(null)
@@ -328,7 +310,6 @@ fun SamHysteriaApp() {
                                     code, accountName, tag, password, device,
                                 )
                                 val committed = store.save(activated, device.id)
-                                tip = store.tipForLaunch()
                                 session = committed
                                 onResult(null)
                             } catch (error: Exception) {
@@ -340,7 +321,6 @@ fun SamHysteriaApp() {
             } else {
                 HomeScreen(
                     session = activeSession,
-                    tip = tip.orEmpty(),
                     connection = ConnectionUiState(tunnelStatus, download, upload),
                     error = TunnelRuntime.error,
                     accountNotice = accountNotice,
@@ -365,18 +345,6 @@ fun SamHysteriaApp() {
                             }
                         }
                     },
-                    onClaim = { password, onResult ->
-                        scope.launch {
-                            try {
-                                val committed = store.update { ControlApi.claim(it, password) }
-                                accountNotice = null
-                                session = committed
-                                onResult(null)
-                            } catch (error: Exception) {
-                                onResult(error.message ?: "设置密码失败，请重试")
-                            }
-                        }
-                    },
                     onLogin = { password, onResult ->
                         scope.launch {
                             try {
@@ -388,25 +356,6 @@ fun SamHysteriaApp() {
                                 onResult(null)
                             } catch (error: Exception) {
                                 onResult(error.message ?: "登录失败，请重试")
-                            }
-                        }
-                    },
-                    onMigration = { code, password, onResult ->
-                        scope.launch {
-                            try {
-                                val committed = store.update {
-                                    ControlApi.migrationClaim(
-                                        it,
-                                        store.deviceId(),
-                                        code,
-                                        password.takeIf { value -> value.isNotEmpty() },
-                                    )
-                                }
-                                accountNotice = null
-                                session = committed
-                                onResult(null)
-                            } catch (error: Exception) {
-                                onResult(error.message ?: "迁移失败，请重试")
                             }
                         }
                     },
@@ -532,19 +481,19 @@ private fun RegistrationScreen(
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
-            .navigationBarsPadding().padding(horizontal = 28.dp, vertical = 24.dp),
+            .navigationBarsPadding().imePadding().padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
         Image(
             painter = painterResource(R.drawable.avatar),
             contentDescription = "Sam",
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(72.dp).clip(CircleShape).border(8.dp, Color(0xFFE2EDDD), CircleShape),
+            modifier = Modifier.size(72.dp).clip(CircleShape).border(8.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
         )
         Spacer(Modifier.height(24.dp))
-        Text("创建 Sam's Hysteria2 账号", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
+        Text("创建 Sam's Hysteria2 账号", color = MaterialTheme.colorScheme.onSurface, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
-        Text("激活码仅在注册时使用，之后使用完整账号和密码登录。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Text("激活码仅在注册时使用，之后使用完整账号和密码登录。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(28.dp))
         OutlinedTextField(
             value = code,
@@ -594,11 +543,11 @@ private fun RegistrationScreen(
         Button(
             onClick = { submit() },
             enabled = !loading,
-            colors = ButtonDefaults.buttonColors(containerColor = GreenInk),
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
             if (loading) {
-                CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
             } else {
                 Text("创建账号", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
@@ -612,27 +561,24 @@ private fun RegistrationScreen(
 @Composable
 private fun AccountEntryScreen(
     onBack: () -> Unit,
-    onSubmit: (String, String, String, (String?) -> Unit) -> Unit,
+    onSubmit: (String, String, (String?) -> Unit) -> Unit,
 ) {
     var identity by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var migrationCode by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun submit() {
         if (loading) return
         if (!Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}#[^#\\s]{4}$").matches(identity) ||
-            (migrationCode.isEmpty() && password.length < 8) ||
-            (migrationCode.isNotEmpty() && !Regex("^[A-Za-z0-9_-]{16,128}$").matches(migrationCode)) ||
-            (password.isNotEmpty() && password.length !in 8..128)
+            password.length !in 8..128
         ) {
-            error = "请检查账号、密码和迁移码"
+            error = "请检查账号和密码"
             return
         }
         loading = true
         error = null
-        onSubmit(identity, password, migrationCode) { message ->
+        onSubmit(identity, password) { message ->
             loading = false
             error = message
         }
@@ -640,12 +586,12 @@ private fun AccountEntryScreen(
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
-            .navigationBarsPadding().padding(horizontal = 28.dp, vertical = 24.dp),
+            .navigationBarsPadding().imePadding().padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("登录 Sam's Hysteria2", color = Ink, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold)
+        Text("登录 Sam's Hysteria2", color = MaterialTheme.colorScheme.onSurface, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
-        Text("新设备可直接登录；使用迁移码时，未设密码的账号需同时设置新密码。", color = Color(0xFF425047), fontSize = 15.sp, lineHeight = 22.sp)
+        Text("使用完整账号和密码登录。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(
             value = identity,
@@ -663,17 +609,6 @@ private fun AccountEntryScreen(
             label = { Text("密码（至少 8 位）") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-        )
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            value = migrationCode,
-            onValueChange = { migrationCode = it.trim() },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("迁移码（可选）") },
-            supportingText = { Text("已有密码直接登录；忘记密码时可留空密码并填写迁移码") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }),
         )
@@ -685,14 +620,15 @@ private fun AccountEntryScreen(
         Button(
             onClick = { submit() },
             enabled = !loading,
-            colors = ButtonDefaults.buttonColors(containerColor = GreenInk),
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
-            if (loading) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-            else Text(if (migrationCode.isEmpty()) "登录" else "使用迁移码", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            if (loading) CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+            else Text("登录", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
+        PortalLink("忘记密码或尚未设置密码？前往 Portal")
         TextButton(onClick = onBack, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-            Text("返回创建账号")
+            Text("创建账号")
         }
     }
 }
@@ -700,41 +636,35 @@ private fun AccountEntryScreen(
 @Composable
 private fun HomeScreen(
     session: ClientSession,
-    tip: String,
     connection: ConnectionUiState,
     error: String?,
     accountNotice: String?,
     onRetryAccount: ((String?) -> Unit) -> Unit,
-    onClaim: (String, (String?) -> Unit) -> Unit,
     onLogin: (String, (String?) -> Unit) -> Unit,
-    onMigration: (String, String, (String?) -> Unit) -> Unit,
     onToggle: () -> Unit,
     currentNode: NodeInfo,
     premiumLine: Boolean,
     onOpenNodes: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding()
-            .navigationBarsPadding().padding(start = 24.dp, top = 16.dp, end = 24.dp, bottom = 20.dp),
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState()).statusBarsPadding().navigationBarsPadding().imePadding()
+            .padding(start = 24.dp, top = 16.dp, end = 24.dp, bottom = 20.dp),
     ) {
-        ProfileHeader(connection, error)
+        ProfileHeader()
+        Spacer(Modifier.height(24.dp))
+        ConnectionCard(connection, currentNode, premiumLine, error, onToggle, onOpenNodes)
         Spacer(Modifier.height(12.dp))
-        ProTipCard(tip)
+        TrafficCard(session)
         if (session.migration?.claimed != true || accountNotice != null) {
             Spacer(Modifier.height(12.dp))
             AccountAccessCard(
                 session,
                 accountNotice,
                 onRetryAccount,
-                onClaim,
                 onLogin,
-                onMigration,
             )
         }
-        Spacer(Modifier.height(12.dp))
-        ConnectionCard(connection, currentNode, premiumLine, onToggle, onOpenNodes)
-        Spacer(Modifier.height(12.dp))
-        TrafficCard(session)
         Spacer(Modifier.height(12.dp))
         SettingsCard()
     }
@@ -773,21 +703,21 @@ private fun NodeSelectorSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = Color.White,
+        containerColor = MaterialTheme.colorScheme.surface,
     ) {
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding(),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding(),
         ) {
             Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp)) {
-                Text("选择线路", color = Ink, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
+                Text("选择线路", color = MaterialTheme.colorScheme.onSurface, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(5.dp))
-                Text("仅在此 Android 设备上生效", color = Color(0xFF59635D), fontSize = 13.sp)
+                Text("仅在此 Android 设备上生效", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 if (error != null) {
                     Spacer(Modifier.height(10.dp))
                     Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
                 }
             }
-            HorizontalDivider(color = Color(0xFFE1E3DF))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             if (nodes.isEmpty()) {
                 Box(
                     Modifier.fillMaxWidth().height(96.dp),
@@ -796,7 +726,7 @@ private fun NodeSelectorSheet(
                     if (loading) {
                         CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("暂无可用线路", color = Color(0xFF6D756F), fontSize = 14.sp)
+                        Text("暂无可用线路", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
                     }
                 }
             } else {
@@ -809,29 +739,13 @@ private fun NodeSelectorSheet(
                         onClick = { onSelect(node) },
                     )
                     if (index != nodes.lastIndex) {
-                        HorizontalDivider(color = Color(0xFFE1E3DF))
-                    }
-                }
-                if (nodes.any(::showsPremiumLineNote)) {
-                    HorizontalDivider(color = Color(0xFFE1E3DF))
-                    Surface(
-                        color = Color(0xFFF4F0FF),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    ) {
-                        Text(
-                            "CN2 GIA 是当前最顶级跨国线路；去程中国移动专线，回程 CN2 AS4809 线路，网络高峰不拥堵。",
-                            color = Color(0xFF4D347F),
-                            fontSize = 13.sp,
-                            lineHeight = 20.sp,
-                            modifier = Modifier.padding(15.dp),
-                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
                 }
             }
             Text(
                 "维护、离线或管理员未开放的线路保持显示但不可选择。",
-                color = Color(0xFF69716C),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 modifier = Modifier.padding(start = 24.dp, top = 14.dp, end = 24.dp, bottom = 22.dp),
@@ -848,116 +762,57 @@ private fun NodeRow(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
-    val accent = nodeAccent(node.accentToken)
-    val clickable = enabled && node.canSelect
+    val premium = node.canSelect && showsPremiumLineNote(node)
     val status = nodeAvailabilityLabel(node)
-    val selectedPremium = selected && showsPremiumLineNote(node)
-    val stripe = if (node.canSelect || selected) accent else accent.copy(alpha = 0.24f)
-    val nameColor = when {
-        !node.canSelect -> Color(0xFF7B827D)
-        node.accentToken == "gold" -> Color(0xFF5E3CC6)
-        else -> Ink
-    }
     Row(
-        modifier = Modifier.fillMaxWidth().height(96.dp).background(Color.White)
-            .semantics {
-                stateDescription = when {
-                    selectedPremium -> "当前高速线路，$status"
-                    selected -> "当前线路，$status"
-                    else -> status
-                }
-            }
-            .selectable(
-                selected = selected,
-                enabled = clickable,
-                role = Role.RadioButton,
-                onClick = onClick,
-            ),
+        modifier = Modifier.fillMaxWidth()
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
+            .semantics { stateDescription = if (selected) "当前线路，$status" else status }
+            .selectable(selected = selected, enabled = enabled && node.canSelect, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.padding(start = 16.dp).width(5.dp).height(64.dp)
-                .clip(RoundedCornerShape(3.dp)).background(stripe),
-        )
-        Spacer(Modifier.width(14.dp))
         if (loading) {
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
         } else {
             Icon(
-                imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                 contentDescription = null,
-                tint = when {
-                    selected -> MaterialTheme.colorScheme.primary
-                    node.canSelect -> Color(0xFF9AA39D)
-                    else -> Color(0xFFC1C7C3)
-                },
+                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(24.dp),
             )
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    node.displayName,
-                    color = nameColor,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Text(node.displayName,
+                    color = when {
+                        premium -> MaterialTheme.colorScheme.primary
+                        node.canSelect -> MaterialTheme.colorScheme.onSurface
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (selectedPremium) {
+                if (premium) {
                     Spacer(Modifier.width(4.dp))
-                    Icon(
-                        Icons.Filled.Bolt,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    Icon(Icons.Filled.Bolt, contentDescription = "高速线路",
+                        tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                 }
             }
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "线路",
-                    color = if (node.canSelect) Color(0xFF4B5750) else Color(0xFF858B87),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    node.lineDescription,
-                    color = if (node.canSelect) Color(0xFF59635D) else Color(0xFF969C98),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+            Text(String.format(Locale.US, "%.1f× 用量", node.usageMultiplierTenths / 10.0),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+            if (node.lineDescription.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(node.lineDescription, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            if (!node.canSelect) {
+                Spacer(Modifier.height(4.dp))
+                Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
             }
         }
-        Spacer(Modifier.width(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(8.dp).clip(CircleShape)
-                    .background(if (node.canSelect) Color(0xFF45AD6B) else Color(0xFFB7BEBA)),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                status,
-                color = if (node.canSelect) Color(0xFF34784F) else Color(0xFF858D88),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.width(18.dp))
     }
-}
-
-private fun nodeAccent(token: String) = when (token) {
-    "gold" -> Color(0xFF7C5CE0)
-    "orange" -> Color(0xFFE37A32)
-    else -> Color(0xFF3478D4)
 }
 
 internal fun nodeAvailabilityLabel(node: NodeInfo): String {
@@ -984,190 +839,49 @@ private fun AccountAccessCard(
     session: ClientSession,
     notice: String?,
     onRetry: ((String?) -> Unit) -> Unit,
-    onClaim: (String, (String?) -> Unit) -> Unit,
     onLogin: (String, (String?) -> Unit) -> Unit,
-    onMigration: (String, String, (String?) -> Unit) -> Unit,
 ) {
     var password by remember { mutableStateOf("") }
-    var migrationCode by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val autoClaim = session.migration?.canAutoClaim == true
-    val migrationRequired = session.migration?.let { !it.claimed && !it.canAutoClaim } == true
-    val finish: (String?) -> Unit = { message ->
-        loading = false
-        error = message
-        if (message == null) {
-            password = ""
-            migrationCode = ""
-        }
-    }
-
-    fun submit() {
-        if (loading) return
-        if (!validAccountAccessCredentials(password, migrationCode, session.migration)) {
-            error = "请检查密码和迁移码"
-            return
-        }
-        loading = true
-        error = null
-        when {
-            autoClaim -> onClaim(password, finish)
-            migrationCode.isNotEmpty() -> onMigration(migrationCode, password, finish)
-            else -> onLogin(password, finish)
-        }
-    }
-
-    Surface(color = QuietCard, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(18.dp)) {
-            TitleWithIcon(Icons.Outlined.Security, "账号保护")
-            Spacer(Modifier.height(7.dp))
-            Text(
-                notice ?: when {
-                    autoClaim -> "设置登录密码，不会更换当前 VPN 凭据。"
-                    migrationRequired -> "多设备账号需要管理员迁移码才能设置密码。"
-                    else -> "输入账号密码刷新会话，本地 VPN 凭据不会被删除。"
-                },
-                color = Color(0xFF425047),
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            if (notice != null) {
-                TextButton(
-                    onClick = {
-                        if (!loading) {
-                            loading = true
-                            error = null
-                            onRetry { message ->
-                                loading = false
-                                error = message
-                            }
-                        }
-                    },
-                    enabled = !loading,
-                    modifier = Modifier.align(Alignment.End),
-                ) {
-                    Text("重试账号同步")
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text(if (migrationRequired) "新密码" else "密码") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-            )
-            if (!autoClaim) {
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = migrationCode,
-                    onValueChange = { migrationCode = it.trim() },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("迁移码${if (migrationRequired) "" else "（可选）"}") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                )
-            }
-            error?.let {
-                Spacer(Modifier.height(7.dp))
-                Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
-                if ((autoClaim || migrationRequired) && password.length in 8..128) {
-                    TextButton(
-                        onClick = {
-                            loading = true
-                            error = null
-                            onLogin(password, finish)
-                        },
-                        enabled = !loading,
-                    ) {
-                        Text("操作已完成？改为登录")
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Button(
-                onClick = { submit() },
-                enabled = !loading,
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-            ) {
-                if (loading) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                else Text(when { autoClaim -> "设置密码"; migrationCode.isNotEmpty() -> "使用迁移码"; else -> "登录" })
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProfileHeader(connection: ConnectionUiState, error: String?) {
-    Row(modifier = Modifier.fillMaxWidth().height(58.dp), verticalAlignment = Alignment.CenterVertically) {
-        Image(
-            painter = painterResource(R.drawable.avatar),
-            contentDescription = "Sam",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(56.dp).clip(CircleShape)
-                .border(7.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
-        )
-        Spacer(Modifier.width(13.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "Sam's Hysteria2 Android client",
-                maxLines = 1,
-                overflow = TextOverflow.Clip,
-                color = Color(0xFF080B09),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.1).sp,
-                lineHeight = 20.sp,
-            )
+    val needsSetup = session.migration?.claimed != true
+    Surface(color = MaterialTheme.colorScheme.surface, shape = CardShape) {
+        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+            Text(if (needsSetup) "完善账号" else "账号需要同步", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(connection.connected)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    error ?: when (connection.status) {
-                        TunnelStatus.CONNECTED -> "连接已加密"
-                        TunnelStatus.STARTING -> "正在建立连接"
-                        TunnelStatus.STOPPED -> "尚未连接"
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = Color(0xFF26352D),
-                    fontSize = 13.sp,
-                    lineHeight = 15.sp,
-                )
+            Text(notice ?: "在 United Portal 绑定邮箱并设置密码，然后在这里登录。", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            PortalLink("打开 United Portal")
+            OutlinedTextField(
+                value = password, onValueChange = { password = it },
+                label = { Text("账号密码") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton(enabled = !loading && password.length in 8..128, onClick = {
+                    loading = true
+                    onLogin(password) { message -> loading = false; error = message; if (message == null) password = "" }
+                }) { Text("重新登录") }
+                TextButton(enabled = !loading, onClick = {
+                    loading = true
+                    onRetry { message -> loading = false; error = message }
+                }) { Text(if (loading) "同步中…" else "刷新账号") }
             }
         }
     }
 }
 
 @Composable
-private fun StatusDot(connected: Boolean) {
-    val pulse by rememberInfiniteTransition(label = "encrypted pulse").animateFloat(
-        initialValue = 0.78f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulse scale",
-    )
-    Box(
-        Modifier.size(9.dp).scale(if (connected) pulse else 0.78f)
-            .background(if (connected) Color(0xFF69BF7A) else Color(0xFF8D958F), CircleShape),
-    )
-}
-
-@Composable
-private fun ProTipCard(tip: String) {
-    Surface(color = QuietCard, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(horizontal = 18.dp, vertical = 13.dp), verticalAlignment = Alignment.Top) {
-            Icon(Icons.Outlined.Lightbulb, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
-            Spacer(Modifier.width(11.dp))
-            Column {
-                Text("PRO TIP", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp)
-                Spacer(Modifier.height(4.dp))
-                Text(tip, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Ink, fontSize = 14.sp, lineHeight = 20.sp)
-            }
+private fun ProfileHeader() {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Image(painter = painterResource(R.drawable.avatar), contentDescription = "Sam",
+            contentScale = ContentScale.Crop, modifier = Modifier.size(42.dp).clip(CircleShape))
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text("Hysteria 2", style = MaterialTheme.typography.titleLarge)
+            Text("Android Client · v${BuildConfig.VERSION_NAME}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -1177,119 +891,57 @@ private fun ConnectionCard(
     state: ConnectionUiState,
     node: NodeInfo,
     premiumLine: Boolean,
+    error: String?,
     onToggle: () -> Unit,
     onOpenNodes: () -> Unit,
 ) {
     val background by animateColorAsState(
-        targetValue = if (state.connected) MaterialTheme.colorScheme.primaryContainer else DisconnectedCard,
-        animationSpec = tween(280, easing = FastOutSlowInEasing),
-        label = "connection background",
+        targetValue = if (state.connected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+        animationSpec = tween(280, easing = FastOutSlowInEasing), label = "connection background",
     )
     Surface(color = background, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
-        Column {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 19.dp, top = 14.dp, end = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TitleWithIcon(Icons.Outlined.CheckCircleOutline, "VPN 连接")
-                ConnectionButton(state, onToggle)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 19.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                AnimatedContent(
-                    targetState = state.statusText,
-                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
-                    label = "connection status",
-                ) { status ->
-                    Text(status, color = Color(0xFF04170D), fontSize = 35.sp, lineHeight = 38.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.7).sp)
+        Column(Modifier.padding(20.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("VPN", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+                    AnimatedContent(targetState = state.statusText,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                        label = "connection status",
+                    ) { Text(it, style = MaterialTheme.typography.headlineMedium) }
                 }
-                AnimatedContent(
-                    targetState = if (state.connected) "* (•ᴗ•)" else "* (•︵•)",
-                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
-                    label = "connection face",
-                ) { face ->
-                    Text(
-                        face,
-                        color = Color(0xFF052217),
-                        fontSize = 27.sp,
-                        lineHeight = 29.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = FontFamily.Default,
-                    )
+                Button(onClick = onToggle, enabled = state.status != TunnelStatus.STARTING,
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { stateDescription = state.statusText },
+                ) {
+                    if (state.status == TunnelStatus.STARTING) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(state.action)
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 14.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Button, onClick = onOpenNodes),
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 12.dp))
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(12.dp))
+                .clickable(role = Role.Button, onClick = onOpenNodes).heightIn(min = 56.dp).padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                DetailRow(Icons.Outlined.LocationOn, "${node.displayName} · 线路", premiumLine)
+                Icon(Icons.Outlined.LocationOn, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(node.displayName, style = MaterialTheme.typography.titleSmall)
+                    Text("更换线路", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+                if (premiumLine) Icon(Icons.Filled.Bolt, contentDescription = "高速线路",
+                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null)
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier.fillMaxWidth().height(65.dp).padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Metric(Modifier.weight(1f), Icons.Outlined.Timer, "—", "ms", "延迟")
-                MetricDivider()
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Metric(Modifier.weight(1f), Icons.Outlined.Download, state.download, "MB/s", "下载")
-                MetricDivider()
                 Metric(Modifier.weight(1f), Icons.Outlined.Upload, state.upload, "MB/s", "上传")
             }
-        }
-    }
-}
-
-@Composable
-private fun ConnectionButton(state: ConnectionUiState, onToggle: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 650f),
-        label = "button press",
-    )
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier.scale(scale).height(40.dp).width(72.dp).clip(RoundedCornerShape(17.dp))
-            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
-            .semantics { stateDescription = state.statusText }
-            .clickable(
-                enabled = state.status != TunnelStatus.STARTING,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = onToggle,
-            ),
-    ) {
-        AnimatedContent(targetState = state.action, label = "button label") { action ->
-            Text(action, color = Color(0xFF111814), fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun DetailRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    text: String,
-    premiumLine: Boolean,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(7.dp))
-        Text(text, color = MaterialTheme.colorScheme.secondary, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
-        if (premiumLine) {
-            Spacer(Modifier.width(4.dp))
-            Icon(
-                Icons.Filled.Bolt,
-                contentDescription = "CN2 GIA 高速跨国专线",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
-            )
         }
     }
 }
@@ -1307,94 +959,65 @@ private fun Metric(
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(4.dp))
             AnimatedContent(targetState = value, label = "$label value") { current ->
-                Text(current, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 17.sp, lineHeight = 19.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.4).sp)
+                Text(current, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleMedium)
             }
             Spacer(Modifier.width(3.dp))
-            Text(unit, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
         }
         Spacer(Modifier.height(2.dp))
-        Text(label, color = MaterialTheme.colorScheme.secondary, fontSize = 11.sp, lineHeight = 13.sp)
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }
 
-@Composable
-private fun MetricDivider() {
-    Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-}
+internal fun quotaProgress(used: Long, quota: Long): Float =
+    if (quota <= 0L) { if (used > 0L) 1f else 0f }
+    else (used.coerceAtLeast(0L).toDouble() / quota).coerceIn(0.0, 1.0).toFloat()
 
 @Composable
 private fun TrafficCard(session: ClientSession) {
-    var animateProgress by remember { mutableStateOf(false) }
-    LaunchedEffect(session.subscription.usedBytes) { animateProgress = true }
-    val target = if (session.subscription.quotaBytes == 0L) 0f else {
-        (session.subscription.usedBytes.toDouble() / session.subscription.quotaBytes).coerceIn(0.0, 1.0).toFloat()
-    }
-    val progress by animateFloatAsState(
-        targetValue = if (animateProgress) target else 0f,
-        animationSpec = tween(700, delayMillis = 100, easing = FastOutSlowInEasing),
-        label = "monthly usage",
-    )
-    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
-        Column {
-            Column(Modifier.padding(start = 19.dp, top = 13.dp, end = 19.dp, bottom = 12.dp)) {
-                TitleWithIcon(Icons.Outlined.Assessment, "本月流量")
-                Spacer(Modifier.height(7.dp))
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(formatBytes(session.subscription.usedBytes), color = Ink, fontSize = 31.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.7).sp)
-                    Spacer(Modifier.width(9.dp))
-                    Text("/ ${formatBytes(session.subscription.quotaBytes)}", color = MaterialTheme.colorScheme.secondary, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
-                }
-                Spacer(Modifier.height(7.dp))
-                Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant)) {
-                    Box(Modifier.fillMaxWidth(progress).fillMaxHeight().clip(CircleShape).background(MaterialTheme.colorScheme.primary))
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
-                FooterItem(Modifier.weight(1.18f), Icons.Outlined.PersonOutline, "Signed in as ${session.account.displayName}", 12)
-                Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-                FooterItem(Modifier.weight(0.82f), Icons.AutoMirrored.Outlined.ReceiptLong, "查看订阅", 13)
-            }
+    val used = session.subscription.usedBytes.coerceAtLeast(0L)
+    val quota = session.subscription.quotaBytes.coerceAtLeast(0L)
+    val target = quotaProgress(used, quota)
+    val progress by animateFloatAsState(targetValue = target,
+        animationSpec = tween(450, easing = FastOutSlowInEasing), label = "quota usage")
+    Surface(color = MaterialTheme.colorScheme.surface, shape = CardShape, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
+            Text("剩余流量", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(formatBytes((quota - used).coerceAtLeast(0L)), style = MaterialTheme.typography.headlineLarge,
+                modifier = Modifier.padding(vertical = 8.dp))
+            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp),
+                color = if (target >= 0.9f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh)
+            Text("已用 ${formatBytes(used)} / ${formatBytes(quota)}",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 10.dp))
+            HorizontalDivider(Modifier.padding(vertical = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            Text(session.account.displayName, style = MaterialTheme.typography.bodyMedium)
         }
-    }
-}
-
-@Composable
-private fun FooterItem(modifier: Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, fontSize: Int) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
 private fun SettingsCard() {
-    Surface(color = Color(0xFFF5F4F0), shape = CardShape, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            SettingsRow(Icons.Outlined.Share, "代理模式", "全局")
-            HorizontalDivider(color = Color(0xFFD9D8D2))
-            SettingsRow(Icons.Outlined.Apps, "应用分流", "全部应用")
+    Surface(color = MaterialTheme.colorScheme.surface, shape = CardShape) {
+        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+            Text("United Portal", style = MaterialTheme.typography.titleMedium)
+            Text("账号安全 · 设备订阅 · 使用指南", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            PortalLink("管理账号与订阅 ↗")
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Text("全局代理 · 外观跟随系统", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 12.dp))
         }
     }
 }
 
 @Composable
-private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, subtitle: String) {
-    Row(Modifier.fillMaxWidth().height(51.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(11.dp))
-        Text(title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        Text(subtitle, color = Color(0xFF454D47), fontSize = 13.sp)
-    }
-}
-
-@Composable
-private fun TitleWithIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(title, color = Ink, fontSize = 16.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold)
+private fun PortalLink(label: String) {
+    val uriHandler = LocalUriHandler.current
+    var error by remember { mutableStateOf(false) }
+    Column {
+        TextButton(onClick = { error = runCatching { uriHandler.openUri(PORTAL_URL) }.isFailure }) { Text(label) }
+        if (error) Text("无法打开浏览器，请访问 united.samutcheck.pro", color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -1407,29 +1030,29 @@ private fun formatBytes(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024)
 }
 
-@Preview(widthDp = 427, heightDp = 952, showBackground = true)
+@Preview(name = "Light", widthDp = 360, heightDp = 800, showBackground = true)
+@Preview(name = "Dark", widthDp = 360, heightDp = 800, uiMode = android.content.res.Configuration.UI_MODE_NIGHT_YES)
+@Preview(name = "Large text", widthDp = 360, heightDp = 800, fontScale = 1.5f)
 @Composable
-private fun Pixel10Preview() {
-    MaterialTheme(typography = ManropeTypography) {
+private fun HomePreview() {
+    SamTheme {
         HomeScreen(
             session = ClientSession(
                 AccountInfo("sam", "9178"),
                 SubscriptionInfo(73_443_940_762, 2L * 1024 * 1024 * 1024 * 1024, "", ""),
                 ConnectionInfo("hy2.localhost.gs.cn:17729-17749", "hidden", "hy2.localhost.gs.cn", 1),
+                migration = MigrationInfo(true, false),
             ),
-            tip = SessionStore.FIRST_TIP,
             connection = ConnectionUiState(TunnelStatus.CONNECTED, "18.6", "4.2"),
             error = null,
             accountNotice = null,
             onRetryAccount = { _ -> },
-            onClaim = { _, _ -> },
             onLogin = { _, _ -> },
-            onMigration = { _, _, _ -> },
             onToggle = {},
             currentNode = NodeInfo(
                 "my-prem",
-                "Kumpur,Malaysia",
-                "CN2 GIA 高速跨国专线 · 4.3× 用量",
+                "Kuala Lumpur, Malaysia",
+                "CN2 GIA 高速跨国专线",
                 "gold",
                 43,
                 true,

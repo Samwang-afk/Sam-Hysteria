@@ -120,3 +120,25 @@ disposable and contains no production data.
 
 Maintain this canonical source from now on. The older workspace and its isolated
 candidate are provenance, not the source for the next deployment.
+
+## Android UI follow-up — 2026-09-06
+
+- Retained Compose Material 3 and Manrope, with neutral surfaces, restrained
+  purple, system light/dark themes and matching system bars. The home screen
+  prioritizes connection, node selection and remaining traffic; native buttons
+  and scrollable layouts replace fixed-size decorative controls.
+- Node names, descriptions and usage multipliers still come from the backend.
+  Premium nodes use a purple name and bolt. Removed the placeholder RTT value,
+  decorative faces, tips and inert app-routing/subscription controls.
+- Login is the initial unauthenticated screen. Migration-code and in-app claim
+  forms are replaced by the United Portal entry; activation-code registration,
+  password login, credential storage and tunnel lifecycle remain on existing APIs.
+  Portal recovery is a release dependency, not verified live functionality.
+- Verified with `gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`:
+  28 tests passed; Lint reported 0 errors and 12 warnings on existing code/assets.
+  Added quota-boundary and light/dark text-contrast checks. Compose previews cover
+  light, dark and 1.5x font scale; they were not rendered in this environment.
+- Local artifact: `android-client/app/build/outputs/apk/debug/app-debug.apk`
+  (arm64, debug signature, unchanged 0.2.7 / version code 13). This is not a
+  production upgrade package. No connected Android device was available for
+  visual, VPN or upgrade validation; those release checks remain outstanding.
