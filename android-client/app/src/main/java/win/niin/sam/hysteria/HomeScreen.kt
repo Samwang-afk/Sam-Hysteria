@@ -107,7 +107,7 @@ import io.nekohasekai.libbox.Libbox
 import java.util.Locale
 
 private val CardShape = RoundedCornerShape(20.dp)
-private const val PORTAL_URL = "https://united.samutcheck.pro/"
+private const val PORTAL_URL = "https://download.samutcheck.pro/portal"
 
 internal fun samColorScheme(dark: Boolean): ColorScheme = if (dark) darkColorScheme(
     primary = Color(0xFFC8B3E6), onPrimary = Color(0xFF30233F),
@@ -1047,7 +1047,7 @@ private fun PortalLink(label: String) {
     var error by remember { mutableStateOf(false) }
     Column {
         TextButton(onClick = { error = runCatching { uriHandler.openUri(PORTAL_URL) }.isFailure }) { Text(label) }
-        if (error) Text("无法打开浏览器，请访问 united.samutcheck.pro", color = MaterialTheme.colorScheme.error)
+        if (error) Text("无法打开浏览器，请访问 download.samutcheck.pro/portal", color = MaterialTheme.colorScheme.error)
     }
 }
 

@@ -6440,6 +6440,13 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if central and self._central_host != cfg["download_host"]:
                 return False
             if central:
+                if self.path == "/portal" and united:
+                    self.send_response(302)
+                    self.send_header("Location", united.origin + "/")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return True
                 if self.path in {"/", "/download/"}:
                     self.send_download_page(head_only)
                     return True

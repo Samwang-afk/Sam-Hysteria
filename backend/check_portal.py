@@ -116,6 +116,9 @@ def run():
                 connection.close()
                 return result
             try:
+                status, headers, body = request('/portal', host=cfg['download_host'])
+                assert status == 302 and headers['Location'] == cfg['portal_origin'] + '/'
+                assert headers['Cache-Control'] == 'no-store' and body == b''
                 assert request('/')[0] == 200
                 assert request('/admin/',host='united.example.com')[0] == 421
                 assert request('/portal-api/profile',host='api.example.com')[0] == 404

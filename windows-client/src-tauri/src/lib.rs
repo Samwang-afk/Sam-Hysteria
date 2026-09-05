@@ -3363,7 +3363,7 @@ fn open_official_download(url: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn open_portal() -> Result<(), String> {
-    open_official_download("https://united.samutcheck.pro/")
+    open_official_download("https://download.samutcheck.pro/portal")
 }
 
 #[tauri::command]
@@ -4139,7 +4139,7 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         ));
         assert!(root.join(UPDATE_REQUIRED_MARKER).exists());
-        assert!(!load_update_required_marker_for_version(&root, "0.2.8"));
+        assert!(!load_update_required_marker_for_version(&root, "99.0.0"));
         assert!(!root.join(UPDATE_REQUIRED_MARKER).exists());
         fs::remove_dir(root).unwrap();
     }
@@ -4150,7 +4150,7 @@ mod tests {
             std::env::temp_dir().join(format!("sam-update-notice-{}", random_hex(8).unwrap()));
         fs::create_dir(&root).unwrap();
         let notice = UpdateNotice {
-            version: "0.2.8".into(),
+            version: "99.0.0".into(),
             mandatory: true,
             notes: "Required release".into(),
             url: "https://download.samutcheck.pro/files/update.exe".into(),
@@ -4440,7 +4440,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.7");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.8");
     }
 
     #[test]

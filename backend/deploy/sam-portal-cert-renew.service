@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew United Portal temporary IP certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sam-certbot-ip/bin/certbot renew --non-interactive --config-dir /etc/letsencrypt-ip --work-dir /var/lib/letsencrypt-ip --logs-dir /var/log/letsencrypt-ip --deploy-hook "nginx -t && systemctl reload nginx"
