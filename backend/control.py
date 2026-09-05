@@ -55,6 +55,7 @@ MAX_ACCOUNT_DEVICE_RECORDS = 128
 MAX_DEVICE_RECORDS = 16384
 MIGRATION_CODE_SECONDS = 24 * 3600
 PASSWORD_HASH_SLOTS = threading.BoundedSemaphore(2)
+WINDOWS_MAINTENANCE_MUTEX = threading.Lock()
 ADMIN_USERNAME = "samwangafk"
 ADMIN_SESSION_SECONDS = 8 * 3600
 ADMIN_FAILURE_WINDOW = 15 * 60
@@ -452,6 +453,7 @@ def maintenance_lock(db_path, exclusive):
     )
     descriptor = os.open(path, flags, 0o600)
     locked = False
+    thread_locked = False
     try:
         details = os.fstat(descriptor)
         if not stat.S_ISREG(details.st_mode) or os.name != "nt" and (
@@ -460,6 +462,10 @@ def maintenance_lock(db_path, exclusive):
             raise ValueError("insecure maintenance lock")
         if os.name == "nt":
             import msvcrt
+            # ponytail: Windows byte locks are exclusive; serialize local acquisition
+            # to avoid CRT one-second retry starvation. Linux keeps shared flock.
+            WINDOWS_MAINTENANCE_MUTEX.acquire()
+            thread_locked = True
             if details.st_size == 0:
                 os.write(descriptor, b"\0")
             os.lseek(descriptor, 0, os.SEEK_SET)
@@ -472,15 +478,19 @@ def maintenance_lock(db_path, exclusive):
         locked = True
         yield
     finally:
-        if locked:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+            if thread_locked:
+                WINDOWS_MAINTENANCE_MUTEX.release()
 
 
 def file_sha256(path):

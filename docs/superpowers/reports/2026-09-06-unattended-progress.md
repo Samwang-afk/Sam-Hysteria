@@ -33,11 +33,11 @@ RTT 当前实现覆盖已部署的 IPv4 节点。CPU 数据由节点采样，超
 
 ## 尚未完成的交付条件
 
-1. 后端全量 `control.py self-test` 已在 Windows 和隔离 Linux 环境通过；旧夹具已更新，安全、审计和 HTTP 覆盖保留。审计修复后的 Windows 全量与节点 Agent 自测再次通过；Linux 9 项隔离检查全部通过，见 `output/readiness-0.2.9/linux-checks-after-audit.json`。
+1. 后端全量 `control.py self-test` 已在 Windows 和隔离 Linux 环境通过；旧夹具已更新，安全、审计和 HTTP 覆盖保留。最新 Linux 13 项隔离检查全部通过，含发布配置、旧账号清理和并发测试，见 `output/readiness-0.2.9/linux-checks-final.json`。
 2. 新旧账号映射、保护当前联网账号的切换演练、确认后清理旧账号；尚未执行生产清理。
 3. 候选环境部署、真实各节点 RTT/CPU、文档观测、订阅刷新与既有连接吊销验证。
 4. Windows 实际安装/连接/退出/卸载；Mac Intel/Apple Silicon 与 OnePlus 15 真机生命周期验收。
-5. 最终版本重打包、哈希与下载清单、完整用户流程、全仓库审计、端口检查及受控压测。
+5. 0.2.9 三端候选包、源码、哈希和本地下载清单已生成；仍需生产部署、发布清单和真机/第三方端到端验收。源码审计、端口检查和隔离控制面并发测试已经执行。
 6. 邮件与 DNS 仍按用户要求留作最后外部接入项。
 
 ## 安全审计及端口复验
@@ -47,5 +47,14 @@ RTT 当前实现覆盖已部署的 IPv4 节点。CPU 数据由节点采样，超
 - 设备容量为每账号 32 个启用设备、128 条含历史记录，总库 16,384 条；已有设备重新登录不受新增上限影响。超过历史容量需 Support 维护；订阅轮换被拒绝时原凭据保持有效，不能以无限保留历史撑爆节点的全量鉴权快照。
 - 回归：Portal HTTP、设备隔离/轮换/容量、兼容代理慢报头/慢正文、后端全量、节点 Agent 自测通过；分别恢复全局登录锁定、移除容量/时限修复的进程内对照均被测试检出。慢读取测试隔离了 TLS 握手，只验证握手后的 HTTP 读取，不宣称真实 TLS 攻击演练。
 - 从日本节点独立验证控制服务器 TCP：22/80/443 开放，9999/18080/18090 不可达。IP HTTPS 正常，未认证 profile 返回 401，错误主机的 admin/internal 返回 421。证据：`external-ports.json`、`public-checks.json`；未更改防火墙。
+
+## 0.2.9 候选包与后续验证
+
+- 桌面和 Android 源码固定在本地提交 `de9e285`，未推送公开 monorepo。Windows NSIS 安装包、Android APK、macOS universal DMG 及含两端源码的 ZIP 位于 `output/delivery-0.2.9`；各自有 SHA-256 sidecar。`release.json` 仅在本地准备，尚未更新公开通道。
+- Android 29 项单元测试与 release 构建通过；versionCode 15；签名证书与 0.2.8 相同。桌面 36 项 Windows Rust 测试通过，NSIS 构建完成。
+- 私有 macOS CI `33994124465` 成功，源码提交 `5a9b7dd2ba54a1d4df6a393be320ef233b9f7ad9`。执行了 npm、Rust 测试、Intel/ARM 通用构建、DMG 挂载校验和 ad-hoc 签名检查；这些不替代实体 Mac 连接验收。首次运行只因 Rust 格式检查失败，已修正并重新构建。
+- 发布脚本补齐 0.2.9/Android 15、macOS manifest、Docs、观测器和清理工具安装。现有 Portal、Support、邮件配置保留；未知字段或关键端口漂移仍拒绝升级。Linux shell 自测和实际 Python 模板执行检查通过。完整安装仍需要原有独立 status 项目作为 `STATUS_SOURCE_DIR`，此依赖不能称为已由本仓库替代。
+- `retire_accounts.py` 默认预览，按唯一 UID 映射已准备好的新账号；保护当前联网账号、拒绝映射链、等待节点确认、重复运行跳过已删除账号。临时数据库演练通过；实际生产映射和删除尚未执行。
+- 15 账号、8 worker、300 次资料读取发现并修复 Windows CRT 文件锁争抢超时。Windows 复测 15 次登录成功、无断连，HTTP P95 1485 ms；Linux 复测 15 次登录成功、300 次身份匹配读取，27 次受控过载重试，P95 24.5 ms，整个登录/读取阶段 1.97 秒。证据 `load-check.json` / `linux-load-check.json`。这是临时 SQLite/loopback HTTP 测试，不是实际 VPN 吞吐量或真机全流程验收。
 
 截图位于本地未发布目录：`output/playwright/portal-node-docs.png`、`output/playwright/desktop-compact-connected.png`。其中使用的账号、节点和图表输入是隔离验收数据，不是生产实测。
