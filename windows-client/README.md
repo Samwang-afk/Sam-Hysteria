@@ -1,6 +1,16 @@
 # Sam's Hysteria2 desktop client
 
-Windows 10/11 x64 and macOS 11+ client with a tray/menu-bar icon and Rule/Global modes.
+Windows 10/11 x64 and macOS 11+ client with the Gen3 interface and Rule/Global modes. Closing the window disconnects and exits; failed cleanup prevents exit. The 0.2.7 update, session and process-cleanup protections remain in the native runtime.
+
+## Local verification
+
+Run `npm run dev -- --host 127.0.0.1 --port 1422` and open `http://127.0.0.1:1422/?preview=connected` for simulated UI interactions. The browser root explains that real sign-in requires the desktop runtime. Preview routes are development-only.
+
+Run `npm run build`, `npm test`, and the Rust tests below. With a Playwright CLI browser opened on that Vite origin, run `playwright-cli run-code --filename=windows-client/scripts/check-unified-runtime.js` from the repository root. The other `check-*.js` scripts use the opened origin too. These checks simulate the native bridge; they do not establish a VPN tunnel.
+
+Registration submits activation code, account name, four-character tag and password together to the 0.2.7 native command. Optional updates can be dismissed; required updates block new connections while still permitting disconnect. The package version supplies the displayed version.
+
+KL artwork works in both preview and desktop mode. Connection completion comes from the native runtime, never animation timing. Live rate charts use native upload/download counters; RTT and server load remain unavailable until the backend supplies them. Node descriptions remain backend-managed. Why/Specs live in United Portal Documentation.
 
 ## Windows
 

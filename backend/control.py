@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import portal
 from contextlib import closing, contextmanager
 
 
@@ -616,6 +617,9 @@ def seed_legacy_node_usage_rates(db):
 
 def apply_current_schema(db):
     execute_schema(db)
+    for statement in portal.SCHEMA.split(";"):
+        if statement.strip():
+            db.execute(statement)
     account_columns = table_columns(db, "accounts")
     additions = {
         "expires_at": "ALTER TABLE accounts ADD COLUMN expires_at INTEGER",
@@ -1029,6 +1033,7 @@ def store_account_password(
             raise ActivationError("password already set")
         raise ActivationError("account not found")
     db.execute("DELETE FROM account_sessions WHERE account_id = ?", (account_id,))
+    portal.invalidate(db, account_id)
     db.execute(
         "DELETE FROM migration_codes WHERE account_id = ? AND used_at IS NULL",
         (account_id,),
@@ -1621,12 +1626,14 @@ def hysteria_uri(node, credential):
     return f"hysteria2://{auth}@{host}:{THIRD_PARTY_PORT}/?{query}#{label}"
 
 
-def subscription_document(db_path, credential, timestamp=None):
+def subscription_document(db_path, credential, timestamp=None, auto=False):
     timestamp = now_ts() if timestamp is None else timestamp
     info = subscription_info(db_path, credential, timestamp)
     nodes = subscription_nodes(db_path, timestamp)
     if not nodes:
         raise NodeUnavailable
+    if auto:
+        nodes = nodes[:1]
     return info, "\n".join(hysteria_uri(node, credential) for node in nodes)
 
 
@@ -2276,6 +2283,7 @@ def account_disable(db_path, name, timestamp=None):
                     WHERE id = ?""",
                 (timestamp, revision, rows[0]["id"]),
             )
+            portal.invalidate(db, rows[0]["id"])
             db.commit()
         except Exception:
             db.rollback()
@@ -2404,6 +2412,9 @@ def account_cleanup_for_registration(
                 )
             ]
             revision = next_auth_revision(db)
+            portal.invalidate(db, account_id)
+            db.execute("DELETE FROM portal_emails WHERE account_id = ?", (account_id,))
+            db.execute("DELETE FROM portal_subscriptions WHERE account_id = ?", (account_id,))
             db.execute(
                 """UPDATE accounts
                       SET enabled = 1, disabled_at = NULL, disabled_revision = NULL,
@@ -5361,6 +5372,7 @@ class LimitedHTTPServer(http.server.ThreadingHTTPServer):
 
 def make_handler(cfg, master_key, public, runtime=None):
     central = runtime is not None
+    united = portal.Portal(sys.modules[__name__], cfg, master_key) if public and cfg.get("portal_origin") else None
     download_slots = threading.BoundedSemaphore(4)
     admin_state = AdminState() if public else None
     admin_login_slot = threading.BoundedSemaphore(1) if public else None
@@ -5512,7 +5524,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                     self.single_header("Host"),
                     self.single_header("X-Real-IP"),
                     self.single_header("X-Forwarded-Proto"),
-                    {cfg["api_host"], cfg["admin_host"], cfg["download_host"]},
+                    {cfg["api_host"], cfg["admin_host"], cfg["download_host"]} | ({united.host} if united else set()),
                 )
             except LookupError:
                 self.send_json(421, {"error": "misdirected request"})
@@ -5524,7 +5536,8 @@ def make_handler(cfg, master_key, public, runtime=None):
             admin_path = path == "/admin" or path.startswith("/admin/")
             admin_path = admin_path or path == "/nfc" or path.startswith("/nfc/")
             expected_host = (
-                cfg["admin_host"] if admin_path
+                united.host if united and hostname == united.host and (path in {"/", "/portal.js", "/Geist-Variable.woff2"} or path.startswith("/portal-api/"))
+                else cfg["admin_host"] if admin_path
                 else cfg["download_host"] if hostname == cfg["download_host"]
                 else cfg["api_host"]
             )
@@ -5545,6 +5558,9 @@ def make_handler(cfg, master_key, public, runtime=None):
 
         def source_address(self):
             return getattr(self, "_source_address", self.client_address[0])
+
+        def is_portal(self):
+            return united is not None and self.headers.get("Host") == united.host
 
         def maintenance_blocks_public_write(self):
             if not central:
@@ -5648,7 +5664,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             if not head_only:
                 self.wfile.write(body)
 
-        def read_form(self):
+        def read_form(self, max_body=MAX_BODY):
             media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if media_type != "application/x-www-form-urlencoded":
                 raise ValueError("invalid form")
@@ -5656,7 +5672,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:
                 raise ValueError("invalid form") from None
-            if length < 1 or length > MAX_BODY:
+            if length < 1 or length > max_body:
                 raise ValueError("invalid form")
             values = urllib.parse.parse_qs(
                 self.read_small_body(length).decode("utf-8"),
@@ -5751,7 +5767,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             connections_match = re.fullmatch(
                 r"/admin/account/([1-9][0-9]*)/connections", target.path
             )
-            if target.path != "/admin/" and not match and not connections_match:
+            if target.path != "/admin/" and not (united and target.path == "/admin/portal") and not match and not connections_match:
                 self.send_admin_not_found(head_only)
                 return True
             if not session:
@@ -5794,16 +5810,25 @@ def make_handler(cfg, master_key, public, runtime=None):
                 return True
             flash = admin_state.pop_flash(token)
             try:
-                if match:
+                if united and target.path == "/admin/portal":
+                    body = admin_page("United Portal", "账号、邮件及节点介绍", united.admin_panel(session["csrf"]), session["csrf"], flash)
+                elif match:
                     body = admin_account_page(
                         admin_account_detail(cfg["db"], int(match.group(1))),
                         session["csrf"],
                         flash,
                     )
+                    if united:
+                        text = body.decode("utf-8")
+                        start = text.index('<section><h2>迁移与登录</h2>')
+                        end = text.index('<section><h2>调整账号</h2>', start)
+                        body = (text[:start] + united.admin_panel(session["csrf"], int(match.group(1))) + text[end:]).encode("utf-8")
                 else:
                     body = admin_overview_page(
                         admin_overview(cfg["db"]), session["csrf"], flash
                     )
+                if united:
+                    body = body.replace(b'<nav class="nav">', b'<nav class="nav"><a class="button" href="/admin/portal">United Portal</a>', 1)
                 self.send_admin_html(200, body, head_only)
             except ValueError:
                 self.send_admin_not_found(head_only)
@@ -5892,6 +5917,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 "/admin/logout",
                 "/admin/codes",
             }
+            portal_action = re.fullmatch(r"/admin/portal/(create|reset|resend|disable|revoke-subscriptions|node-guide)", target.path) if united else None
             account_action = re.fullmatch(
                 r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset|cleanup|delete)",
                 target.path,
@@ -5909,6 +5935,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 and not account_action
                 and not device_action
                 and not node_action
+                and not portal_action
             ):
                 self.send_admin_not_found()
                 return True
@@ -5923,7 +5950,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 )
                 return True
             try:
-                form = self.read_form()
+                form = self.read_form(40000 if portal_action and portal_action.group(1) == "node-guide" else MAX_BODY)
             except RequestReadAborted:
                 return True
             except (ValueError, UnicodeError):
@@ -5957,7 +5984,15 @@ def make_handler(cfg, master_key, public, runtime=None):
                 )
                 return True
             try:
-                if target.path == "/admin/codes":
+                if portal_action:
+                    message = united.admin_action(portal_action.group(1), form)
+                    admin_state.set_flash(token, "success", message)
+                    redirect = "/admin/portal"
+                    action_name = "portal-" + portal_action.group(1)
+                    action_target = form.get("account_id", "new")
+                elif united and account_action and account_action.group(2) in {"migration-code", "password-reset"}:
+                    raise portal.Error("请使用邮箱验证和密码重置邮件。")
+                elif target.path == "/admin/codes":
                     code = form.get("code", "")
                     quota_gb = int(form.get("quota_gb", ""))
                     ttl_hours = int(form.get("ttl_hours", ""))
@@ -6102,8 +6137,14 @@ def make_handler(cfg, master_key, public, runtime=None):
                     file=sys.stderr,
                     flush=True,
                 )
+            except portal.Error as error:
+                admin_state.set_flash(token, "error", str(error))
+                redirect = "/admin/portal"
             except (ValueError, OverflowError):
-                if target.path == "/admin/codes":
+                if portal_action:
+                    message = "操作失败：请检查账号 ID、名称和额度。"
+                    redirect = "/admin/portal"
+                elif target.path == "/admin/codes":
                     message = "创建失败：激活码已存在，或格式、额度、有效期不正确"
                     redirect = "/admin/"
                 elif account_action and account_action.group(2) in {"quota", "topup"}:
@@ -6309,8 +6350,12 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             if not head_only:
                 self.wfile.write(body)
 
-        def send_subscription(self, credential, output_format, head_only=False):
-            info, document = subscription_document(cfg["db"], credential)
+        def send_subscription(
+            self, credential, output_format, auto=False, head_only=False
+        ):
+            info, document = subscription_document(
+                cfg["db"], credential, auto=auto
+            )
             body = document.encode("utf-8")
             if output_format == "base64":
                 body = base64.b64encode(body)
@@ -6456,12 +6501,21 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
             try:
                 credential = urllib.parse.unquote(target.path[len(prefix):])
                 query = urllib.parse.parse_qs(target.query, keep_blank_values=True)
-                if set(query) - {"format"} or len(query.get("format", [""])) != 1:
+                if (
+                    set(query) - {"format", "mode"}
+                    or len(query.get("format", [""])) != 1
+                    or len(query.get("mode", [""])) != 1
+                ):
                     raise ValueError
                 output_format = query.get("format", [""])[0]
+                mode = query.get("mode", [""])[0]
                 if output_format not in {"", "base64"}:
                     raise ValueError
-                self.send_subscription(credential, output_format, head_only)
+                if mode not in {"", "auto"}:
+                    raise ValueError
+                self.send_subscription(
+                    credential, output_format, mode == "auto", head_only
+                )
             except ValueError:
                 self.send_json(400, {"error": "invalid subscription format"}, head_only)
             except ActivationError:
@@ -6727,6 +6781,9 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
                             return
                     if self.maintenance_blocks_public_write():
                         return
+                    if self.is_portal():
+                        united.handle(self)
+                        return
                     if self.route_admin_post():
                         return
                     if self.route_v2_post():
@@ -6759,6 +6816,9 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
         def do_GET(self):
             if not self.central_guard():
                 return
+            if self.is_portal():
+                united.handle(self)
+                return
             path = urllib.parse.urlsplit(self.path).path
             if public and path == "/api/v2/profile":
                 with maintenance_lock(cfg["db"], False):
@@ -6790,6 +6850,9 @@ form.addEventListener("submit",async event=>{event.preventDefault();message.text
 
         def do_HEAD(self):
             if not self.central_guard():
+                return
+            if self.is_portal():
+                united.handle(self)
                 return
             if public and self.route_admin_get(head_only=True):
                 return
@@ -11093,6 +11156,12 @@ def self_test():
             encoded_subscription = response.read()
             assert encoded_subscription == base64.b64encode(expected_bytes)
             assert base64.b64decode(encoded_subscription, validate=True) == expected_bytes
+        with urllib.request.urlopen(subscription_url + "?mode=auto", timeout=2) as response:
+            auto_subscription = response.read().decode("utf-8")
+            assert auto_subscription == hysteria_uri(
+                eligible_subscription_nodes[0], api_result["connection"]["auth"]
+            )
+            assert len(auto_subscription.splitlines()) == 1
         subscription_head = urllib.request.Request(subscription_url, method="HEAD")
         with urllib.request.urlopen(subscription_head, timeout=2) as response:
             assert int(response.headers["Content-Length"]) == len(expected_bytes)
@@ -11101,6 +11170,11 @@ def self_test():
         try:
             urllib.request.urlopen(subscription_url + "?format=clash", timeout=2)
             raise AssertionError("invalid subscription format accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+        try:
+            urllib.request.urlopen(subscription_url + "?mode=unknown", timeout=2)
+            raise AssertionError("invalid subscription mode accepted")
         except urllib.error.HTTPError as error:
             assert error.code == 400
         try:

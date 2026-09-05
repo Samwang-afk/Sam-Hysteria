@@ -513,8 +513,9 @@ valid_host "$DOWNLOAD_HOST" || fail "invalid DOWNLOAD_HOST"
 [ "$API_HOST" != "$ADMIN_HOST" ] && [ "$API_HOST" != "$DOWNLOAD_HOST" ] && \
   [ "$ADMIN_HOST" != "$DOWNLOAD_HOST" ] || fail "the three hosts must be distinct"
 
-for file in control.py probe.py validate-migration.py backup-control.sh \
+for file in control.py portal.py check_portal.py probe.py validate-migration.py backup-control.sh \
   THIRD-PARTY-NOTICES.md \
+  static/portal/index.html static/portal/portal.js static/portal/Geist-Variable.woff2 static/portal/Geist-OFL.txt \
   static/admin/tabler.min.css static/admin/manrope-latin.woff2 \
   deploy/nginx.conf deploy/sam-control.service deploy/sam-probe.service \
   deploy/sam-probe.timer deploy/sam-control-backup.service \
@@ -572,7 +573,7 @@ if ! id samutcheck-monitor >/dev/null 2>&1; then
   useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin samutcheck-monitor
 fi
 
-install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/static/admin" "$DOWNLOAD_DIR"
+install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/static/admin" "$APP_DIR/static/portal" "$DOWNLOAD_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CONFIG_DIR/node-keys" "$STATE_DIR"
 install -d -m 0700 -o root -g root /var/backups/sam-control
@@ -580,6 +581,7 @@ install -d -m 0755 -o root -g root "$STATUS_ROOT/releases" "$STATUS_APP" /var/ww
 install -d -m 0750 -o root -g samutcheck-monitor "$STATUS_CONFIG_DIR"
 
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/control.py" self-test
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/check_portal.py"
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/probe.py" self-test
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SOURCE_DIR/validate-migration.py" --self-test
 
@@ -746,6 +748,7 @@ if [ -s "$STATE_DIR/control.db" ]; then
     "$SOURCE_DIR/control.py" "$validation_dir/control.py"
   install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$SOURCE_DIR/validate-migration.py" "$validation_dir/validate-migration.py"
+  install -m 0644 "$SOURCE_DIR/portal.py" "$validation_dir/portal.py"
   runuser -u "$SERVICE_USER" -- env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$validation_dir/validate-migration.py" "$STATE_DIR/control.db" >/dev/null
   rm -rf -- "$validation_dir"
   validation_dir=
@@ -787,6 +790,10 @@ elif [ -e /root/sam-control-initial-admin.txt ]; then
 fi
 
 install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
+install_atomic "$SOURCE_DIR/portal.py" "$APP_DIR/portal.py" 0644 root root
+for file in index.html portal.js Geist-Variable.woff2 Geist-OFL.txt; do
+  install_atomic "$SOURCE_DIR/static/portal/$file" "$APP_DIR/static/portal/$file" 0644 root root
+done
 install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
 install_atomic "$SOURCE_DIR/validate-migration.py" "$APP_DIR/validate-migration.py" 0755 root root
 install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root

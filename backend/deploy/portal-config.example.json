@@ -1,0 +1,11 @@
+{
+  "portal_origin": "https://united.samutcheck.pro",
+  "support_email": "support@samutcheck.pro",
+  "mail": {
+    "host": "smtp.resend.com",
+    "port": 465,
+    "username": "resend",
+    "password_file": "/etc/sam-control/mail-password",
+    "from": "accounts@samutcheck.pro"
+  }
+}

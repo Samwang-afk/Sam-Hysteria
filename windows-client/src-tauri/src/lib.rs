@@ -30,9 +30,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
 };
-use tauri::{
-    menu::MenuBuilder, tray::TrayIconBuilder, AppHandle, Emitter, Manager, RunEvent, WindowEvent,
-};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 #[cfg(target_os = "windows")]
 use windows::{
     core::PCWSTR,
@@ -3705,58 +3703,29 @@ fn set_mode(mode: String, app: AppHandle) -> Result<ClientState, String> {
     set_mode_impl(&app, mode)
 }
 
-fn tray_action(app: &AppHandle, id: &str) {
-    match id {
-        "show" => {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }
-        "connect" => {
-            let app = app.clone();
-            thread::spawn(move || {
-                let _ = start_connect(app.clone());
-                let _ = app.emit("runtime-updated", "connect");
-            });
-        }
-        "disconnect" => {
-            let app = app.clone();
-            thread::spawn(move || {
-                let gate = app.state::<LifecycleGate>();
-                if let Ok(_guard) = gate.0.lock() {
-                    let _ = disconnect_serialized(&app);
-                }
-                let _ = app.emit("runtime-updated", "disconnect");
-            });
-        }
-        "rule" | "global" => {
-            let app = app.clone();
-            let mode = id.to_string();
-            thread::spawn(move || {
-                let _ = set_mode_impl(&app, mode);
-                let _ = app.emit("runtime-updated", "mode");
-            });
-        }
-        "quit" => {
-            let gate = app.state::<LifecycleGate>();
-            let stopped = gate
-                .0
-                .lock()
-                .map(|_guard| stop_for_exit_serialized(app))
-                .unwrap_or(false);
-            if stopped {
-                app.exit(0);
-            } else {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                let _ = app.emit("runtime-updated", "error");
-            }
-        }
-        _ => {}
-    }
+#[tauri::command]
+fn logout(app: AppHandle) -> Result<ClientState, String> {
+    let gate = app.state::<LifecycleGate>();
+    let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+    disconnect_serialized(&app)?;
+    let (data_dir, mut settings) = {
+        let runtime = app.state::<Mutex<Runtime>>();
+        let runtime = runtime.lock().map_err(|_| "state lock failed")?;
+        (runtime.data_dir.clone(), runtime.settings.clone())
+    };
+    settings.selected_node_id.clear();
+    settings.known_node_configs.clear();
+    store_settings(&data_dir, &settings)?;
+    clear_stored_session(&data_dir)?;
+    clear_pending_auth(&data_dir);
+    let runtime_state = app.state::<Mutex<Runtime>>();
+    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+    runtime.session = None;
+    runtime.settings = settings;
+    runtime.migration_error.clear();
+    runtime.error.clear();
+    runtime.status = "stopped".into();
+    Ok(runtime.state())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3779,33 +3748,12 @@ pub fn run() {
             thread::spawn(move || profile_refresh_loop(account_app));
             let update_app = app.handle().clone();
             thread::spawn(move || update_check_loop(update_app));
-            let menu = MenuBuilder::new(app)
-                .text("show", "显示主窗口")
-                .separator()
-                .text("connect", "连接")
-                .text("disconnect", "断开")
-                .separator()
-                .text("rule", "Rule 模式")
-                .text("global", "Global 模式")
-                .separator()
-                .text("quit", "退出")
-                .build()?;
-            TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Sam's Hysteria2")
-                .menu(&menu)
-                .on_menu_event(|app, event| tray_action(app, event.id().as_ref()))
-                .build(app)?;
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(true) => {
                 let app = window.app_handle().clone();
                 thread::spawn(move || refresh_profile_quiet(&app));
-            }
-            WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                let _ = window.hide();
             }
             _ => {}
         })
@@ -3822,7 +3770,8 @@ pub fn run() {
             connect,
             disconnect,
             select_node,
-            set_mode
+            set_mode,
+            logout
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application");
