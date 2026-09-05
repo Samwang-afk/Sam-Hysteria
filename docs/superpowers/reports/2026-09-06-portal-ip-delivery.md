@@ -70,3 +70,40 @@ network switching, repeated operations and upgrade; Mac connection/login
 persistence/proxy restoration; Windows real connection/upgrade/exit cleanup;
 Shadowrocket/Hiddify imports still require their actual devices. These cannot
 be inferred from compilation, browser mocks or a server-side probe.
+
+## Final verification and download candidates
+
+- macOS run [33983505012](https://github.com/Samwang-afk/Sam-Hysteria-build/actions/runs/33983505012)
+  passed 32 native tests and built/verified the universal DMG, both architectures,
+  pinned runtime, embedded font/licenses and ad-hoc signatures. It is not Apple
+  Developer ID signed or notarized; actual Mac VPN behavior remains untested.
+- Desktop `check-unified-runtime.js` and `check-account-recovery.js` passed again
+  on the final local build using the mocked native bridge. The canonical preview
+  is available at `http://127.0.0.1:1422/`.
+- IP certificate `renew --dry-run` passed. Five production nodes report current
+  successful Hysteria/HTTPS probes; `hk_game` remains unselectable as before.
+- Profile serialization succeeded for all 18 enabled production accounts without
+  changing account data. Four have passwords; 14 cannot complete first password
+  setup until the deferred email service is available. No claim bypass was added.
+- Canonical and deployed control SHA-256:
+  `5d9f526a92b879a36e28abe4783b42b282b57d42d260b3ce930767186de2085d`;
+  Portal SHA-256: `9051023496ea88c065d0ad4f1cf6cfd7f274ff6929714279a14427b88c5165d8`.
+- Temporary production database copies and server transfer helpers were removed.
+  Full backups remain protected on the server. IP certificate configuration and
+  its renewal timer are persistent production components.
+- Candidate assets were fetched from the private draft build release, verified
+  and installed into the download directory. The old release manifest remains
+  unchanged. All four complete public downloads, SHA-256 sidecars and HTTP Range
+  byte comparisons passed from the local machine.
+
+| Candidate | SHA-256 |
+| --- | --- |
+| [Android 0.2.8, arm64](https://download.samutcheck.pro/files/Sam-Hysteria-0.2.8-arm64.apk) | `ec11bbcc176b63bed593bad54cfd3e02562f3758982077c000a4f9d482a2dfaa` |
+| [Windows 0.2.8, x64](https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.8-x64-setup.exe) | `bcdf1c1845d9ee4579f3110ec2610fbfc3da289b30f74b3fed925e967d149249` |
+| [macOS 0.2.8, universal](https://download.samutcheck.pro/files/Sam-Hysteria2-macOS-0.2.8-universal.dmg) | `6bd57d5a5513eea4e624d27b399a8d455657ab987852b5ebaf03fcccb52518a3` |
+| [Corresponding client/runtime source](https://download.samutcheck.pro/files/Sam-Hysteria-0.2.8-source.zip) | `adb8a84ab2886693880a01d41d47b44a762dd19a9094dd4c5bd95e4534165765` |
+
+Each URL has a matching `.sha256` URL. The source archive contains both client
+trees and pinned upstream runtime sources; it excludes backend operations,
+production data and signing credentials. These are device-acceptance candidates,
+not evidence that the OnePlus or Mac incident has been reproduced and resolved.
