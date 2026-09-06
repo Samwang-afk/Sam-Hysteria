@@ -20,8 +20,8 @@ android {
         applicationId = "win.niin.sam.hysteria"
         minSdk = 24
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.2.9"
+        versionCode = 16
+        versionName = "0.2.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {

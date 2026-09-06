@@ -25,7 +25,7 @@ def run():
         current, output = root / 'current.json', root / 'prepared.json'
         args = [current, output, 'api.example.com', 'admin.example.com', 'download.example.com',
                 'node.example.com:443', 'node.example.com', 'client.apk', 'a' * 64,
-                'source.zip', 'b' * 64, 'client.exe', 'c' * 64, '0.2.9', '0.2.9']
+                'source.zip', 'b' * 64, 'client.exe', 'c' * 64, '0.2.9', '0.2.10']
         execute(config_code, args)
         baseline = json.loads(output.read_text())
         settings = {'portal_origin': 'https://192.0.2.1', 'support_email': 'support@example.com',
@@ -50,11 +50,14 @@ def run():
         for artifact in artifacts:
             artifact.write_bytes(artifact.name.encode())
         manifest = root / 'release.json'
-        args = [manifest, 'download.example.com', '0.2.9', '0.2.9', '0.2.3', '15', *artifacts]
+        args = [manifest, 'download.example.com', '0.2.9', '0.2.10', '0.2.3', '16', *artifacts]
         execute(publish_code, args)
         execute(verify_code, args)
         data = json.loads(manifest.read_text(encoding='utf-8'))
         assert set(data['platforms']) == {'windows-x64', 'android-arm64', 'macos-universal'}
+        assert data['platforms']['android-arm64']['version'] == '0.2.10'
+        assert data['platforms']['android-arm64']['versionCode'] == 16
+        assert data['platforms']['windows-x64']['version'] == data['platforms']['macos-universal']['version'] == '0.2.9'
         assert data['platforms']['macos-universal']['sha256'] == hashlib.sha256(artifacts[2].read_bytes()).hexdigest()
         artifacts[2].write_bytes(b'changed package')
         execute(verify_code, args, expected=1)
