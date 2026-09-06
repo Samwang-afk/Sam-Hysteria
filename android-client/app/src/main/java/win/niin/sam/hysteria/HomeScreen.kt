@@ -134,24 +134,30 @@ internal fun SamTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composabl
     MaterialTheme(colorScheme = samColorScheme(dark), typography = ManropeTypography, content = content)
 }
 
-private val ManropeFamily = FontFamily(Font(R.font.manrope_variable))
+private val ManropeFamily = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) FontFamily(
+    Font(R.font.manrope_variable, weight = FontWeight.Normal),
+    Font(R.font.manrope_variable, weight = FontWeight.Medium),
+    Font(R.font.manrope_variable, weight = FontWeight.SemiBold),
+    Font(R.font.manrope_variable, weight = FontWeight.Bold),
+    Font(R.font.manrope_variable, weight = FontWeight.ExtraBold),
+) else FontFamily.SansSerif
 private val ManropeTypography = Typography().let { base ->
     Typography(
-        displayLarge = base.displayLarge.copy(fontFamily = ManropeFamily),
-        displayMedium = base.displayMedium.copy(fontFamily = ManropeFamily),
-        displaySmall = base.displaySmall.copy(fontFamily = ManropeFamily),
-        headlineLarge = base.headlineLarge.copy(fontFamily = ManropeFamily),
-        headlineMedium = base.headlineMedium.copy(fontFamily = ManropeFamily),
-        headlineSmall = base.headlineSmall.copy(fontFamily = ManropeFamily),
-        titleLarge = base.titleLarge.copy(fontFamily = ManropeFamily),
-        titleMedium = base.titleMedium.copy(fontFamily = ManropeFamily),
-        titleSmall = base.titleSmall.copy(fontFamily = ManropeFamily),
-        bodyLarge = base.bodyLarge.copy(fontFamily = ManropeFamily),
-        bodyMedium = base.bodyMedium.copy(fontFamily = ManropeFamily),
-        bodySmall = base.bodySmall.copy(fontFamily = ManropeFamily),
-        labelLarge = base.labelLarge.copy(fontFamily = ManropeFamily),
-        labelMedium = base.labelMedium.copy(fontFamily = ManropeFamily),
-        labelSmall = base.labelSmall.copy(fontFamily = ManropeFamily),
+        displayLarge = base.displayLarge.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        displayMedium = base.displayMedium.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        displaySmall = base.displaySmall.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        headlineLarge = base.headlineLarge.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        headlineMedium = base.headlineMedium.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        headlineSmall = base.headlineSmall.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        titleLarge = base.titleLarge.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        titleMedium = base.titleMedium.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.SemiBold),
+        titleSmall = base.titleSmall.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.SemiBold),
+        bodyLarge = base.bodyLarge.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        bodyMedium = base.bodyMedium.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        bodySmall = base.bodySmall.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.Medium),
+        labelLarge = base.labelLarge.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.SemiBold),
+        labelMedium = base.labelMedium.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.SemiBold),
+        labelSmall = base.labelSmall.copy(fontFamily = ManropeFamily, fontWeight = FontWeight.SemiBold),
     )
 }
 
@@ -504,7 +510,7 @@ private fun AccountEntryScreen(
             .navigationBarsPadding().imePadding().padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("登录 Sam's Hysteria2", color = MaterialTheme.colorScheme.onSurface, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold)
+        Text("登录 Sam's Hysteria2", color = MaterialTheme.colorScheme.onSurface, fontSize = 29.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text("使用完整账号和密码登录。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp, lineHeight = 22.sp)
         Spacer(Modifier.height(24.dp))
@@ -539,7 +545,7 @@ private fun AccountEntryScreen(
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
             if (loading) CircularProgressIndicator(Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
-            else Text("登录", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            else Text("登录", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
         }
         PortalLink("忘记密码或尚未设置密码？前往 Portal")
         TextButton(onClick = onBack, modifier = Modifier.align(Alignment.CenterHorizontally)) {
@@ -624,7 +630,7 @@ private fun NodeSelectorSheet(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding(),
         ) {
             Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp)) {
-                Text("选择线路", color = MaterialTheme.colorScheme.onSurface, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                Text("选择线路", color = MaterialTheme.colorScheme.onSurface, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(5.dp))
                 Text("仅在此 Android 设备上生效", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 if (error != null) {
