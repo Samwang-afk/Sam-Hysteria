@@ -60,7 +60,7 @@ Windows 现有候选包未做 Authenticode 签名，Mac 只有 ad-hoc 签名且�
 | ID | 项目 | 提前准备好 | 最后接入与验收 |
 | --- | --- | --- | --- |
 | E1 | 邮件与 Support | 发信配置、模板、绑定/认领/重置接口、单次令牌、错误提示、限速与隔离测试全部完成 | 配置发信服务及所需 SPF/DKIM/DMARC；验证实际收件、失效/重复点击；support@samutcheck.pro 转发至 wangmianhao2020@163.com，并确认以 Support 身份回复的通道 |
-| E2 | 域名 | Portal 保持 IP HTTPS 可用；域名 Nginx、证书获取、portal_origin 切换及回退命令准备好 | united.samutcheck.pro 指向 45.249.90.140；校验证书与续期；切换稳定入口；真实邮件链接、订阅导入和登录走正确 HTTPS 域名 |
+| E2 | 域名（已接入） | portal.samutcheck.pro 已指向 45.249.90.140，HTTPS / portal_origin 已切换；原 IP 与稳定入口跳转正常 | 域名证书、续期演练、真实 HTTPS 登录/退出及 Origin/CSRF 检查通过；实际邮件与第三方应用导入分别保留在 E1 / 12 |
 
 E1/E2 接入后仍要执行最后一遍真实烟雾检查，这是发布步骤，不是留到最后再补代码。邮件相关 DNS 记录也属于外部接入。
 

@@ -21,7 +21,9 @@ Back up the control database and existing app/config first. Install `control.py`
 
 Use a dedicated full migration backup, including domain observations, probe configuration and protected key material. The existing routine `backup-control.sh` deliberately removes domain observations and does not copy `probe.json`; it is not sufficient by itself for a full migration rollback. Restore-test the dedicated backup before the production write window.
 
-Provision DNS and HTTPS for `united.samutcheck.pro`, then add `deploy/nginx-portal.conf` to Nginx alongside the existing central configuration. Run `nginx -t` before reload. The Portal virtual host only exposes the Portal UI/API, and does not expose admin or node-agent APIs. Admin remains on its existing host.
+Provision DNS and HTTPS for `portal.samutcheck.pro`, then add `deploy/nginx-portal.conf` to Nginx alongside the existing central configuration. Run `nginx -t` before reload. The Portal virtual host only exposes the Portal UI/API, and does not expose admin or node-agent APIs. Admin remains on its existing host.
+
+Production switched to `https://portal.samutcheck.pro` on 2026-09-06. `deploy/nginx-portal-ip.conf` now redirects the previous IP entry to this hostname; keep its IP certificate renewal enabled for HTTPS redirects. The domain certificate uses the existing Certbot webroot renewal timer and Nginx reload hook. The stable client entry `https://download.samutcheck.pro/portal` follows `portal_origin`; existing subscription URLs remain on `samutcheck.pro`. Users with an IP-host browser session sign in again on the new hostname.
 
 `portal_origin` enables Portal routes and adds the United Portal admin page. Omit it to keep the previous admin/UI routes. Disabling Portal is not a reason to downgrade the database or delete added tables. No installer automatically buys mail service, changes DNS or enables the new virtual host.
 
