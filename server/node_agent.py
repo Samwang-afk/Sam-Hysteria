@@ -1251,7 +1251,11 @@ class NodeAgent:
             ]
         if not device_ids:
             return False
-        self._stats_request("/kick", "POST", device_ids)
+        # Hysteria retains offline kicks and consumes them on the next connection.
+        online = self.validate_online(self._stats_json("/online"))
+        connected = [device_id for device_id in device_ids if device_id in online]
+        if connected:
+            self._stats_request("/kick", "POST", connected)
         with closing(db_connect(self.cfg["db"])) as db:
             db.executemany(
                 "DELETE FROM kick_pending WHERE device_id = ?",
@@ -2749,6 +2753,7 @@ def self_test():
             assert cutover_payload["traffic"] == {}
             assert cutover_payload["online"] == {}
             traffic_blocks.clear()
+            state["online"][blocked_device] = 1
             assert agent.send_once()
             traffic_blocks.append(device)
             try:
@@ -2760,6 +2765,23 @@ def self_test():
             assert agent.flush_kicks()
             assert state["kicks"] == [[blocked_device]]
             state["kicks"].clear()
+            del state["online"][blocked_device]
+            with closing(db_connect(config["db"])) as db:
+                db.execute(
+                    "INSERT INTO kick_pending (device_id) VALUES (?)",
+                    (blocked_device,),
+                )
+            state["fail_online"] = True
+            try:
+                agent.flush_kicks()
+                raise AssertionError("kick proceeded without online state")
+            except OSError:
+                pass
+            state["fail_online"] = False
+            assert agent.flush_kicks()
+            assert state["kicks"] == [], "offline kick would poison the next connection"
+            with closing(db_connect(config["db"])) as db:
+                assert db.execute("SELECT COUNT(*) FROM kick_pending").fetchone()[0] == 0
 
             bulk_kicks = [
                 f"bulk_{index:05d}" + "x" * 118 for index in range(9000)
@@ -2770,10 +2792,13 @@ def self_test():
                     "INSERT INTO kick_pending (device_id) VALUES (?)",
                     ((device_id,) for device_id in bulk_kicks),
                 )
+            previous_online = state["online"]
+            state["online"] = {device_id: 1 for device_id in bulk_kicks[:4000]}
             while agent.flush_kicks():
                 pass
             assert all(len(batch) <= KICK_BATCH_LIMIT for batch in state["kicks"])
-            assert [item for batch in state["kicks"] for item in batch] == bulk_kicks
+            assert [item for batch in state["kicks"] for item in batch] == bulk_kicks[:4000]
+            state["online"] = previous_online
             with closing(db_connect(config["db"])) as db:
                 assert db.execute(
                     "SELECT COUNT(*) FROM kick_pending"
