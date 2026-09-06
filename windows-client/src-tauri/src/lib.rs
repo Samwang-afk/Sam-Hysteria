@@ -2064,14 +2064,12 @@ fn restore_proxy(owner: &ProxyOwner) -> Result<(), String> {
             }
         }
     }
-    if let Err(error) = networksetup_admin(&commands) {
-        errors.push(error);
-    }
+    networksetup_admin(&commands)?;
     let mut disable_commands = Vec::new();
     for service in &current_services {
         for kind in ["web", "secure", "socks"] {
             match read_proxy(service, kind) {
-                Ok(current) if is_owner_endpoint(&current, owner.port) => {
+                Ok(current) if current.enabled && is_owner_endpoint(&current, owner.port) => {
                     if let Err(error) =
                         push_proxy_state(&mut disable_commands, service, kind, false)
                     {
@@ -2431,7 +2429,7 @@ fn create_kill_on_close_job(child: &Child) -> Result<HANDLE, String> {
     Ok(job)
 }
 
-fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
+fn check_core_config(binary: &Path, config: &Path) -> Result<(), String> {
     let checked = Command::new(binary)
         .args(["check", "-c"])
         .arg(config)
@@ -2443,6 +2441,11 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     if !checked.status.success() {
         return Err(String::from_utf8_lossy(&checked.stderr).trim().to_string());
     }
+    Ok(())
+}
+
+fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
+    check_core_config(binary, config)?;
     let mut command = Command::new(binary);
     command
         .args(["run", "-c"])
@@ -2496,6 +2499,158 @@ fn local_api_ready(client: &Client, api_port: u16, api_secret: &str) -> bool {
         .bearer_auth(api_secret)
         .send()
         .is_ok_and(|response| response.status().is_success())
+}
+
+#[cfg(target_os = "macos")]
+fn reload_core(
+    core: &mut CoreProcess,
+    binary: &Path,
+    config: &Value,
+    api_port: u16,
+    api_secret: &str,
+) -> Result<(), String> {
+    write_private_file(
+        &core.config,
+        &serde_json::to_vec(config).map_err(|error| error.to_string())?,
+    )?;
+    check_core_config(binary, &core.config)?;
+    if core
+        .child
+        .try_wait()
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("VPN Core exited during node switch".into());
+    }
+    // SIGHUP keeps the process identity and system proxy owner intact.
+    let signal = Command::new("/bin/kill")
+        .args(["-HUP", &core.child.id().to_string()])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !signal.status.success() {
+        return Err("Could not reload VPN Core".into());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if core
+            .child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("VPN Core exited during node switch".into());
+        }
+        // A new secret distinguishes the reloaded core from the old listener.
+        if local_api_ready(&client, api_port, api_secret) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("VPN Core reload timed out".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_candidate(
+    app: &AppHandle,
+    old_session: &Session,
+    old_settings: &Settings,
+    candidate: Session,
+    new_settings: Settings,
+) -> Result<ClientState, String> {
+    let resources = app
+        .path()
+        .resource_dir()
+        .map_err(|error| error.to_string())?;
+    let binary = resources.join("binaries/sing-box");
+    verify_core(&binary)?;
+    let (config_path, proxy_port, api_port, data_dir) = {
+        let state = app.state::<Mutex<Runtime>>();
+        let runtime = state.lock().map_err(|_| "state lock failed")?;
+        let core = runtime.core.as_ref().ok_or("VPN Core is not running")?;
+        (
+            core.config.clone(),
+            core.proxy
+                .as_ref()
+                .ok_or("Missing system proxy owner")?
+                .owner
+                .port,
+            runtime.api_port,
+            runtime.data_dir.clone(),
+        )
+    };
+    let mut previous: Value =
+        serde_json::from_slice(&fs::read(&config_path).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let secret = random_hex(24)?;
+    let rollback_secret = random_hex(24)?;
+    previous["experimental"]["clash_api"]["secret"] = json!(rollback_secret);
+    let config = make_config(
+        &candidate,
+        &new_settings.mode,
+        api_port,
+        proxy_port,
+        &secret,
+        &resources.join("rules/geosite-cn.srs"),
+        &resources.join("rules/geoip-cn.srs"),
+    )?;
+    set_status(app, "reconnecting");
+    let mut core = app
+        .state::<Mutex<Runtime>>()
+        .lock()
+        .map_err(|_| "state lock failed")?
+        .core
+        .take()
+        .ok_or("VPN Core is not running")?;
+    let result = reload_core(&mut core, &binary, &config, api_port, &secret).and_then(|()| {
+        persist_session_settings(&data_dir, Some(old_session), &candidate, &new_settings)
+    });
+    let rollback = result
+        .as_ref()
+        .err()
+        .map(|_| reload_core(&mut core, &binary, &previous, api_port, &rollback_secret));
+    let state = app.state::<Mutex<Runtime>>();
+    let mut runtime = state.lock().map_err(|_| "state lock failed")?;
+    let active_secret = if result.is_ok() {
+        secret
+    } else {
+        rollback_secret
+    };
+    install_ready_core(
+        &mut runtime,
+        ReadyCore {
+            core,
+            api_port,
+            api_secret: active_secret,
+        },
+    );
+    match (result, rollback) {
+        (Ok(()), _) => {
+            runtime.session = Some(candidate);
+            runtime.settings = new_settings;
+            runtime.migration_error.clear();
+            runtime.error.clear();
+            Ok(runtime.state())
+        }
+        (Err(error), Some(Ok(()))) => {
+            runtime.session = Some(old_session.clone());
+            runtime.settings = old_settings.clone();
+            runtime.error = restored_switch_error(&error);
+            Err(runtime.error.clone())
+        }
+        (Err(error), Some(Err(restore_error))) => {
+            runtime.status = "error".into();
+            runtime.error = unrecoverable_switch_error(&error, &restore_error);
+            Err(runtime.error.clone())
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2919,6 +3074,7 @@ fn unrecoverable_switch_error(target_error: &str, restore_error: &str) -> String
     format!("切换线路失败：{target_error}；恢复原线路也失败：{restore_error}")
 }
 
+#[cfg(target_os = "windows")]
 fn restore_previous_core(
     app: &AppHandle,
     old_session: &Session,
@@ -2980,33 +3136,39 @@ fn apply_candidate_serialized(
         return Ok(runtime.state());
     }
 
-    set_status(app, "reconnecting");
-    if let Err(error) = stop_running_core(app) {
+    #[cfg(target_os = "macos")]
+    return apply_macos_candidate(app, old_session, old_settings, candidate, new_settings);
+
+    #[cfg(target_os = "windows")]
+    {
+        set_status(app, "reconnecting");
+        if let Err(error) = stop_running_core(app) {
+            let runtime_state = app.state::<Mutex<Runtime>>();
+            let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+            runtime.status = "connected".into();
+            runtime.error = restored_switch_error(&error);
+            return Ok(runtime.state());
+        }
+        set_status(app, "tunneling");
+        let ready = match start_core_ready(app, &candidate, &new_settings.mode, &data_dir) {
+            Ok(ready) => ready,
+            Err(error) => return restore_previous_core(app, old_session, old_settings, &error),
+        };
+        if let Err(error) =
+            persist_session_settings(&data_dir, Some(old_session), &candidate, &new_settings)
+        {
+            drop(ready);
+            return restore_previous_core(app, old_session, old_settings, &error);
+        }
         let runtime_state = app.state::<Mutex<Runtime>>();
         let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-        runtime.status = "connected".into();
-        runtime.error = restored_switch_error(&error);
-        return Ok(runtime.state());
+        runtime.session = Some(candidate);
+        runtime.settings = new_settings;
+        runtime.migration_error.clear();
+        install_ready_core(&mut runtime, ready);
+        runtime.error.clear();
+        Ok(runtime.state())
     }
-    set_status(app, "tunneling");
-    let ready = match start_core_ready(app, &candidate, &new_settings.mode, &data_dir) {
-        Ok(ready) => ready,
-        Err(error) => return restore_previous_core(app, old_session, old_settings, &error),
-    };
-    if let Err(error) =
-        persist_session_settings(&data_dir, Some(old_session), &candidate, &new_settings)
-    {
-        drop(ready);
-        return restore_previous_core(app, old_session, old_settings, &error);
-    }
-    let runtime_state = app.state::<Mutex<Runtime>>();
-    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
-    runtime.session = Some(candidate);
-    runtime.settings = new_settings;
-    runtime.migration_error.clear();
-    install_ready_core(&mut runtime, ready);
-    runtime.error.clear();
-    Ok(runtime.state())
 }
 
 fn connect_serialized(app: &AppHandle) -> Result<ClientState, String> {
@@ -4589,7 +4751,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.9");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.11");
     }
 
     #[test]
@@ -4761,6 +4923,71 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_switch_reloads_same_process_and_port_without_system_proxy_changes() {
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/binaries/sing-box");
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let path =
+            std::env::temp_dir().join(format!("sam-reload-{}.json", random_hex(12).unwrap()));
+        let mut config = json!({
+            "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": proxy_port}],
+            "outbounds": [{"type": "direct", "tag": "node-0"}],
+            "experimental": {"clash_api": {"external_controller": format!("127.0.0.1:{api_port}"), "secret": "initial"}}
+        });
+        write_private_file(&path, &serde_json::to_vec(&config).unwrap()).unwrap();
+        drop((api_listener, proxy_listener));
+        let mut core = spawn_core(&binary, &path).unwrap();
+        let pid = core.child.id();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !local_api_ready(&client, api_port, "initial") {
+            assert!(Instant::now() < deadline, "initial core did not start");
+            thread::sleep(Duration::from_millis(100));
+        }
+        for index in 1..=10 {
+            let secret = format!("reload-{index}");
+            let tag = format!("node-{index}");
+            config["outbounds"][0]["tag"] = json!(tag);
+            config["experimental"]["clash_api"]["secret"] = json!(secret);
+            reload_core(&mut core, &binary, &config, api_port, &secret).unwrap();
+            assert_eq!(core.child.id(), pid);
+            assert!(
+                core.proxy.is_none(),
+                "reload must not acquire system proxy permissions"
+            );
+            assert!(std::net::TcpStream::connect(("127.0.0.1", proxy_port)).is_ok());
+            let proxies: Value = client
+                .get(format!("http://127.0.0.1:{api_port}/proxies"))
+                .bearer_auth(&secret)
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert!(
+                proxies["proxies"].get(&tag).is_some(),
+                "old listener must not count as reloaded"
+            );
+        }
+        let mut invalid = config.clone();
+        invalid["outbounds"][0]["type"] = json!("invalid-test-outbound");
+        assert!(reload_core(&mut core, &binary, &invalid, api_port, "invalid").is_err());
+        assert!(
+            local_api_ready(&client, api_port, "reload-10"),
+            "invalid config must leave old core running"
+        );
+        config["experimental"]["clash_api"]["secret"] = json!("rollback");
+        reload_core(&mut core, &binary, &config, api_port, "rollback").unwrap();
+        assert_eq!(core.child.id(), pid);
     }
 
     #[cfg(target_os = "macos")]

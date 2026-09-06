@@ -664,15 +664,23 @@ async function selectNode(nodeId: string, switching: boolean): Promise<void> {
   document.getElementById("node-picker")!.inert = true;
   if (switching) render();
   try {
-    if (switching) { state = await call<ClientState>("disconnect"); await exitMotion; }
+    if (switching) {
+      if (!/Mac/i.test(navigator.platform)) state = await call<ClientState>("disconnect");
+      await exitMotion;
+    }
     state = await call<ClientState>("select_node", { nodeId });
     changed = true;
   }
   catch (error) {
     try { state = await call<ClientState>("get_state"); } catch { /* preserve last snapshot */ }
     openModal({ title: "Node was not changed", body: String(error), primary: "Try another", secondary: "Close", onPrimary: () => { closeModal(); void openNodes(); }, onSecondary: closeModal });
-  } finally { if (switching) await exitMotion; nodesOpen = false; localAction = null; render(); }
-  if (changed && switching && run === operation) {
+  } finally {
+    if (switching) await exitMotion;
+    nodesOpen = false; localAction = null;
+    if (changed && switching && state?.status === "connected") syncConnectionMotion("connecting");
+    render();
+  }
+  if (changed && switching && state?.status !== "connected" && run === operation) {
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     if (run === operation) await startConnection();
   }
