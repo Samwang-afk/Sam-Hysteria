@@ -5479,7 +5479,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 "/admin/logout",
                 "/admin/codes",
             }
-            portal_action = re.fullmatch(r"/admin/portal/(create|reset|resend|disable|revoke-subscriptions|node-guide)", target.path) if united else None
+            portal_action = re.fullmatch(r"/admin/portal/(create|reset|resend|disable|revoke-subscriptions|node-guide|support-reply)", target.path) if united else None
             account_action = re.fullmatch(
                 r"/admin/account/([1-9][0-9]*)/(quota|topup|expiry|migration-code|password-reset|cleanup|delete)",
                 target.path,
@@ -5512,7 +5512,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 )
                 return True
             try:
-                form = self.read_form(40000 if portal_action and portal_action.group(1) == "node-guide" else MAX_BODY)
+                form = self.read_form(40000 if portal_action and portal_action.group(1) in {"node-guide", "support-reply"} else MAX_BODY)
             except RequestReadAborted:
                 return True
             except (ValueError, UnicodeError):
@@ -5551,7 +5551,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                     admin_state.set_flash(token, "success", message)
                     redirect = "/admin/portal"
                     action_name = "portal-" + portal_action.group(1)
-                    action_target = form.get("account_id", "new")
+                    action_target = form.get("email_id", "") if portal_action.group(1) == "support-reply" else form.get("account_id", "new")
                 elif account_action and account_action.group(2) in {"migration-code", "password-reset", "cleanup", "quota", "expiry"}:
                     raise portal.Error("请使用邮箱验证和密码重置邮件。")
                 elif target.path == "/admin/codes":
@@ -6020,7 +6020,7 @@ def make_handler(cfg, master_key, public, runtime=None):
                 raise ValueError
             return data
 
-        def read_node_body(self):
+        def read_node_body(self, max_body=NODE_MAX_BODY):
             if (
                 self.headers.get_all("Transfer-Encoding")
                 or self.headers.get_all("Content-Encoding")
@@ -6031,7 +6031,7 @@ def make_handler(cfg, master_key, public, runtime=None):
             if not length_text.isascii() or not length_text.isdecimal():
                 raise ValueError
             length = int(length_text)
-            if str(length) != length_text or not 1 <= length <= NODE_MAX_BODY:
+            if str(length) != length_text or not 1 <= length <= max_body:
                 raise ValueError
             return self.read_small_body(length)
 
@@ -7676,6 +7676,10 @@ def self_test():
         validate_download_artifacts(cfg, require_windows=True)
         legacy_cfg = dict(cfg)
         legacy_cfg.pop("download_android_version")
+        for field, suffix, content in (("download_apk", "arm64.apk", apk_data), ("download_source", "source.zip", source_data)):
+            legacy_cfg[field] = os.path.join(tmp, f"Sam-Hysteria-{CLIENT_RELEASE_VERSION}-{suffix}")
+            with open(legacy_cfg[field], "wb") as artifact:
+                artifact.write(content)
         validate_download_artifacts(legacy_cfg, require_windows=True)
         for invalid_artifacts in (
             {**cfg, "download_version": "0.2.2"},

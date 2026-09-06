@@ -59,7 +59,7 @@ Windows 现有候选包未做 Authenticode 签名，Mac 只有 ad-hoc 签名且�
 
 | ID | 项目 | 提前准备好 | 最后接入与验收 |
 | --- | --- | --- | --- |
-| E1 | 邮件与 Support | Resend SMTP 已接入；TLS 登录及验收邮件被 SMTP 接受；原有绑定/认领/重置、单次令牌和隔离测试已具备 | 现有 Key 仅发信权限，待 Full access Key 完成 Resend Receiving；验证实际入箱、验证/重置链接及 Support 转发至 163、以 Support 身份回复 |
+| E1 | 邮件与 Support | Resend SMTP 已接入并接受验收邮件；Support 签名 Webhook、原邮件转发、Admin 收件及回复已部署，收信保持未启用；九项后端检查通过 | 现有 Key 仅发信权限，待 Full access Key 配置 Resend Receiving；验证实际入箱、验证/重置链接及 Support 转发至 163、以 Support 身份回复 |
 | E2 | 域名（已接入） | portal.samutcheck.pro 已指向 45.249.90.140，HTTPS / portal_origin 已切换；原 IP 与稳定入口跳转正常 | 域名证书、续期演练、真实 HTTPS 登录/退出及 Origin/CSRF 检查通过；实际邮件与第三方应用导入分别保留在 E1 / 12 |
 
 E1/E2 接入后仍要执行最后一遍真实烟雾检查，这是发布步骤，不是留到最后再补代码。邮件相关 DNS 记录也属于外部接入。

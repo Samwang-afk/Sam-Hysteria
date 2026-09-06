@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import html
+import http.client
 import http.cookies
 import json
 import os
@@ -12,9 +13,11 @@ import smtplib
 import sqlite3
 import ssl
 import time
+import threading
 import urllib.parse
 from contextlib import closing
 from email.message import EmailMessage
+from email.utils import parseaddr
 
 
 SCHEMA = """
@@ -56,6 +59,15 @@ CREATE TABLE IF NOT EXISTS node_benchmarks (
  sampled_at INTEGER NOT NULL, rtt_ms INTEGER, response_ms INTEGER, download_bps INTEGER,
  source TEXT NOT NULL, PRIMARY KEY(node_id, sampled_at)
 );
+CREATE TABLE IF NOT EXISTS support_inbox (
+ email_id TEXT PRIMARY KEY, sender TEXT NOT NULL, reply_to TEXT NOT NULL,
+ subject TEXT NOT NULL, message_id TEXT NOT NULL, body TEXT NOT NULL,
+ received_at INTEGER NOT NULL, forwarded_at INTEGER, replied_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS support_replies (
+ email_id TEXT NOT NULL REFERENCES support_inbox(email_id), body_hash TEXT NOT NULL,
+ sent_at INTEGER NOT NULL, PRIMARY KEY(email_id, body_hash)
+);
 """
 
 
@@ -89,6 +101,9 @@ def invalidate(db, account_id):
 
 
 class Portal:
+    # ponytail: one mail operation per process; use a worker queue above friend-group volume.
+    support_lock = threading.Lock()
+
     def __init__(self, core, cfg, master_key):
         self.core, self.cfg, self.key = core, cfg, master_key
         self.origin = cfg['portal_origin']
@@ -133,6 +148,163 @@ class Portal:
     def mail_ready(self):
         settings = self.cfg.get('mail', {})
         return all(settings.get(key) for key in ('host', 'username', 'password_file', 'from'))
+
+    def support_ready(self):
+        return all(self.cfg.get('resend_receive', {}).get(key) for key in ('api_key_file', 'webhook_secret_file', 'forward_to'))
+
+    def resend_api(self, path, data=None, idempotency=None):
+        try:
+            with open(self.cfg['resend_receive']['api_key_file'], encoding='utf-8') as source:
+                key = source.read().strip()
+            headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'UnitedPortal/1.0'}
+            if idempotency:
+                headers['Idempotency-Key'] = idempotency
+            connection = http.client.HTTPSConnection('api.resend.com', timeout=12)
+            try:
+                connection.request('POST' if data is not None else 'GET', path, json.dumps(data).encode() if data is not None else None, headers)
+                response = connection.getresponse()
+                raw = response.read(2 * 1024 ** 2 + 1)
+                if response.status not in (200, 201) or len(raw) > 2 * 1024 ** 2:
+                    raise ValueError
+                result = json.loads(raw)
+                if not isinstance(result, dict):
+                    raise ValueError
+                return result
+            finally:
+                connection.close()
+        except (OSError, http.client.HTTPException, ValueError, KeyError):
+            raise Error('Resend is unavailable. Please retry later.', 503) from None
+
+    def receive_support(self, raw, headers, timestamp=None):
+        if not self.support_ready():
+            raise Error('Support receiving is not configured.', 503)
+        now = int(time.time()) if timestamp is None else timestamp
+        try:
+            with open(self.cfg['resend_receive']['webhook_secret_file'], encoding='ascii') as source:
+                secret = source.read().strip()
+            event_id, sent_at, signatures = (headers[name] for name in ('svix-id', 'svix-timestamp', 'svix-signature'))
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', event_id) or not re.fullmatch(r'[0-9]{1,12}', sent_at) or abs(now - int(sent_at)) > 300 or len(signatures) > 2048 or not secret.startswith('whsec_'):
+                raise ValueError
+            key = base64.b64decode(secret[6:] + '=' * (-len(secret[6:]) % 4), validate=True)
+            if len(key) < 16:
+                raise ValueError
+            expected = base64.b64encode(hmac.digest(key, (event_id + '.' + sent_at + '.').encode() + raw, 'sha256')).decode()
+            if not any(hmac.compare_digest(signature, 'v1,' + expected) for signature in signatures.split()):
+                raise ValueError
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Error('Invalid webhook signature.', 403) from None
+        if event.get('type') != 'email.received':
+            return {'ignored': True}
+        data = event.get('data')
+        email_id = data.get('email_id') if isinstance(data, dict) else None
+        if not isinstance(email_id, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', email_id):
+            raise Error('Invalid received email.')
+        if not self.support_lock.acquire(blocking=False):
+            raise Error('Mail processing is busy. Retry later.', 503)
+        try:
+            with self.db() as db:
+                existing = db.execute('SELECT forwarded_at FROM support_inbox WHERE email_id = ?', (email_id,)).fetchone()
+            if existing and existing['forwarded_at'] is not None:
+                return {'ok': True}
+            mail = self.resend_api('/emails/receiving/' + email_id + '?html_format=cid')
+            recipients = mail.get('to')
+            if mail.get('id') != email_id or not isinstance(recipients, list) or any(not isinstance(value, str) for value in recipients):
+                raise Error('Invalid received email metadata.', 503)
+            if self.support not in [parseaddr(value)[1].lower() for value in recipients]:
+                return {'ignored': True}
+            if not isinstance(mail.get('from'), str):
+                raise Error('Invalid sender address.')
+            sender = email_address(parseaddr(mail['from'])[1])
+            reply_to = mail.get('reply_to') or [sender]
+            if not isinstance(reply_to, list) or not isinstance(reply_to[0], str):
+                raise Error('Invalid reply address.')
+            reply_to = email_address(parseaddr(reply_to[0])[1])
+            subject = ' '.join(str(mail.get('subject') or '(no subject)').splitlines())[:200]
+            message_id = mail.get('message_id', '')
+            if not isinstance(message_id, str) or message_id and not re.fullmatch(r'<[^<>\s]{1,990}>', message_id):
+                raise Error('Invalid email message ID.')
+            body = mail.get('text') or 'HTML-only email. Open the original message in the forwarded email.'
+            if not isinstance(body, str):
+                raise Error('Invalid email body.')
+            body = body[:10000]
+            with self.db() as db:
+                db.execute('INSERT OR IGNORE INTO support_inbox(email_id,sender,reply_to,subject,message_id,body,received_at) VALUES (?,?,?,?,?,?,?)',
+                           (email_id, sender, reply_to, subject, message_id, body, now))
+            attachment = self.support_original(mail)
+            text = 'From: ' + sender + '\nReply address: ' + reply_to + '\n\n' + body + '\n\n'
+            text += ('The complete email, including attachments, is attached as original.eml.' if attachment else 'The original exceeds the 24 MiB automatic forwarding limit. View it in Resend Receiving: https://resend.com/emails')
+            text += '\nReply as Support: ' + self.cfg['admin_origin'] + '/admin/portal#support-' + email_id
+            forwarded = {'from':self.support, 'to':[email_address(self.cfg['resend_receive']['forward_to'])], 'reply_to':reply_to,
+                         'subject':'[Support] ' + subject, 'text':text}
+            if attachment:
+                forwarded['attachments'] = [attachment]
+            sent = self.resend_api('/emails', forwarded, 'support-forward/' + email_id)
+            if not isinstance(sent.get('id'), str):
+                raise Error('Resend did not accept the forwarded email.', 503)
+            with self.db() as db:
+                db.execute('UPDATE support_inbox SET forwarded_at = ? WHERE email_id = ?', (now, email_id))
+                self.audit(db, None, 'support-forwarded:' + email_id)
+            return {'ok': True}
+        finally:
+            self.support_lock.release()
+
+    def support_original(self, mail):
+        try:
+            url = urllib.parse.urlsplit(mail['raw']['download_url'])
+            if url.scheme != 'https' or not url.hostname or not url.hostname.endswith(('.resend.com', '.cloudfront.net')) or url.port not in (None, 443) or url.username or url.password or url.fragment:
+                raise ValueError
+            connection = http.client.HTTPSConnection(url.hostname, timeout=12)
+            try:
+                connection.request('GET', urllib.parse.urlunsplit(('', '', url.path, url.query, '')))
+                response = connection.getresponse()
+                if response.status != 200:
+                    raise ValueError
+                limit = 24 * 1024 ** 2
+                if int(response.getheader('Content-Length', '0')) > limit:
+                    return None
+                raw = response.read(limit + 1)
+                if len(raw) > limit:
+                    return None
+                if not raw:
+                    raise ValueError
+                return {'filename':'original.eml', 'content':base64.b64encode(raw).decode(), 'content_type':'message/rfc822'}
+            finally:
+                connection.close()
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            raise Error('Original email is unavailable. Retry later.', 503) from None
+
+    def reply_support(self, email_id, body):
+        if not self.support_ready():
+            raise Error('Support receiving is not configured.', 503)
+        if not isinstance(body, str) or not 1 <= len(body.strip()) <= 2000 or any(ord(char) < 32 and char not in '\n\r\t' for char in body):
+            raise Error('回复正文须为 1–2000 字。')
+        body = body.strip()
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        if not self.support_lock.acquire(blocking=False):
+            raise Error('邮件正在处理，请稍后重试。', 503)
+        try:
+            with self.db() as db:
+                row = db.execute('SELECT * FROM support_inbox WHERE email_id = ?', (email_id,)).fetchone()
+                if not row:
+                    raise Error('来信不存在。', 404)
+                if db.execute('SELECT 1 FROM support_replies WHERE email_id = ? AND body_hash = ?', (email_id, digest)).fetchone():
+                    return '相同回复已提交，请勿重复发送。'
+            sent = self.resend_api('/emails', {'from':self.support, 'to':[row['reply_to']], 'reply_to':self.support,
+                'subject':'Re: ' + row['subject'], 'text':body, 'headers':{'In-Reply-To':row['message_id'], 'References':row['message_id']} if row['message_id'] else {}},
+                'support-reply/' + email_id + '/' + digest)
+            if not isinstance(sent.get('id'), str):
+                raise Error('Resend did not accept the reply.', 503)
+            with self.db() as db:
+                now = int(time.time())
+                db.execute('INSERT INTO support_replies VALUES (?,?,?)', (email_id, digest, now))
+                db.execute('UPDATE support_inbox SET replied_at = ? WHERE email_id = ?', (now, email_id))
+                self.audit(db, None, 'support-replied:' + email_id)
+            return '回复已交给 Resend，发件人为 ' + self.support + '。'
+        finally:
+            self.support_lock.release()
 
     def send_mail(self, recipient, token):
         if not self.mail_ready():
@@ -392,6 +564,8 @@ class Portal:
         self.audit(db, account_id, 'admin-account-disabled')
 
     def admin_action(self, action, form):
+        if action == 'support-reply':
+            return self.reply_support(form.get('email_id', ''), form.get('body', ''))
         now = int(time.time())
         if action == 'node-guide':
             why, specs = form.get('why', ''), form.get('specs', '')
@@ -468,7 +642,16 @@ class Portal:
             with self.db() as db:
                 rows = db.execute('SELECT a.id, a.name, a.tag, a.enabled, a.password_set_at, e.email FROM accounts a LEFT JOIN portal_emails e ON e.account_id = a.id ORDER BY a.id DESC').fetchall()
                 nodes = db.execute('SELECT n.id, n.display_name, g.why_text, g.specs FROM nodes n LEFT JOIN portal_node_guides g ON g.node_id = n.id ORDER BY n.priority').fetchall()
-            content = '<section><h2>邮件与 Support</h2><p>发信：' + ('已配置（投递结果以服务商为准）' if self.mail_ready() else '未配置 SMTP') + ' · Support：' + esc(self.support) + '</p><p>收信转发在邮件服务商配置；后台不读取你的邮箱。</p></section>'
+            content = '<section><h2>邮件与 Support</h2><p>发信：' + ('已配置（投递结果以服务商为准）' if self.mail_ready() else '未配置 SMTP') + ' · Support：' + esc(self.support) + '</p><p>Resend 收信：' + ('已配置，投递状态以服务商为准' if self.support_ready() else '未配置') + '。来信转发到指定邮箱，可在此以 Support 身份回复。</p>'
+            with self.db() as db:
+                inbox = db.execute('SELECT * FROM support_inbox ORDER BY received_at DESC LIMIT 50').fetchall()
+            for item in inbox:
+                status = '已回复' if item['replied_at'] else '转发已交给 Resend' if item['forwarded_at'] else '转发待重试'
+                content += '<details id="support-' + esc(item['email_id'], quote=True) + '"><summary>' + esc(item['subject'] + ' · ' + item['sender']) + '</summary><p>' + esc(status + ' · 回复给：' + item['reply_to']) + '</p><p class="small">正文预览（最多 10,000 字）；完整邮件及附件见转发的 original.eml。</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(item['body']) + '</pre>'
+                if self.support_ready():
+                    content += form('support-reply', '以 Support 身份回复', '<input type="hidden" name="email_id" value="' + esc(item['email_id'], quote=True) + '"><label>回复正文<textarea name="body" required maxlength="2000"></textarea></label>')
+                content += '</details>'
+            content += '</section>'
             content += '<section><h2>创建账号 / 替换旧账号</h2>' + form('create', '创建账号', '<label>新账号名<input name="name" required maxlength="32"></label><label>替换旧账号 ID（留空为新增）<input name="replace_id" type="number" min="1"></label>', True) + '</section>'
             content += '<section><h2>账号邮箱</h2><table><thead><tr><th>账号 / ID</th><th>邮箱</th><th>状态</th></tr></thead><tbody>'
             for row in rows:
@@ -509,6 +692,13 @@ class Portal:
         try:
             if target.query:
                 raise Error('Invalid request.')
+            if target.path == '/portal-api/resend':
+                if handler.command != 'POST':
+                    raise Error('Method not allowed.', 405)
+                raw = handler.read_node_body(65536)
+                headers = {name:handler.single_header(name) for name in ('svix-id', 'svix-timestamp', 'svix-signature')}
+                self.respond(handler, 200, self.receive_support(raw, headers))
+                return
             if not target.path.startswith('/portal-api/'):
                 if handler.command not in ('GET', 'HEAD'):
                     raise Error('Method not allowed.', 405)

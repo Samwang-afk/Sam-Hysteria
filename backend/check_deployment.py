@@ -29,7 +29,8 @@ def run():
         execute(config_code, args)
         baseline = json.loads(output.read_text())
         settings = {'portal_origin': 'https://192.0.2.1', 'support_email': 'support@example.com',
-                    'mail': {'host': 'smtp.example.com', 'password_file': '/private/smtp-password'}}
+                    'mail': {'host': 'smtp.example.com', 'password_file': '/private/smtp-password'},
+                    'resend_receive': {'api_key_file':'/private/receive-key', 'webhook_secret_file':'/private/webhook', 'forward_to':'owner@example.com'}}
         current.write_text(json.dumps(baseline | settings))
         execute(config_code, args)
         assert json.loads(output.read_text()) == baseline | settings

@@ -31,6 +31,24 @@ Before inviting users, test real delivery to 163 and another provider, email lin
 
 ## Account and support behavior
 
+### Resend Receiving
+
+Portal SMTP uses the existing `mail` configuration. Keep its sending-only key separate from the full-access key required by the Receiving API. The production webhook endpoint is `https://portal.samutcheck.pro/portal-api/resend`; subscribe it to `email.received` and store the returned signing secret in a service-readable secret file. The Portal Nginx template permits 64 KiB for this endpoint while keeping ordinary API requests at 4 KiB.
+
+```json
+"resend_receive": {
+  "api_key_file": "/etc/sam-control/resend-receive.key",
+  "webhook_secret_file": "/etc/sam-control/resend-webhook.secret",
+  "forward_to": "wangmianhao2020@163.com"
+}
+```
+
+Only mail addressed to `support_email` is forwarded. Raw-body Svix HMAC verification and a five-minute timestamp tolerance precede API access. The Receiving API supplies the actual message; webhook text does not authorize replies or determine the forwarding destination. Invalid signatures are rejected. Transient API/transport failures return 503 for provider retry. Completed forwards and replies are recorded locally, with Resend idempotency keys covering uncertain responses within its 24-hour retention window.
+
+The owner receives a plain-text preview and `original.eml`, which retains the original content and attachments. Original emails above 24 MiB generate a notice to view the full message in Resend Receiving, keeping memory use bounded on the small server. Admin previews show at most 10,000 characters and escape mail HTML. `/admin/portal` lists the latest 50 Support emails and provides a CSRF-protected reply form; replies come from `support_email` and target the stored reply address. Replying directly in the forwarded-to mailbox uses that mailbox's sender identity; use Admin to reply as Support. Identical reply text for the same received email is submitted once.
+
+This adapter does not automatically answer incoming mail or modify accounts based on its content. Real delivery, receiving, forward/reply threading and registration/reset-link completion still require live acceptance after keys and the provider webhook are configured. Run `python backend/check_support.py` for the isolated signature, forwarding and authenticated HTTP checks; it sends no real mail.
+
 - New or unclaimed account: enter `name#tag`, bind an email, then follow the link to set a password. As requested, knowledge of an unclaimed account identity is the bootstrap proof; email verification proves ownership of the newly supplied mailbox, not historic ownership of the VPN account. There is no migration-code handout or additional admin approval.
 - Existing password: sign in first; binding/changing an email requires the current password. Reset goes to the verified mailbox only. Verification links expire after 30 minutes, work once and are not consumed by GET/email scanners.
 - Password updates invalidate Portal and client login sessions. Existing subscription credentials continue working until explicitly revoked, so old clients do not need an update just to claim an account.

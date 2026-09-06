@@ -731,7 +731,7 @@ if os.path.exists(sys.argv[1]):
     }
     windows_optional = {"download_windows", "download_windows_sha256"}
     android_version_optional = {"download_android_version"}
-    portal_options = {"portal_origin", "support_email", "mail"}
+    portal_options = {"portal_origin", "support_email", "mail", "resend_receive"}
     compatible_keys = {
         frozenset(config) - missing
         for missing in (
