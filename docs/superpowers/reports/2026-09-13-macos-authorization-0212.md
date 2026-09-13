@@ -23,3 +23,10 @@ The new implementation starts one proxy-only worker on the first operation requi
 - The previous readiness timeout test used a scheduler-sensitive 80-ms server delay. It now withholds the reply until the client returns, bounded by five seconds, so a timeout is observed deterministically.
 - macOS CI [34745814200](https://github.com/Samwang-afk/Sam-Hysteria-build/actions/runs/34745814200), private build commit `c343da8e83399e33c69eca13a3d7032260e78dd4`: 36 Rust tests and 3 frontend tests passed, including native helper integration, mismatched recovery-port rejection, matching recovery-port restoration, and EOF cleanup. Universal DMG build, mounted bundle version, Intel/Apple Silicon binaries, core hash, ad-hoc signatures, fonts and licenses passed. Artifact: `10314421267`.
 - The interactive administrator dialog and live account traffic still require reported-machine acceptance; an automated sudo-assisted helper test does not establish their outcome. This is an ad-hoc signed direct hotfix, not a notarized release or a default-download rollout.
+
+## Delivery
+
+- Canonical source commit: `458c574`; all 50 desktop/workflow source files match the clean private checkout used by the successful CI run.
+- [macOS universal 0.2.12](https://download.samutcheck.pro/files/Sam-Hysteria2-macOS-0.2.12-universal.dmg), SHA-256 `c882162be8dcb2d1bedc3a0cb776290bb9cbfa7e008c8eff978f71d23b579e77`.
+- [Desktop source 0.2.12](https://download.samutcheck.pro/files/Sam-Hysteria2-Desktop-0.2.12-source.zip), SHA-256 `ebc79ad37798f69009705234ae89fe0fa74dc8fbb0193ecb1758c3a59b0c84d0`.
+- Published with server-side checksums and no-overwrite checks. Public HTTPS returned 200 and the expected 49,364,676-byte DMG size; public checksum sidecars match. Default download pointers and update manifests remain unchanged until Mac acceptance.
