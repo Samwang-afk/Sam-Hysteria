@@ -2,6 +2,10 @@ name: macOS DMG
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "windows-client/**"
+      - ".github/workflows/macos-dmg.yml"
   push:
     tags:
       - "macos-v*"
@@ -37,6 +41,8 @@ jobs:
           npm test
           cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
           cargo test --manifest-path src-tauri/Cargo.toml --lib
+          cargo build --manifest-path src-tauri/Cargo.toml
+          python3 scripts/check-macos-proxy-helper.py src-tauri/target/debug/sam-hysteria2-windows
           npm run tauri build -- --target universal-apple-darwin --bundles dmg
 
       - name: Name release files

@@ -1,6 +1,8 @@
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 #[cfg(target_os = "macos")]
+mod proxy_helper;
+#[cfg(target_os = "macos")]
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
@@ -1893,41 +1895,8 @@ fn shell_quote(value: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn networksetup_shell(commands: &[Vec<String>]) -> String {
-    let commands = commands
-        .iter()
-        .map(|args| {
-            std::iter::once("/usr/sbin/networksetup".to_string())
-                .chain(args.iter().cloned())
-                .map(|arg| shell_quote(&arg))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .map(|command| format!("{command} || status=1"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!("status=0; {commands}; exit \"$status\"")
-}
-
-#[cfg(target_os = "macos")]
 fn networksetup_admin(commands: &[Vec<String>]) -> Result<(), String> {
-    if commands.is_empty() {
-        return Ok(());
-    }
-    let shell = networksetup_shell(commands);
-    let script = format!(
-        "do shell script \"{}\" with administrator privileges",
-        shell.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    proxy_helper::apply(commands)
 }
 
 #[cfg(target_os = "macos")]
@@ -2064,7 +2033,7 @@ fn restore_proxy(owner: &ProxyOwner) -> Result<(), String> {
             }
         }
     }
-    networksetup_admin(&commands)?;
+    proxy_helper::restore(&commands, owner.port)?;
     let mut disable_commands = Vec::new();
     for service in &current_services {
         for kind in ["web", "secure", "socks"] {
@@ -2081,7 +2050,7 @@ fn restore_proxy(owner: &ProxyOwner) -> Result<(), String> {
             }
         }
     }
-    if let Err(error) = networksetup_admin(&disable_commands) {
+    if let Err(error) = proxy_helper::restore(&disable_commands, owner.port) {
         errors.push(error);
     }
     for service in &current_services {
@@ -3937,6 +3906,23 @@ fn logout(app: AppHandle) -> Result<ClientState, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--proxy-helper") {
+        let args: Vec<String> = std::env::args().collect();
+        let result = if args.len() == 4 {
+            args[3]
+                .parse::<u32>()
+                .map_err(|_| "Invalid helper user".to_string())
+                .and_then(|uid| proxy_helper::run(&args[2], uid))
+        } else {
+            Err("Invalid proxy helper arguments".into())
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
@@ -3997,6 +3983,10 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
                 let _ = app.emit("runtime-updated", "error");
+            }
+            #[cfg(target_os = "macos")]
+            if stopped {
+                proxy_helper::shutdown();
             }
         }
     });
@@ -4233,7 +4223,10 @@ mod tests {
 
     #[test]
     fn local_ready_probe_requires_authenticated_success() {
-        fn serve(secret: &str, delay: Duration) -> (u16, thread::JoinHandle<()>) {
+        fn serve(
+            secret: &str,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+        ) -> (u16, thread::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let secret = secret.to_lowercase();
@@ -4241,7 +4234,9 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; 2048];
                 let count = stream.read(&mut request).unwrap_or(0);
-                thread::sleep(delay);
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
                 let request = String::from_utf8_lossy(&request[..count]).to_lowercase();
                 let status = if request.contains(&format!("authorization: bearer {secret}")) {
                     "200 OK"
@@ -4260,11 +4255,11 @@ mod tests {
             .timeout(Duration::from_millis(250))
             .build()
             .unwrap();
-        let (port, server) = serve("ready-secret", Duration::ZERO);
+        let (port, server) = serve("ready-secret", None);
         assert!(local_api_ready(&client, port, "ready-secret"));
         server.join().unwrap();
 
-        let (port, server) = serve("expected-secret", Duration::ZERO);
+        let (port, server) = serve("expected-secret", None);
         assert!(!local_api_ready(&client, port, "wrong-secret"));
         server.join().unwrap();
 
@@ -4272,9 +4267,12 @@ mod tests {
             .timeout(Duration::from_millis(20))
             .build()
             .unwrap();
-        let (port, server) = serve("ready-secret", Duration::from_millis(80));
-        assert!(!local_api_ready(&short_client, port, "ready-secret"));
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (port, server) = serve("ready-secret", Some(stalled));
+        let ready = local_api_ready(&short_client, port, "ready-secret");
+        let _ = release.send(());
         server.join().unwrap();
+        assert!(!ready);
     }
 
     #[test]
@@ -4751,7 +4749,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.11");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.12");
     }
 
     #[test]
@@ -5027,20 +5025,6 @@ mod tests {
             "URL: (null)\nEnabled: No\n",
             "Auto Proxy Discovery: Off\n"
         ));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn admin_script_runs_every_networksetup_command() {
-        let commands = vec![
-            vec!["-setwebproxy".into(), "Sam's Ethernet".into()],
-            vec!["-setwebproxystate".into(), "Sam's Ethernet".into()],
-        ];
-        let script = networksetup_shell(&commands);
-        assert_eq!(script.matches("|| status=1").count(), 2);
-        assert!(!script.contains("&&"));
-        assert!(script.contains("'Sam'\\''s Ethernet'"));
-        assert!(script.ends_with("exit \"$status\""));
     }
 
     #[cfg(target_os = "macos")]
