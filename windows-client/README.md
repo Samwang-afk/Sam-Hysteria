@@ -1,6 +1,6 @@
 # Sam's Hysteria2 desktop client
 
-Windows 10/11 x64 and macOS 11+ client with the Gen3 interface and Rule/Global modes. Closing the window disconnects and exits; failed cleanup prevents exit. The 0.2.7 update, session and process-cleanup protections remain in the native runtime.
+Windows 10/11 x64 and macOS 11+ client with the Gen3 interface and Rule, Global and opt-in Strict modes. Closing the window disconnects and exits; Strict mode asks for confirmation, and failed cleanup prevents exit.
 
 ## Local verification
 
@@ -29,4 +29,10 @@ The release build requests Administrator privileges at launch. Unsigned builds c
 
 Push a `macos-v*` tag to build one Universal DMG for Apple Silicon and Intel on GitHub Actions. The workflow pins both sing-box archives, merges them with `lipo`, and publishes the DMG with a SHA-256 file.
 
-The macOS build uses the operating system's HTTP, HTTPS and SOCKS proxy settings. It asks for an administrator password while connecting and restoring those settings. Apps that ignore the system proxy and UDP traffic are not tunneled. The current test build is ad-hoc signed and not notarized.
+Rule and Global use macOS HTTP, HTTPS and SOCKS proxy settings. Apps that ignore those settings and UDP traffic require Strict mode. Administrator authorization is reused by a restricted helper during the application session; reopening the app may ask again. The GUI runs as the logged-in user.
+
+Strict uses an IPv4/IPv6 TUN and remote DNS without the mainland whitelist. It is not an independent kill switch: disconnecting, quitting or losing the core can restore direct networking. Enable and exit dialogs explain this boundary.
+
+Appearance includes Show in Dock (saved and applied immediately) and Launch at login (off by default). Install the app in /Applications before enabling login startup. Startup opens the client without automatically connecting. Dock behavior and logout/login startup still require physical Mac acceptance.
+
+The Universal build is ad-hoc signed and not notarized. Native CI checks the helper, tunnel routing/restoration, architectures, signatures, and mounted DMG contents; it does not certify real account traffic or physical-device behavior.

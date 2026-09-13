@@ -22,8 +22,11 @@ static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
     commands: Vec<Vec<String>>,
     restore_port: Option<u16>,
+    #[serde(default)]
+    tunnel: Option<super::mac_tunnel::Request>,
 }
 
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
@@ -174,19 +177,37 @@ fn request(commands: &[Vec<String>], restore_port: Option<u16>) -> Result<(), St
         return Ok(());
     }
     validate(commands)?;
+    exchange(&Request {
+        commands: commands.to_vec(),
+        restore_port,
+        tunnel: None,
+    })
+    .map(|_| ())
+}
+
+pub(super) fn tunnel(request: super::mac_tunnel::Request) -> Result<serde_json::Value, String> {
+    exchange(&Request {
+        commands: Vec::new(),
+        restore_port: None,
+        tunnel: Some(request),
+    })
+}
+
+fn exchange(request: &Request) -> Result<serde_json::Value, String> {
     let mut slot = WORKER.lock().map_err(|_| "Proxy helper lock failed")?;
     if slot.is_none() {
+        if request
+            .tunnel
+            .as_ref()
+            .is_some_and(|operation| !matches!(operation, super::mac_tunnel::Request::Start { .. }))
+        {
+            return Err("Tunnel helper disconnected; reconnect to authorize again".into());
+        }
         *slot = Some(Worker::start()?);
     }
     let worker = slot.as_mut().unwrap();
-    let reply = send(
-        worker.stream.get_mut(),
-        &Request {
-            commands: commands.to_vec(),
-            restore_port,
-        },
-    )
-    .and_then(|()| receive::<Result<(), String>>(&mut worker.stream));
+    let reply = send(worker.stream.get_mut(), request)
+        .and_then(|()| receive::<Result<serde_json::Value, String>>(&mut worker.stream));
     match reply {
         Ok(result) => result,
         Err(error) => {
@@ -393,11 +414,42 @@ pub(super) fn run(socket: &str, uid: u32) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
     send(reader.get_mut(), &"sam-proxy-helper-v1")?;
     let mut owned = OwnedProxies::default();
+    let mut tunnel: Option<super::mac_tunnel::Tunnel> = None;
     while let Ok(request) = receive::<Request>(&mut reader) {
-        send(
-            reader.get_mut(),
-            &owned.apply(&request.commands, request.restore_port),
-        )?;
+        let result = if let Some(operation) = request.tunnel {
+            if !request.commands.is_empty() || request.restore_port.is_some() || !owned.0.is_empty()
+            {
+                Err("Restore system proxies before starting a strict tunnel".into())
+            } else {
+                match operation {
+                    super::mac_tunnel::Request::Start { parameters } if tunnel.is_none() => {
+                        super::mac_tunnel::Tunnel::start(&parameters).map(|process| {
+                            let pid = process.id();
+                            tunnel = Some(process);
+                            serde_json::json!(pid)
+                        })
+                    }
+                    operation => {
+                        let stopping = matches!(operation, super::mac_tunnel::Request::Stop { .. });
+                        let result = tunnel
+                            .as_mut()
+                            .ok_or("Tunnel is not running".to_string())
+                            .and_then(|process| process.request(operation));
+                        if stopping && result.is_ok() {
+                            tunnel = None;
+                        }
+                        result
+                    }
+                }
+            }
+        } else if tunnel.is_some() {
+            Err("Stop the strict tunnel before changing system proxies".into())
+        } else {
+            owned
+                .apply(&request.commands, request.restore_port)
+                .map(|()| serde_json::Value::Null)
+        };
+        send(reader.get_mut(), &result)?;
     }
     Ok(())
 }

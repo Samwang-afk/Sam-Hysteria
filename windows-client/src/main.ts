@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import thirdPartyNotices from "../THIRD-PARTY-NOTICES.md?raw";
 import geistLicense from "./assets/Geist-OFL.txt?raw";
 import manropeLicense from "./assets/Manrope-OFL.txt?raw";
@@ -10,7 +11,7 @@ import "./styles.css";
 
 const clientVersion = packageMetadata.version;
 
-type Mode = "rule" | "global";
+type Mode = "rule" | "global" | "strict";
 type Status = "stopped" | "connecting" | "authenticating" | "tunneling" | "routing" | "connected" | "reconnecting" | "error";
 type SettingsTab = "account" | "appearance" | "connection" | "attribution";
 type NodeView = "normal" | "loading" | "error" | "empty" | "all-unavailable" | "latency-missing";
@@ -33,6 +34,7 @@ interface NodeEntry {
 
 interface ModalOptions {
   title: string; body: string; primary: string; secondary: string;
+  strictWarning?: boolean;
   onPrimary: () => void | Promise<void>; onSecondary?: () => void;
 }
 
@@ -40,6 +42,10 @@ const app = document.querySelector<HTMLElement>("#app")!;
 const params = new URLSearchParams(location.search);
 const preview = import.meta.env.DEV && params.has("preview");
 const previewMode = params.get("preview") || "main";
+const isMac = /Mac/i.test(navigator.platform) || (preview && params.get("platform") === "macos");
+type MacPreferences = { showDock: boolean; launchAtLogin: boolean };
+let macPreferences: MacPreferences | null = preview && isMac ? { showDock: true, launchAtLogin: false } : null;
+let macPreferencesBusy = false, macPreferencesError = "";
 const reducedBySystem = matchMedia("(prefers-reduced-motion: reduce)");
 const darkBySystem = matchMedia("(prefers-color-scheme: dark)");
 
@@ -56,7 +62,7 @@ function makePreviewState(): ClientState {
   const statusMap: Partial<Record<string, Status>> = { connecting: "connecting", auth: "authenticating", node: "tunneling", authorized: "routing", connected: "connected", reconnecting: "reconnecting", failed: "error" };
   return {
     activated: !unauthenticated, account: "sammod #6738", usedBytes: 126.4 * 1024 ** 3,
-    quotaBytes: 1000 * 1024 ** 3, resetAt: 0, mode: "rule", status: statusMap[previewMode] || "stopped",
+    quotaBytes: 1000 * 1024 ** 3, resetAt: 0, mode: params.get("route") === "strict" ? "strict" : "rule", status: statusMap[previewMode] || "stopped",
     error: previewMode === "failed" ? "Demo connection could not be restored." : "",
     downloadBps: 2.7 * 1024 ** 2, uploadBps: 184 * 1024, tip: "", accountMode: true,
     migrationClaimed: true, canAutoClaim: false, migrationError: "", nodeId: noNode ? "" : "my-prem",
@@ -134,6 +140,8 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     return invoke<T>(command, args);
   }
   await sleep(160);
+  if (command === "get_macos_preferences") return macPreferences as T;
+  if (command === "set_macos_preference") return { ...macPreferences, [String(args?.name)]: args?.enabled } as T;
   if (command === "list_nodes") return previewNodes as T;
   if (!state) state = makePreviewState();
   if (command === "login_account") state = { ...makePreviewState(), activated: true, status: "stopped", nodeId: "", selectedNodeId: "" };
@@ -227,8 +235,10 @@ function renderAuth(): string {
   return `<div class="auth-shell"><main class="auth-pane"><section class="auth-card" aria-labelledby="auth-title"><h2 id="auth-title">Welcome back</h2><p>Sign in with your SAM account.</p><div id="update-slot">${renderUpdateNotice()}</div><form id="auth-form" novalidate><label class="field">Account<input id="identity" autocomplete="username" ${reauthenticating ? `value="${h(state!.account.replace(/\s*#\s*/, "#"))}" readonly` : ""} placeholder="name#0000" aria-describedby="identity-error"><small id="identity-error"></small></label><label class="field">Password<input id="password" type="password" autocomplete="current-password" placeholder="Enter your password" aria-describedby="password-error"><small id="password-error"></small></label><button class="primary wide" type="submit">Sign in</button></form><p class="auth-switch">${reauthenticating ? '<button id="cancel-reauth" class="text-button" type="button">Back to connection</button>' : '<button id="create-account" class="text-button" type="button">Create account in United Portal ↗</button>'}</p><button id="open-portal" class="text-button" type="button">Forgot password or haven't set one? United Portal ↗</button></section></main></div>`;
 }
 
-function icon(name: "chevron" | "power" | "node" | "web" | "auth" | "cdn" | "bolt"): string {
+function icon(name: "chevron" | "power" | "node" | "web" | "auth" | "cdn" | "bolt" | "organization"): string {
   const paths = {
+    // GitHub Octicons organization-24 (MIT).
+    organization: '<g fill="currentColor" stroke="none"><path d="M6.25 12a.75.75 0 0 0 0 1.5h.5a.75.75 0 0 0 0-1.5h-.5ZM5.5 9.25a.75.75 0 0 1 .75-.75h.5a.75.75 0 0 1 0 1.5h-.5a.75.75 0 0 1-.75-.75ZM6.25 5a.75.75 0 0 0 0 1.5h.5a.75.75 0 0 0 0-1.5h-.5ZM9 12.75a.75.75 0 0 1 .75-.75h.5a.75.75 0 0 1 0 1.5h-.5a.75.75 0 0 1-.75-.75Zm.75-4.25a.75.75 0 0 0 0 1.5h.5a.75.75 0 0 0 0-1.5h-.5ZM9 5.75A.75.75 0 0 1 9.75 5h.5a.75.75 0 0 1 0 1.5h-.5A.75.75 0 0 1 9 5.75ZM13.25 12a.75.75 0 0 0 0 1.5h.5a.75.75 0 0 0 0-1.5h-.5Zm-.75-2.75a.75.75 0 0 1 .75-.75h.5a.75.75 0 0 1 0 1.5h-.5a.75.75 0 0 1-.75-.75ZM13.25 5a.75.75 0 0 0 0 1.5h.5a.75.75 0 0 0 0-1.5h-.5Z"/><path d="M2 20V3a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v17c0 .173-.022.34-.063.5H20a.5.5 0 0 0 .5-.5v-8a.5.5 0 0 0-.2-.4l-.5-.375a.75.75 0 0 1 .9-1.2l.5.375c.504.378.8.97.8 1.6v8a2 2 0 0 1-2 2h-3.562a.767.767 0 0 1-.166-.018c-.089.012-.18.018-.272.018h-3.75a.75.75 0 0 1-.75-.75V19h-3v2.25a.75.75 0 0 1-.75.75H4a2 2 0 0 1-2-2Zm2 .5h3v-2.25a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 .75.75v2.25h3a.5.5 0 0 0 .5-.5V3a.5.5 0 0 0-.5-.5H4a.5.5 0 0 0-.5.5v17a.5.5 0 0 0 .5.5Z"/></g>',
     chevron: '<path d="m7 10 5 5 5-5"/>',
     power: '<path d="M12 3v8m-5-6a8 8 0 1 0 10 0"/>',
     node: '<rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01m4-11h4m-4 11h4"/>',
@@ -241,7 +251,7 @@ function icon(name: "chevron" | "power" | "node" | "web" | "auth" | "cdn" | "bol
 }
 
 function renderClient(): string {
-  return `<div class="client-shell"><header class="topbar"><div class="wordmark"><span>Hysteria 2 ${/Mac/i.test(navigator.platform) ? "MacOS" : "Windows"} Client Gen3</span><small>v${clientVersion}</small></div><div class="top-actions"><button id="open-settings" class="icon-button" type="button" aria-label="Open settings"><span class="settings-glyph" aria-hidden="true"></span></button></div></header><div id="update-slot"></div><main id="main-content" class="main-content">${renderHome()}</main><footer class="bottom"><button id="account-usage" type="button" aria-label="Open account usage"></button><div class="footer-actions"><button id="route-mode" type="button" aria-label="Open route mode settings"></button></div></footer></div><div id="overlays"></div>`;
+  return `<div class="client-shell"><header class="topbar"><div class="wordmark"><span>Hysteria 2 ${isMac ? "MacOS" : "Windows"} Client Gen3</span><small>v${clientVersion}</small></div><div class="top-actions"><button id="open-settings" class="icon-button" type="button" aria-label="Open settings"><span class="settings-glyph" aria-hidden="true"></span></button></div></header><div id="update-slot"></div><main id="main-content" class="main-content">${renderHome()}</main><footer class="bottom"><button id="account-usage" type="button" aria-label="Open account usage"></button><div class="footer-actions"><button id="route-mode" type="button" aria-label="Open route mode settings"></button></div></footer></div><div id="overlays"></div>`;
 }
 
 function renderHome(): string {
@@ -255,12 +265,15 @@ function renderHome(): string {
       <div class="auth-pair">
         <div class="button-mover"><button id="connect" class="morph-object" type="button"><span class="button-surface"></span><span class="button-edge"></span><span class="button-label">${icon("power")}<span>Connect</span></span><svg class="button-core" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="laptop-screen" x="5" y="5" width="14" height="11" rx="1" stroke="none" fill="currentColor"/><path class="laptop-outline" pathLength="1" d="M4 17V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v12l2 2a.6.6 0 0 1-.5 1h-19a.6.6 0 0 1-.5-1l2-2h16"/></svg></button><span class="local-caption">Local</span><span class="rule-indicator" aria-hidden="true"><span>Rule Whitelist</span><i aria-hidden="true"></i></span></div>
         <span class="link link-auth"></span>
+        <span class="strict-network" aria-hidden="true"><span class="strict-packet"><i style="--dx:-9px;--dy:-9px"></i><i style="--dx:-12px;--dy:0px"></i><i style="--dx:-9px;--dy:9px"></i><b></b></span></span>
         <div class="endpoint auth-endpoint">${icon("auth")}<span class="caption">Auth</span></div>
         <div class="endpoint cdn-endpoint">${icon("cdn")}<span class="caption">CDN</span></div>
       </div>
       <span class="link link-node"></span>
       <span class="link link-local"></span><span class="link link-web"></span>
       <div class="node-mover"><div class="endpoint node-endpoint">${icon("node")}<span class="caption"><b id="endpoint-city"></b><small id="endpoint-country"></small></span></div></div>
+      <div class="endpoint strict-network-endpoint" aria-hidden="true">${icon("organization")}<span class="caption">Local network</span></div>
+      <div class="endpoint strict-internet" aria-hidden="true">${icon("web")}<span class="caption">Internet</span></div>
       <div class="endpoint web-endpoint">${icon("web")}<span class="caption">Web</span></div>
     </div>
     <div class="session-panel"><div class="session-toolbar"><div id="chart-tabs" class="chart-tabs" role="group" aria-label="Chart metrics" hidden><button type="button" data-chart-metric="speed" aria-pressed="true">Rate</button><button type="button" data-chart-metric="rtt" aria-pressed="false">RTT</button><button type="button" data-chart-metric="load" aria-pressed="false">Load</button></div><div class="connection-controls"><button id="cancel" class="secondary" type="button" hidden>Cancel</button><button id="disconnect" class="secondary" type="button" hidden>Disconnect</button><button id="retry-connect" class="secondary" type="button" hidden>Retry</button><button id="change-node" class="ghost" type="button" hidden>Change node</button><button id="dismiss-error" class="ghost" type="button" hidden>Back</button><button id="busy-action" class="secondary" type="button" disabled hidden></button></div></div>
@@ -387,7 +400,7 @@ function animateConnectionExit(stage: HTMLElement): Promise<void> {
     const transform = getComputedStyle(element).transform;
     exitAnimations.push(element.animate([{ transform }, { transform }], { duration: 500, fill: "forwards" }));
   }
-  for (const element of stage.querySelectorAll<HTMLElement>(".link, .endpoint, .button-core, .local-caption")) {
+  for (const element of stage.querySelectorAll<HTMLElement>(".link, .endpoint, .button-core, .local-caption, .strict-network")) {
     const style = getComputedStyle(element);
     if (parseFloat(style.opacity) < .01 || style.display === "none") continue;
     const link = element.classList.contains("link");
@@ -414,6 +427,7 @@ function syncConnectionMotion(phase: string, instant = false): void {
     exitAnimations = [];
   }
   const cdn = usesCdn();
+  stage.dataset.strict = String(state?.mode === "strict");
   const topologyChanged = stage.classList.contains("cdn-demo") !== cdn;
   stage.classList.toggle("cdn-demo", cdn);
   const connectionSteps = cdn ? ["morph", "auth", "cdn", "node", "web", "connected"] : ["morph", "auth", "shift", "node", "fade", "contract", "web", "connected"];
@@ -511,7 +525,7 @@ function updateHome(): void {
   text("session-note", phase === "ready" ? node && (!node.available || !node.selectable) ? "This node is unavailable. Select another node." : "" : phase === "error" || phase === "reconnecting" ? "Connection unconfirmed. Check your network and retry." : "");
   updateChart();
   text("account-usage", state!.quotaBytes > 0 ? `${bytes(Math.max(0, state!.quotaBytes - state!.usedBytes))} remaining` : "-/- GB");
-  text("route-mode", state!.mode === "rule" ? "Rule mode" : "Global mode");
+  text("route-mode", state!.mode === "strict" ? "Strict mode" : state!.mode === "rule" ? "Rule mode" : "Global mode");
   if (previous && previous !== phase) {
     const focus = phase === "selecting" ? picker.querySelector<HTMLButtonElement>(".node-card:not(:disabled), #retry-nodes, #close-nodes") : document.getElementById(pending ? "cancel" : phase === "connected" ? previous === "selecting" ? "phase-node" : "disconnect" : phase === "ready" ? connect.disabled ? "change-node" : "connect" : phase === "error" ? "retry-connect" : "select-node");
     if (!settingsOpen && !modal) focus?.focus({ preventScroll: true });
@@ -552,11 +566,11 @@ function renderSettings(): string {
 
 function diagnosticReport(): string {
   const sample = chartNode === selectedId() ? chartSamples.at(-1) : undefined;
-  return [`client=Gen3 v${clientVersion}`, `platform=${/Mac/i.test(navigator.platform) ? "macOS" : "Windows"}`, `data_source=${preview ? "preview" : "runtime"}`, `node=${selectedNode()?.displayName || "None"}`, `frontend_state=${state!.status}`, `route_mode=${state!.mode}`, `latency=${sample?.rtt == null ? "unavailable" : `${sample.rtt} ms`}`, `download_bytes_per_second=${Math.max(0, state!.downloadBps)}`, `upload_bytes_per_second=${Math.max(0, state!.uploadBps)}`, `chart_window_seconds=${chartWindowSeconds}`].join("\n");
+  return [`client=Gen3 v${clientVersion}`, `platform=${isMac ? "macOS" : "Windows"}`, `data_source=${preview ? "preview" : "runtime"}`, `node=${selectedNode()?.displayName || "None"}`, `frontend_state=${state!.status}`, `route_mode=${state!.mode}`, `latency=${sample?.rtt == null ? "unavailable" : `${sample.rtt} ms`}`, `download_bytes_per_second=${Math.max(0, state!.downloadBps)}`, `upload_bytes_per_second=${Math.max(0, state!.uploadBps)}`, `chart_window_seconds=${chartWindowSeconds}`].join("\n");
 }
 
 function renderSettingsPage(): string {
-  if (settingsTab === "attribution") return `<section class="settings-page"><h3>Attribution</h3><div class="settings-group"><h4 class="about-name">Hysteria 2 ${/Mac/i.test(navigator.platform) ? "MacOS" : "Windows"} Client Gen3</h4><p class="settings-note">v${clientVersion} · Samwang-afk</p><a class="settings-link" href="https://download.samutcheck.pro/" target="_blank" rel="noopener noreferrer">Downloads ↗</a></div><div class="settings-group"><p class="settings-note">Built with open-source software. Thank you to the maintainers and contributors.</p>${[
+  if (settingsTab === "attribution") return `<section class="settings-page"><h3>Attribution</h3><div class="settings-group"><h4 class="about-name">Hysteria 2 ${isMac ? "MacOS" : "Windows"} Client Gen3</h4><p class="settings-note">v${clientVersion} · Samwang-afk</p><a class="settings-link" href="https://download.samutcheck.pro/" target="_blank" rel="noopener noreferrer">Downloads ↗</a></div><div class="settings-group"><p class="settings-note">Built with open-source software. Thank you to the maintainers and contributors.</p>${[
     ["sing-box", "1.13.19 · Proxy engine", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-box/tree/v1.13.19", "https://github.com/SagerNet/sing-box/blob/v1.13.19/LICENSE"],
     ["sing-geosite", "SagerNet · Domain routing rules", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-geosite", "https://github.com/SagerNet/sing-geosite/blob/dd64ae0ebf2ee69166c0510042b3e96c085f27df/LICENSE"],
     ["sing-geoip", "SagerNet · IP routing rules", "GPL-3.0-or-later", "https://github.com/SagerNet/sing-geoip", "https://github.com/SagerNet/sing-geoip/blob/ecd02c178af5efbac38d427a8d178f940327de1f/LICENSE"],
@@ -569,13 +583,36 @@ function renderSettingsPage(): string {
     const percent = total > 0 ? Math.min(100, used / total * 100) : 0;
     return `<section class="settings-page"><h3>Account</h3><div class="settings-group"><div class="setting-row spread account-identity"><div><strong>${h(state!.account)}</strong><small>${state!.reauthRequired || !state!.accountMode || !state!.migrationClaimed ? "Sign-in needed" : "Signed in"}</small></div><div class="settings-actions"><button id="open-portal" class="text-button" type="button">United Portal ↗</button><button id="sign-out" class="secondary" type="button">Sign out</button></div></div></div><div class="settings-group"><div class="settings-group-heading"><h4>Usage</h4><button id="refresh-account" class="text-button" type="button" ${accountRefresh === "loading" ? "disabled" : ""}>${accountRefresh === "loading" ? "Updating" : "Refresh"}</button></div><div class="quota-summary"><span>${total > 0 ? `<strong>${bytes(used)}</strong> / ${bytes(total)}` : "-/- GB"}</span><span>${total > 0 ? `${percent.toFixed(1)}% used` : "No active plan"}</span></div><progress class="quota-progress" max="100" value="${percent}" aria-label="Data usage" aria-valuetext="${h(`${bytes(used)} used of ${bytes(total)}`)}"></progress><p class="quota-remaining">${total > 0 ? `${bytes(remaining)} remaining` : "Your first allowance starts a 30-day plan."}</p>${state!.resetAt > 0 ? `<p class="settings-note">Plan ends: ${h(new Date(state!.resetAt * 1000).toLocaleString("en-GB"))}</p>` : ""}${accountRefresh === "stale" ? '<small class="quota-status warning" role="status">Could not refresh. Showing last known usage.</small>' : ""}</div>${state!.migrationError ? `<button id="account-error" class="text-button danger" type="button">Review account error</button>` : ""}</section>`;
   }
-  if (settingsTab === "appearance") return `<section class="settings-page"><h3>Appearance</h3><div class="setting-row setting-control"><strong>Theme</strong><div class="segmented" role="group" aria-label="Theme">${["system", "light", "dark"].map(option => `<button type="button" data-theme="${option}" class="${theme === option ? "active" : ""}">${option[0].toUpperCase() + option.slice(1)}</button>`).join("")}</div></div><div class="setting-row spread"><div><strong>Reduce motion</strong><small>Use instant state changes and a still connect ring.${reducedBySystem.matches ? " Also enabled by your system." : ""}</small></div><label class="toggle"><input id="reduce-motion" type="checkbox" ${reduceMotion ? "checked" : ""}><span></span><b class="sr-only">Reduce motion</b></label></div></section>`;
-  if (settingsTab === "connection") return `<section class="settings-page"><h3>Connection</h3><div class="setting-row setting-control"><strong>Route mode</strong><div class="segmented" role="group" aria-label="Route mode"><button type="button" data-mode="rule" class="${state!.mode === "rule" ? "active" : ""}">Rule</button><button type="button" data-mode="global" class="${state!.mode === "global" ? "active" : ""}">Global</button></div></div><p class="settings-note">${state!.mode === "rule" ? "Mainland China routes connect directly; other traffic uses the selected node." : "Internet traffic handled by this client uses the selected node."}</p>${state!.error ? `<p class="settings-note warning" role="status">${h(state!.error)}</p>` : ""}<details class="diagnostic-details"><summary>Diagnostic report</summary><pre id="diagnostic-report" class="log-box">${h(diagnosticReport())}</pre><div class="settings-actions"><button id="copy-diagnostics" class="text-button" type="button">Copy report</button><button id="save-diagnostics" class="text-button" type="button">Save report (.txt)</button></div></details></section>`;
+  if (settingsTab === "appearance") return `<section class="settings-page"><h3>Appearance</h3><div class="setting-row setting-control"><strong>Theme</strong><div class="segmented" role="group" aria-label="Theme">${["system", "light", "dark"].map(option => `<button type="button" data-theme="${option}" class="${theme === option ? "active" : ""}">${option[0].toUpperCase() + option.slice(1)}</button>`).join("")}</div></div><div class="setting-row spread"><div><strong>Reduce motion</strong><small>Use instant state changes and a still connect ring.${reducedBySystem.matches ? " Also enabled by your system." : ""}</small></div><label class="toggle"><input id="reduce-motion" type="checkbox" ${reduceMotion ? "checked" : ""}><span></span><b class="sr-only">Reduce motion</b></label></div>${isMac ? renderMacPreferences() : ""}</section>`;
+  if (settingsTab === "connection") return `<section class="settings-page"><h3>Connection</h3><div class="setting-row setting-control"><strong>Route mode</strong><div class="segmented" role="group" aria-label="Route mode"><button type="button" data-mode="rule" class="${state!.mode === "rule" ? "active" : ""}">Rule</button><button type="button" data-mode="global" class="${state!.mode === "global" ? "active" : ""}">Global</button><button type="button" data-mode="strict" class="${state!.mode === "strict" ? "active" : ""}">Strict</button></div></div><p class="settings-note">${state!.mode === "strict" ? "Full tunnel for IPv4, IPv6 and DNS. No mainland direct-routing whitelist. Disconnecting or quitting restores normal networking." : state!.mode === "rule" ? "Mainland China routes connect directly; other traffic uses the selected node." : "Internet traffic handled by this client uses the selected node."}</p>${state!.error ? `<p class="settings-note warning" role="status">${h(state!.error)}</p>` : ""}<details class="diagnostic-details"><summary>Diagnostic report</summary><pre id="diagnostic-report" class="log-box">${h(diagnosticReport())}</pre><div class="settings-actions"><button id="copy-diagnostics" class="text-button" type="button">Copy report</button><button id="save-diagnostics" class="text-button" type="button">Save report (.txt)</button></div></details></section>`;
   return "";
 }
 
+function renderMacPreferences(): string {
+  return `${([ ["showDock", "Show in Dock", "Show the app icon in the Dock and app switcher."], ["launchAtLogin", "Launch at login", "Open the client when you sign in to macOS. Connect manually."] ] as const).map(([name, title, description]) => `<div class="setting-row spread"><div><strong>${title}</strong><small>${description}</small></div><label class="toggle"><input type="checkbox" data-mac-preference="${name}" ${macPreferences?.[name] ? "checked" : ""} ${macPreferencesBusy || !macPreferences ? "disabled" : ""}><span></span><b class="sr-only">${title}</b></label></div>`).join("")}${macPreferencesError ? `<p class="settings-note warning" role="status">${h(macPreferencesError)}</p>${!macPreferences ? '<button id="retry-mac-preferences" class="text-button" type="button">Retry</button>' : ""}` : ""}`;
+}
+
+async function loadMacPreferences(): Promise<void> {
+  if (macPreferencesBusy) return;
+  macPreferencesBusy = true; macPreferencesError = ""; render();
+  try { macPreferences = await call<MacPreferences>("get_macos_preferences"); }
+  catch (error) { macPreferencesError = String(error); }
+  finally { macPreferencesBusy = false; render(); }
+}
+
+async function setMacPreference(name: keyof MacPreferences, enabled: boolean): Promise<void> {
+  if (macPreferencesBusy || !macPreferences) return;
+  macPreferencesBusy = true; macPreferencesError = ""; render();
+  try { macPreferences = await call<MacPreferences>("set_macos_preference", { name, enabled }); }
+  catch (error) { macPreferencesError = String(error); }
+  finally { macPreferencesBusy = false; render(); document.querySelector<HTMLInputElement>(`[data-mac-preference="${name}"]`)?.focus(); }
+}
+
 function renderModal(): string {
-  return `<div class="modal-backdrop"></div><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body"><h3 id="modal-title">${h(modal!.title)}</h3><p id="modal-body">${h(modal!.body)}</p><div class="modal-actions"><button id="modal-secondary" class="secondary" type="button">${h(modal!.secondary)}</button><button id="modal-primary" class="primary" type="button">${h(modal!.primary)}</button></div></section>`;
+  const warning = modal!.strictWarning;
+  const primary = `<button id="modal-primary" class="primary" type="button">${warning ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 4.4 2.5 18a2 2 0 0 0 1.7 3h15.6a2 2 0 0 0 1.7-3L13.7 4.4a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/></svg>' : ""}${h(modal!.primary)}</button>`;
+  const secondary = `<button id="modal-secondary" class="secondary" type="button">${h(modal!.secondary)}</button>`;
+  return `<div class="modal-backdrop"></div><section class="modal${warning ? " strict-warning" : ""}" role="${warning ? "alertdialog" : "dialog"}" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">${warning ? '<button id="modal-close" class="icon-button" type="button" aria-label="Cancel Strict mode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>' : ""}<h3 id="modal-title">${h(modal!.title)}</h3><p id="modal-body">${h(modal!.body)}</p><div class="modal-actions">${warning ? primary + secondary : secondary + primary}</div></section>`;
 }
 
 function bindRenderedEvents(): void {
@@ -585,6 +622,9 @@ function bindRenderedEvents(): void {
     reduceMotion = (event.currentTarget as HTMLInputElement).checked;
     localStorage.setItem("sam-reduce-motion", String(reduceMotion)); applyTheme();
   };
+  document.querySelectorAll<HTMLInputElement>("[data-mac-preference]").forEach(input => {
+    input.onchange = () => { void setMacPreference(input.dataset.macPreference as keyof MacPreferences, input.checked); };
+  });
 }
 
 async function copySettingsText(value: string, button: HTMLButtonElement): Promise<void> {
@@ -708,7 +748,13 @@ async function cancelConnection(): Promise<void> {
   finally { await exitMotion; localAction = null; dismissedError = state?.status === "error"; render(); }
 }
 
-async function disconnect(): Promise<void> {
+function confirmStrictExit(action: () => void, label = "Disconnect"): void {
+  openModal({ title: "Leave Strict mode?", body: "Continuing restores direct network access. Your traffic will no longer be protected by the full tunnel.", primary: label, secondary: "Stay protected", onPrimary: () => { closeModal(); action(); }, onSecondary: closeModal });
+  requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("#modal-secondary")?.focus());
+}
+
+async function disconnect(confirmed = false): Promise<void> {
+  if (!confirmed && state?.mode === "strict") { confirmStrictExit(() => void disconnect(true)); return; }
   operation += 1; localAction = "disconnecting"; render();
   try { state = await call<ClientState>("disconnect"); }
   catch (error) { openModal({ title: "Could not disconnect", body: String(error), primary: "Retry", secondary: "Close", onPrimary: () => { closeModal(); void disconnect(); }, onSecondary: closeModal }); }
@@ -724,13 +770,23 @@ async function refreshAccount(): Promise<void> {
   try { state = await call<ClientState>("refresh_account"); accountRefresh = "fresh"; } catch { accountRefresh = "stale"; }
   render();
 }
-async function setMode(mode: Mode): Promise<void> {
+async function setMode(mode: Mode, confirmed = false): Promise<void> {
   if (mode === state!.mode) return;
+  if (!confirmed && mode === "strict") {
+    await closeSettings();
+    nodesOpen = false;
+    openModal({ strictWarning: true, title: "Enable Strict mode?", body: "Use a full tunnel for IPv4, IPv6 and DNS, without the mainland routing whitelist. Administrator approval may be required, and switching can briefly interrupt your connection. Disconnecting or quitting restores direct network access. Strict mode is not a kill switch.", primary: "Enable Strict mode", secondary: "Keep current mode", onPrimary: async () => { closeModal(); await setMode(mode, true); }, onSecondary: closeModal });
+    lastFocus = document.getElementById("route-mode");
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("#modal-secondary")?.focus());
+    return;
+  }
+  if (!confirmed && state!.mode === "strict") { confirmStrictExit(() => void setMode(mode, true), "Change mode"); return; }
   try { state = await call<ClientState>("set_mode", { mode }); }
   catch (error) { openModal({ title: "Route mode was not changed", body: String(error), primary: "Close", secondary: "Cancel", onPrimary: closeModal, onSecondary: closeModal }); }
   render();
 }
-async function logout(): Promise<void> {
+async function logout(confirmed = false): Promise<void> {
+  if (!confirmed && state?.mode === "strict") { confirmStrictExit(() => void logout(true), "Sign out"); return; }
   closeModal();
   try { state = await call<ClientState>("logout"); settingsOpen = false; nodes = []; nodesLoaded = false; }
   catch (error) { openModal({ title: "Could not sign out", body: String(error), primary: "Retry", secondary: "Close", onPrimary: () => void logout(), onSecondary: closeModal }); }
@@ -760,6 +816,7 @@ app.addEventListener("click", event => {
   if (button.dataset.tab) { settingsTab = button.dataset.tab as SettingsTab; render(); }
   if (button.dataset.theme) { theme = button.dataset.theme; localStorage.setItem("sam-theme", theme); applyTheme(); render(); }
   if (button.dataset.mode) void setMode(button.dataset.mode as Mode);
+  if (button.id === "retry-mac-preferences") void loadMacPreferences();
   if (button.id === "refresh-account") void refreshAccount();
   if (button.id === "copy-diagnostics") void copySettingsText(document.getElementById("diagnostic-report")!.textContent || "", button);
   if (button.id === "save-diagnostics") {
@@ -771,6 +828,7 @@ app.addEventListener("click", event => {
   if (button.id === "sign-out") openModal({ title: "Sign out?", body: state!.status === "connected" ? "Signing out will disconnect the active route and clear this account from the device." : "This account and its saved node will be cleared from the device.", primary: "Sign out", secondary: "Cancel", onPrimary: logout, onSecondary: closeModal });
   if (button.id === "modal-primary") void modal?.onPrimary();
   if (button.id === "modal-secondary") (modal?.onSecondary || closeModal)();
+  if (button.id === "modal-close") closeModal();
 });
 
 document.addEventListener("keydown", event => {
@@ -801,8 +859,13 @@ async function bootstrap(): Promise<void> {
     catch (error) { startupError = String(error); }
   }
   render(); if (state?.activated && !nodesLoaded) void loadNodes();
+  if (isMac && !macPreferences && !macPreferencesError) void loadMacPreferences();
 }
 
+if (isTauri()) void listen("strict-exit-warning", () => confirmStrictExit(() => {
+  void call("confirm_exit").catch(error => openModal({ title: "Could not quit", body: String(error), primary: "Close", secondary: "Stay protected", onPrimary: closeModal, onSecondary: closeModal }));
+}, "Quit client"));
+if (isTauri()) void listen("strict-protection-ended", () => openModal({ title: "Strict protection ended", body: "The tunnel stopped unexpectedly. Direct network access may have resumed. Reconnect before continuing sensitive activity.", primary: "Close", secondary: "Close", onPrimary: closeModal, onSecondary: closeModal }));
 void bootstrap();
 window.setInterval(() => { void refresh(); updateChart(); }, 800);
 document.addEventListener("visibilitychange", () => document.documentElement.classList.toggle("is-hidden", document.hidden));

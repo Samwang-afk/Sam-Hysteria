@@ -287,6 +287,39 @@ html.is-hidden *, html.is-hidden *::before, html.is-hidden *::after { animation-
 }
 @keyframes cdn-stream { to { stroke-dashoffset: 1; } }
 
+/* Strict uses the existing four evenly spaced endpoint positions. */
+.strict-network, .strict-network-endpoint, .strict-internet { display: none; }
+.connection.cdn-demo[data-strict="true"] .strict-network { display: block; position: absolute; left: calc(37.5% + var(--wire-gap)); width: calc(50% - 2 * var(--wire-gap)); top: -.5px; height: 1px; opacity: 0; transition: opacity 450ms; pointer-events: none; }
+.strict-network::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px dashed var(--muted); mask-image: linear-gradient(90deg, #000 calc(50% - 30px), transparent calc(50% - 10px), transparent calc(50% + 10px), #000 calc(50% + 30px)); }
+.connection.cdn-demo[data-strict="true"] .strict-network-endpoint { display: grid; left: calc(37.5% - 20px); }
+.connection.cdn-demo[data-strict="true"] .cdn-endpoint { left: calc(87.5% - 20px); }
+.strict-packet { position: absolute; left: 0; top: -5px; width: 10px; height: 8px; transform: translateX(-50%); }
+.strict-packet i { position: absolute; width: 3px; height: 3px; top: 2px; left: 3px; background: var(--cdn-indigo); border-radius: .5px; opacity: 0; }
+.strict-packet b { position: absolute; inset: 0; border: 1px solid var(--cdn-indigo); border-radius: 2px; background: var(--surface); opacity: 0; }
+.connection.cdn-demo[data-strict="true"] .strict-internet { display: grid; left: calc(87.5% - 20px); color: var(--text); }
+.connection.cdn-demo[data-strict="true"] :is(.node-mover, .web-endpoint, .link-web) { display: none; }
+.connection.cdn-demo[data-strict="true"]:is([data-motion="cdn"], [data-motion="node"], [data-motion="web"], [data-motion="connected"]) :is(.strict-network, .strict-network-endpoint, .strict-internet) { opacity: 1; }
+.connection.cdn-demo[data-strict="true"]:is([data-motion="cdn"], [data-motion="node"], [data-motion="web"], [data-motion="connected"]) .link-auth { opacity: 0; }
+.center-stage .connection.cdn-demo[data-strict="true"] .link-node { left: calc(62.5% + var(--wire-gap)); background: var(--muted); animation: none; opacity: .5; }
+.center-stage[data-phase="connected"] .connection.cdn-demo[data-strict="true"][data-motion="connected"] .strict-packet { animation: packet-travel 3200ms cubic-bezier(.22,.7,.2,1) infinite; }
+.center-stage[data-phase="connected"] .connection.cdn-demo[data-strict="true"][data-motion="connected"] .strict-packet i { animation: packet-pack 3200ms ease infinite; }
+.center-stage[data-phase="connected"] .connection.cdn-demo[data-strict="true"][data-motion="connected"] .strict-packet b { animation: packet-envelope 3200ms ease infinite; }
+.center-stage[data-phase="connected"] .connection.cdn-demo[data-strict="true"][data-motion="connected"] .strict-network-endpoint > svg { animation: network-pass 3200ms ease infinite; }
+/* The eased packet reaches the midpoint at 36% of its cycle. */
+@keyframes network-pass { 0%, 30%, 47%, 100% { color: var(--text); filter: drop-shadow(0 0 0 transparent); } 36% { color: color-mix(in srgb, var(--cdn-indigo) 55%, var(--text)); filter: drop-shadow(0 0 3px color-mix(in srgb, var(--cdn-indigo) 22%, transparent)); } }
+@keyframes packet-travel { 0%, 28% { left: 0; } 82%, 100% { left: 100%; } }
+@keyframes packet-pack { 0% { opacity: 0; transform: translate(var(--dx), var(--dy)); } 8% { opacity: .75; transform: translate(var(--dx), var(--dy)); } 24% { opacity: .75; transform: translate(0, 0); } 29%, 100% { opacity: 0; transform: translate(0, 0); } }
+@keyframes packet-envelope { 0%, 18% { opacity: 0; transform: scale(.55); } 29%, 76% { opacity: 1; transform: scale(1); } 88%, 100% { opacity: 0; transform: scale(.7); } }
+html.is-hidden .strict-packet, html.is-hidden .strict-packet * { animation-play-state: paused !important; }
+html.reduce-motion .strict-packet, html.reduce-motion .strict-packet *, html.reduce-motion .strict-network-endpoint > svg { animation: none !important; }
+html.reduce-motion .strict-packet { left: 50%; }
+html.reduce-motion .strict-packet b { opacity: .8; }
+@media (prefers-reduced-motion: reduce) {
+  .strict-packet, .strict-packet *, .strict-network-endpoint > svg { animation: none !important; }
+  .strict-packet { left: 50%; }
+  .strict-packet b { opacity: .8; }
+}
+
 .node-panel { width: min(544px, 100%); margin: auto; text-align: left; }
 .node-panel-head { height: 38px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; color: var(--muted); font: 11px/1.5 var(--font-ui); }
 .node-panel-head .text-button { color: var(--muted); font-size: 12px; font-weight: 400; }
@@ -385,6 +418,17 @@ html.is-hidden *, html.is-hidden *::before, html.is-hidden *::after { animation-
 .modal h3 { margin: 0 0 9px; font-size: 22px; letter-spacing: -.035em; }
 .modal p { margin: 0 0 22px; color: var(--muted); line-height: 1.55; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 9px; }
+.strict-warning { width: min(560px,calc(100vw - 32px)); border-radius: 16px; padding: 26px; }
+.strict-warning h3 { padding-right: 30px; }
+.strict-warning p { margin-top: 16px; font-size: 13px; line-height: 1.7; }
+.strict-warning #modal-close { position: absolute; top: 12px; right: 12px; color: var(--muted); }
+.strict-warning #modal-close svg { width: 16px; height: 16px; }
+.strict-warning .modal-actions { gap: 12px; }
+.strict-warning .modal-actions button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 46px; padding: 10px 12px; border-radius: 24px; font-size: 12px; }
+.strict-warning #modal-primary { border: 1.5px solid var(--accent); background: transparent; color: var(--danger); }
+.strict-warning #modal-primary:hover { background: var(--accent-soft); }
+.strict-warning #modal-primary svg { width: 17px; height: 17px; flex-shrink: 0; }
+.strict-warning #modal-secondary { border-color: transparent; background: var(--text); color: var(--bg); }
 
 @keyframes shimmer { to { transform: translateX(100%); } }
 @keyframes sheet-in { from { transform: translateX(100%); } }

@@ -1,7 +1,10 @@
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 #[cfg(target_os = "macos")]
+mod mac_tunnel;
+#[cfg(target_os = "macos")]
 mod proxy_helper;
+mod strict;
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
@@ -243,6 +246,26 @@ struct Settings {
     selected_node_id: String,
     #[serde(default)]
     known_node_configs: BTreeMap<String, KnownNodeConfig>,
+    #[serde(default = "default_show_dock")]
+    show_dock: bool,
+}
+
+fn default_show_dock() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacPreferences {
+    show_dock: bool,
+    launch_at_login: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MacPreference {
+    ShowDock,
+    LaunchAtLogin,
 }
 
 #[derive(Clone, Serialize)]
@@ -301,6 +324,8 @@ struct ReleaseManifest {
 struct ReleasePlatforms {
     #[serde(rename = "windows-x64")]
     windows_x64: ReleasePlatform,
+    #[serde(rename = "macos-universal")]
+    macos_universal: ReleasePlatform,
     #[serde(rename = "android-arm64")]
     android_arm64: AndroidReleasePlatform,
 }
@@ -333,6 +358,33 @@ struct LifecycleGate(Mutex<()>);
 
 struct ProfileRefreshGate(Mutex<()>);
 
+struct ExitApproval(std::sync::atomic::AtomicBool);
+
+fn strict_exit_warning(app: &AppHandle) -> bool {
+    app.state::<Mutex<Runtime>>()
+        .lock()
+        .map(|r| {
+            r.settings.mode == "strict" && (r.core.is_some() || connection_is_pending(&r.status))
+        })
+        .unwrap_or(true)
+}
+
+fn request_strict_exit(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("strict-exit-warning", ());
+}
+
+#[tauri::command]
+fn confirm_exit(app: AppHandle) {
+    app.state::<ExitApproval>()
+        .0
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
+}
+
 struct ReadyCore {
     core: CoreProcess,
     api_port: u16,
@@ -340,7 +392,10 @@ struct ReadyCore {
 }
 
 struct CoreProcess {
+    #[cfg(target_os = "windows")]
     child: Child,
+    #[cfg(target_os = "macos")]
+    child: mac_tunnel::MacChild,
     #[cfg(target_os = "windows")]
     job: HANDLE,
     #[cfg(target_os = "windows")]
@@ -378,7 +433,7 @@ impl CoreProcess {
                 .restore()
                 .map_err(|error| format!("无法恢复 macOS 系统代理，连接仍保持：{error}"))?;
         }
-        terminate_child(&mut self.child)?;
+        self.child.stop()?;
         if let Some(proxy) = self.proxy.as_ref() {
             proxy.remove_owner()?;
         }
@@ -449,6 +504,7 @@ impl Runtime {
                 tip_seen: false,
                 selected_node_id: String::new(),
                 known_node_configs: BTreeMap::new(),
+                show_dock: true,
             });
         let tip = if settings.tip_seen {
             let index = SystemTime::now()
@@ -1031,7 +1087,24 @@ fn parse_release_update(
     {
         return Err("invalid release manifest".into());
     }
-    let platform = manifest.platforms.windows_x64;
+    for desktop in [
+        &manifest.platforms.windows_x64,
+        &manifest.platforms.macos_universal,
+    ] {
+        validate_release_platform(
+            &desktop.version,
+            &desktop.minimum_supported,
+            &desktop.url,
+            &desktop.sha256,
+            &desktop.notes,
+        )
+        .ok_or("invalid release manifest")?;
+    }
+    let platform = if PLATFORM == "macos" {
+        manifest.platforms.macos_universal
+    } else {
+        manifest.platforms.windows_x64
+    };
     let (latest, minimum) = validate_release_platform(
         &platform.version,
         &platform.minimum_supported,
@@ -1334,7 +1407,6 @@ fn parse_server_endpoint(value: &str) -> Result<(String, String), String> {
     ))
 }
 
-#[cfg(target_os = "windows")]
 fn resolve_server_ip(server: &str) -> Result<IpAddr, String> {
     if let Ok(address) = server.parse() {
         return Ok(address);
@@ -1746,6 +1818,17 @@ fn make_config(
     geoip: &Path,
 ) -> Result<Value, String> {
     let (server, server_ports) = parse_server_endpoint(&session.connection.server)?;
+    if mode == "strict" {
+        return strict::Parameters {
+            server: resolve_server_ip(&server)?,
+            ports: server_ports,
+            password: session.connection.auth.clone(),
+            sni: session.connection.tls.sni.clone(),
+            api_port,
+            secret: secret.into(),
+        }
+        .config();
+    }
     #[cfg(target_os = "windows")]
     let server = resolve_server_ip(&server)?;
     Ok(json!({
@@ -2455,7 +2538,7 @@ fn spawn_core(binary: &Path, config: &Path) -> Result<CoreProcess, String> {
     #[cfg(target_os = "macos")]
     {
         Ok(CoreProcess {
-            child,
+            child: mac_tunnel::MacChild::Local(child),
             proxy: None,
             config: config.to_path_buf(),
         })
@@ -2492,12 +2575,19 @@ fn reload_core(
         return Err("VPN Core exited during node switch".into());
     }
     // SIGHUP keeps the process identity and system proxy owner intact.
-    let signal = Command::new("/bin/kill")
-        .args(["-HUP", &core.child.id().to_string()])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !signal.status.success() {
-        return Err("Could not reload VPN Core".into());
+    if let mac_tunnel::MacChild::Tunnel(pid) = &core.child {
+        proxy_helper::tunnel(mac_tunnel::Request::Reload {
+            pid: *pid,
+            parameters: strict::Parameters::from_config(config)?,
+        })?;
+    } else {
+        let signal = Command::new("/bin/kill")
+            .args(["-HUP", &core.child.id().to_string()])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !signal.status.success() {
+            return Err("Could not reload VPN Core".into());
+        }
     }
     let client = Client::builder()
         .no_proxy()
@@ -2547,9 +2637,8 @@ fn apply_macos_candidate(
             core.config.clone(),
             core.proxy
                 .as_ref()
-                .ok_or("Missing system proxy owner")?
-                .owner
-                .port,
+                .map(|proxy| proxy.owner.port)
+                .unwrap_or(0),
             runtime.api_port,
             runtime.data_dir.clone(),
         )
@@ -2691,7 +2780,19 @@ fn start_core_ready(
     )?;
     write_private_file(&config_path, &serde_json::to_vec(&config).unwrap())?;
     set_status(app, "routing");
+    #[cfg(target_os = "windows")]
     let mut core = spawn_core(&binary, &config_path)?;
+    #[cfg(target_os = "macos")]
+    let mut core = if mode == "strict" {
+        cleanup_stale_proxy(data_dir)?;
+        CoreProcess {
+            child: mac_tunnel::start(&config)?,
+            proxy: None,
+            config: config_path.clone(),
+        }
+    } else {
+        spawn_core(&binary, &config_path)?
+    };
     let client = Client::builder()
         .timeout(Duration::from_millis(250))
         .build()
@@ -2710,7 +2811,7 @@ fn start_core_ready(
         thread::sleep(Duration::from_millis(100));
     }
     #[cfg(target_os = "macos")]
-    {
+    if mode != "strict" {
         core.proxy = Some(SystemProxy::prepare(
             proxy_port,
             runtime_dir.join("system-proxy-owner.json"),
@@ -3425,9 +3526,11 @@ fn refresh_runtime(app: &AppHandle) {
         (runtime.core.take(), runtime.data_dir.clone())
     };
     if let Some(mut process) = core.take() {
-        let exit_status = process.child.try_wait().ok().flatten();
+        let exit_status = match process.child.try_wait() {
+            Ok(status) => status.map(|s| s.to_string()),
+            Err(error) => Some(format!("Could not monitor VPN Core: {error}")),
+        };
         if let Some(exit_status) = exit_status {
-            let exit_status = exit_status.to_string();
             let mut message = format!("VPN Core 已退出（{exit_status}），请重连");
             #[cfg(target_os = "windows")]
             {
@@ -3446,6 +3549,9 @@ fn refresh_runtime(app: &AppHandle) {
                 reset_runtime_connection(&mut runtime);
                 runtime.status = "error".into();
                 runtime.error = message;
+                if runtime.settings.mode == "strict" {
+                    let _ = app.emit("strict-protection-ended", ());
+                }
             }
             return;
         }
@@ -3816,7 +3922,7 @@ async fn select_node(node_id: String, app: AppHandle) -> Result<ClientState, Str
 fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
     let gate = app.state::<LifecycleGate>();
     let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
-    if mode != "rule" && mode != "global" {
+    if mode != "rule" && mode != "global" && mode != "strict" {
         return Err("无效的代理模式".into());
     }
     let (old_settings, data_dir, connected, api_port, api_secret, status) = {
@@ -3833,6 +3939,25 @@ fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
     };
     if connection_is_pending(&status) {
         return Err("连接完成后再切换模式".into());
+    }
+    if mode == old_settings.mode {
+        return Ok(app
+            .state::<Mutex<Runtime>>()
+            .lock()
+            .map_err(|_| "state lock failed")?
+            .state());
+    }
+    if connected && (mode == "strict" || old_settings.mode == "strict") {
+        stop_running_core(app)?;
+        set_status(app, "stopped");
+        let mut settings = old_settings.clone();
+        settings.mode = mode;
+        store_settings(&data_dir, &settings)?;
+        app.state::<Mutex<Runtime>>()
+            .lock()
+            .map_err(|_| "state lock failed")?
+            .settings = settings;
+        return connect_serialized(app);
     }
     if mode == "rule" {
         let resources = app
@@ -3875,8 +4000,10 @@ fn set_mode_impl(app: &AppHandle, mode: String) -> Result<ClientState, String> {
 }
 
 #[tauri::command]
-fn set_mode(mode: String, app: AppHandle) -> Result<ClientState, String> {
-    set_mode_impl(&app, mode)
+async fn set_mode(mode: String, app: AppHandle) -> Result<ClientState, String> {
+    tauri::async_runtime::spawn_blocking(move || set_mode_impl(&app, mode))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3902,6 +4029,90 @@ fn logout(app: AppHandle) -> Result<ClientState, String> {
     runtime.error.clear();
     runtime.status = "stopped".into();
     Ok(runtime.state())
+}
+
+#[tauri::command]
+fn get_macos_preferences(app: AppHandle) -> Result<Option<MacPreferences>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let show_dock = app
+            .state::<Mutex<Runtime>>()
+            .lock()
+            .map_err(|_| "state lock failed")?
+            .settings
+            .show_dock;
+        Ok(Some(MacPreferences {
+            show_dock,
+            launch_at_login: app.autolaunch().is_enabled().map_err(|e| e.to_string())?,
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn set_macos_preference(
+    name: MacPreference,
+    enabled: bool,
+    app: AppHandle,
+) -> Result<Option<MacPreferences>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            use tauri_plugin_autostart::ManagerExt;
+            let gate = app.state::<LifecycleGate>();
+            let _guard = gate.0.lock().map_err(|_| "lifecycle lock failed")?;
+            match name {
+                MacPreference::ShowDock => {
+                    let runtime_state = app.state::<Mutex<Runtime>>();
+                    let mut runtime = runtime_state.lock().map_err(|_| "state lock failed")?;
+                    let mut settings = runtime.settings.clone();
+                    settings.show_dock = enabled;
+                    app.set_dock_visibility(enabled)
+                        .map_err(|e| e.to_string())?;
+                    if let Err(error) = store_settings(&runtime.data_dir, &settings) {
+                        let _ = app.set_dock_visibility(runtime.settings.show_dock);
+                        return Err(error);
+                    }
+                    runtime.settings = settings;
+                }
+                MacPreference::LaunchAtLogin => {
+                    if enabled {
+                        let path = std::env::current_exe()
+                            .map_err(|e| e.to_string())?
+                            .canonicalize()
+                            .map_err(|e| e.to_string())?;
+                        let text = path.to_str().ok_or("Unsupported application path")?;
+                        // LaunchAgent XML in the upstream plugin does not escape executable paths.
+                        if !path.starts_with("/Applications")
+                            || !text.contains(".app/Contents/MacOS/")
+                            || text.contains(['&', '<', '>'])
+                        {
+                            return Err(
+                                "Move the app to /Applications before enabling launch at login."
+                                    .into(),
+                            );
+                        }
+                        app.autolaunch().enable().map_err(|e| e.to_string())?;
+                    } else {
+                        app.autolaunch().disable().map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            get_macos_preferences(app.clone())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (name, enabled, app);
+            Err("This setting is available on macOS only.".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3931,12 +4142,29 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.handle().plugin(
+                tauri_plugin_autostart::Builder::new()
+                    .app_name("win.niin.sam.hysteria2")
+                    .build(),
+            )?;
             let data_dir = app.path().app_data_dir()?;
             app.manage(Mutex::new(
                 Runtime::load(data_dir).map_err(std::io::Error::other)?,
             ));
             app.manage(LifecycleGate(Mutex::new(())));
             app.manage(ProfileRefreshGate(Mutex::new(())));
+            app.manage(ExitApproval(std::sync::atomic::AtomicBool::new(false)));
+            #[cfg(target_os = "macos")]
+            {
+                let show_dock = app
+                    .state::<Mutex<Runtime>>()
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .show_dock;
+                app.set_dock_visibility(show_dock);
+            }
             let account_app = app.handle().clone();
             thread::spawn(move || profile_refresh_loop(account_app));
             let update_app = app.handle().clone();
@@ -3946,6 +4174,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } if strict_exit_warning(window.app_handle()) => {
+                api.prevent_close();
+                request_strict_exit(window.app_handle());
+            }
             WindowEvent::Focused(true) => {
                 let app = window.app_handle().clone();
                 thread::spawn(move || refresh_profile_quiet(&app));
@@ -3964,12 +4196,33 @@ pub fn run() {
             disconnect,
             select_node,
             set_mode,
+            get_macos_preferences,
+            set_macos_preference,
+            confirm_exit,
             logout
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application");
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
         if let RunEvent::ExitRequested { api, .. } = event {
+            if !app
+                .state::<ExitApproval>()
+                .0
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                && strict_exit_warning(app)
+            {
+                api.prevent_exit();
+                request_strict_exit(app);
+                return;
+            }
             let gate = app.state::<LifecycleGate>();
             let stopped = gate
                 .0
@@ -4093,6 +4346,14 @@ mod tests {
                     "url": "https://download.samutcheck.pro/files/Sam-Hysteria-0.2.4-arm64.apk",
                     "sha256": "b".repeat(64),
                     "notes": "Android release"
+                },
+                "macos-universal": {
+                    "version": version,
+                    "minimumSupported": minimum_supported,
+                    "mandatory": mandatory,
+                    "url": url,
+                    "sha256": "c".repeat(64),
+                    "notes": "macOS release"
                 }
             }
         }))
@@ -4129,6 +4390,7 @@ mod tests {
         assert_eq!(settings.device_id, "legacy-device");
         assert!(settings.selected_node_id.is_empty());
         assert!(settings.known_node_configs.is_empty());
+        assert!(settings.show_dock);
     }
 
     #[test]
@@ -4144,11 +4406,13 @@ mod tests {
             tip_seen: true,
             selected_node_id: "my-prem".into(),
             known_node_configs: known,
+            show_dock: false,
         };
         let restored: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(restored.selected_node_id, "my-prem");
         assert_eq!(restored.known_node_configs["my-prem"].config_version, 10);
+        assert!(!restored.show_dock);
     }
 
     #[test]
@@ -4553,6 +4817,27 @@ mod tests {
     }
 
     #[test]
+    fn release_manifest_selects_the_running_desktop_platform() {
+        let mut manifest: Value = serde_json::from_slice(&release_manifest(
+            "0.2.13",
+            "0.2.3",
+            false,
+            "https://download.samutcheck.pro/files/windows.exe",
+        ))
+        .unwrap();
+        manifest["platforms"]["macos-universal"]["url"] =
+            json!("https://download.samutcheck.pro/files/mac.dmg");
+        let notice = parse_release_update(&serde_json::to_vec(&manifest).unwrap(), "0.2.12")
+            .unwrap()
+            .unwrap();
+        assert!(notice.url.ends_with(if PLATFORM == "macos" {
+            "mac.dmg"
+        } else {
+            "windows.exe"
+        }));
+    }
+
+    #[test]
     fn update_checks_are_limited_to_once_per_day() {
         assert!(update_check_due(None, 100));
         assert!(!update_check_due(Some(100), 100 + 86_399));
@@ -4749,7 +5034,7 @@ mod tests {
 
     #[test]
     fn production_client_version_is_current() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.12");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.13");
     }
 
     #[test]
@@ -4890,7 +5175,7 @@ mod tests {
         let proxy_port = 0;
         #[cfg(target_os = "macos")]
         let proxy_port = 19091;
-        for mode in ["rule", "global"] {
+        for mode in ["rule", "global", "strict"] {
             let path = std::env::temp_dir().join(format!("sam-hysteria2-{mode}-check.json"));
             fs::write(
                 &path,
@@ -4900,7 +5185,7 @@ mod tests {
                         mode,
                         19090,
                         proxy_port,
-                        "api-secret",
+                        "config-check-secret",
                         &geosite,
                         &geoip,
                     )
