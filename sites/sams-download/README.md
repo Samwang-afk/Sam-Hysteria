@@ -1,0 +1,17 @@
+# SAM’S HY2 landing page
+
+Latest release update, 2026-09-06T03:19:38Z: the homepage now links Windows/macOS 0.2.9 and Android 0.2.10, matching the public release manifest. APK SHA-256 and displayed sizes are updated together. The previous 0.2.7 deployment observations below are historical. Portal is now live at https://portal.samutcheck.pro/. Release rollback backup: `/var/backups/sam-control-full/20260906T031938Z-android0210`; `index.html` is included. Browser verification compared all three download links and SHA-256 sidecars with the manifest at 1280 and 390 widths.
+
+Serve this directory with any static HTTP server. No build or package install is required. A small inline input handler updates the image comparison slider. `index.html`, `style.css` and `assets/` are the complete site.
+
+README-style release page: the requested release heading, desktop/Android download actions, then client and United Portal image windows. The desktop action opens a native details menu for macOS and Windows. The UX panel uses the user-supplied Gen3 and previous-client screenshots with a draggable divider driven by a native range input. Images remain uncropped and keep their original proportions. The Portal screenshot is from the existing account design preview and shows sample data. Screenshots are illustrations, not measured VPN benchmarks.
+
+On 2026-09-06 (Asia/Shanghai), the public download page advertised 0.2.7 for all three platforms. HTTP HEAD returned 200 for the Windows, macOS and Android installers, with sizes 15,049,272, 49,675,129 and 76,199,744 bytes. The displayed MiB sizes are rounded from those responses. Rust wording applies to the desktop runtime, not a claim that the Hysteria protocol engine or Android app is written in Rust.
+
+`united.samutcheck.pro` did not resolve from this machine. The page shows its interface without offering a broken sign-in link. Verify public Portal availability before adding a live account CTA.
+
+Published to https://download.samutcheck.pro/ on 2026-09-06 (Asia/Shanghai). Nginx serves the standalone page from /opt/samutcheck-download/current. Current release: 20260905T171100Z. Rollback config and original homepage: /var/backups/samutcheck-download/20260905T171100Z. The original documentation/privacy page remains at /download/ and is linked from the footer. The existing backend and its working tree changes have not been altered. Do not replace the live control service with this checkout: production is newer. Before publishing, recheck release links, screenshot/release parity and signing status, and preserve access to the existing privacy disclosure and `/files/`, `/macos/` and `/ios/`. When updating a release, update filenames, sizes and checksums together.
+
+For the UI check, serve this directory on `http://127.0.0.1:8767/`, open a Playwright CLI session, then run the command at the top of `check.js`. Screenshots are written to `output/playwright/` from the repository root. Typeface license is included in `assets/Geist-OFL.txt`.
+
+The Smoother UI panel reuses the desktop client's laptop, node and web SVG paths as a three-endpoint diagram, with native light/dark radio controls. The runtime panel uses Tauri's color glyph from [the official logo pack](https://tauri.app/assets/logopack.zip) and the user-supplied Rust crab mascot PNG. Serve SVG files with `image/svg+xml`. See [Tauri's brand guidelines](https://tauri.app/about/trademark/) and [Rust's media guide](https://rust-lang.org/policies/media-guide/); trademark attribution is included under Installation & checksums.

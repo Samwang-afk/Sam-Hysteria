@@ -65,6 +65,11 @@ if [ -s "$APP_DIR/control.py" ]; then
   cp -p "$APP_DIR/control.py" "$BACKUP_DIR/control.py.$backup_stamp.bak"
 fi
 install -m 0755 -o root -g root "$SOURCE_DIR/control.py" "$APP_DIR/control.py"
+install -m 0644 -o root -g root "$SOURCE_DIR/portal.py" "$APP_DIR/portal.py"
+install -d -m 0755 -o root -g root "$APP_DIR/static/portal"
+for file in index.html portal.js Geist-Variable.woff2 Geist-OFL.txt; do
+  install -m 0644 -o root -g root "$SOURCE_DIR/static/portal/$file" "$APP_DIR/static/portal/$file"
+done
 install -m 0644 -o root -g root "$SOURCE_DIR/static/admin/tabler.min.css" \
   "$APP_DIR/static/admin/tabler.min.css"
 install -m 0644 -o root -g root "$SOURCE_DIR/static/admin/manrope-latin.woff2" \

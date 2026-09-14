@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Hysteria2 Client Gen3 Stable Release. Downloads for macOS, Windows and Android.">
+  <title>Hysteria2 Client Gen3 Stable Release</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead"><a href="#">SAM’S HY2</a><nav aria-label="Main navigation"><a href="#client">Client</a><a href="#portal">United Portal</a></nav></header>
+  <main id="main">
+    <header class="release">
+      <h1>Hysteria2 Client Gen3<br><span>Stable Release</span></h1>
+      <div class="downloads">
+        <details class="desktop-downloads">
+          <summary class="button">Download for desktop <span aria-hidden="true">↓</span></summary>
+          <div class="desktop-menu">
+            <a data-platform="macos" href="https://download.samutcheck.pro/files/Sam-Hysteria2-macOS-0.2.9-universal.dmg"><span>macOS <small>Apple Silicon & Intel</small></span><span aria-hidden="true">↓</span></a>
+            <a data-platform="windows" href="https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.9-x64-setup.exe"><span>Windows <small>Windows 10 / 11 · x64</small></span><span aria-hidden="true">↓</span></a>
+          </div>
+        </details>
+        <a class="button secondary" data-platform="android" href="https://download.samutcheck.pro/files/Sam-Hysteria-0.2.10-arm64.apk">Download for Android <span aria-hidden="true">↓</span></a>
+      </div>
+    </header>
+
+    <section class="feature" id="client" aria-labelledby="client-title">
+      <div class="feature-copy"><h2 id="client-title">Better UX flow</h2><p>Sign in, choose a route, and connect. Each step appears in the connection view, so you can follow the path from your device to the web.</p><p>Switch routes or disconnect from the same screen.</p></div>
+      <figure class="ux-comparison"><div class="comparison-labels"><span>Gen3</span><span>Previous client</span></div><div class="window comparison-window"><img class="previous-image" src="assets/client-previous.png" width="1375" height="1072" alt="Previous client: separate connection and monthly usage cards with Rule and Global controls."><img class="gen3-image" src="assets/client-gen3.png" width="930" height="762" alt="Gen3 client: connected route, Local, CDN, node and Web endpoints, and traffic chart."><span class="comparison-divider" aria-hidden="true"><span>‹ ›</span></span><input class="comparison-range" type="range" min="0" max="100" value="50" aria-label="Compare clients: slide right to reveal Gen3" aria-valuetext="50% Gen3, 50% previous client"></div><figcaption>Drag to compare</figcaption></figure>
+    </section>
+
+    <section class="feature" id="appearance" aria-labelledby="appearance-title">
+      <div class="feature-copy"><h2 id="appearance-title">Smoother UI</h2><p>Connection steps transition in place, without rebuilding the screen on every update. Traffic charts and controls stay together in a focused view.</p><p>Choose light or dark appearance, or reduce motion in settings.</p></div>
+      <figure class="client-preview"><fieldset class="theme-picker"><legend class="sr-only">Connection diagram appearance</legend><input id="theme-dark" type="radio" name="preview-theme"><label for="theme-dark">Dark</label><input id="theme-light" type="radio" name="preview-theme" checked><label for="theme-light">Light</label></fieldset><div class="connection-visual"><svg viewBox="0 0 600 250" role="img" aria-label="Normal node connection: Local to Node to Web"><g class="connection-wires" fill="none" stroke="currentColor" stroke-width="1"><path d="M123 105H277"/><path d="M323 105H477"/></g><g class="connection-icons" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(82 87) scale(1.5)"><path d="M4 17V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v12l2 2a.6.6 0 0 1-.5 1h-19a.6.6 0 0 1-.5-1l2-2h16"/></g><g transform="translate(282 87) scale(1.5)"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01m4-11h4m-4 11h4"/></g><g transform="translate(482 87) scale(1.5)"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></g></g><g class="connection-labels" fill="currentColor" text-anchor="middle"><text x="100" y="160">Local</text><text x="300" y="160">Node</text><text x="500" y="160">Web</text></g></svg></div></figure>
+    </section>
+
+    <section class="feature" aria-labelledby="connection-title">
+      <div class="feature-copy"><h2 id="connection-title">Better Connection <span>(Rust)</span></h2><p>The desktop runtime uses Rust to handle account sign-in, route selection, and connection state.</p><p>The interface reports the runtime’s progress. A finished animation alone never marks a connection as ready.</p></div>
+      <figure class="runtime-figure"><div class="runtime-label">DESKTOP RUNTIME</div><div class="runtime-logos"><div><img src="assets/tauri.svg" width="84" height="92" alt="Tauri logo"><span>Tauri</span></div><span class="logo-plus" aria-hidden="true">+</span><div><img class="rust-mascot" src="assets/rust-mascot.png" width="259" height="194" alt="Rust crab mascot"><span>Rust</span></div></div><div class="runtime-steps"><span>Sign in</span><span aria-hidden="true">→</span><span>Select route</span><span aria-hidden="true">→</span><span>Connect</span></div><div class="runtime-feedback">Connection state → Interface</div></figure>
+    </section>
+
+    <section class="feature" aria-labelledby="package-title">
+      <div class="feature-copy"><h2 id="package-title">Lighter package</h2><p>The desktop client uses your system’s webview instead of bundling a full browser. The Windows installer is just 14.2 MiB.</p><p>One universal macOS download supports both Apple Silicon and Intel. Android is available as an arm64 APK.</p></div>
+      <figure class="package-figure"><figcaption>INSTALLER SIZE</figcaption><div class="package-row"><div><span>Windows</span><strong>14.2 <small>MiB</small></strong></div><meter min="0" max="80" value="14.2" aria-label="Windows installer: 14.2 MiB">14.2 MiB</meter></div><div class="package-row"><div><span>macOS</span><strong>47.0 <small>MiB</small></strong></div><meter min="0" max="80" value="47.0" aria-label="macOS installer: 47.0 MiB">47.0 MiB</meter></div><div class="package-row"><div><span>Android</span><strong>72.7 <small>MiB</small></strong></div><meter min="0" max="80" value="72.7" aria-label="Android installer: 72.7 MiB">72.7 MiB</meter></div></figure>
+    </section>
+
+    <section class="feature" id="portal" aria-labelledby="portal-title">
+      <div class="feature-copy"><h2 id="portal-title">New account system</h2><p>United Portal brings your remaining data, reset date, and assigned routes into one overview.</p><p>Manage subscription links for your apps, bind a verified email, and recover your password from one account.</p></div>
+      <figure><div class="window portal-window"><img src="assets/portal.png" width="1100" height="780" loading="lazy" alt="United Portal: account overview, remaining data, reset date and available routes."></div><figcaption>UI preview · Sample data</figcaption></figure>
+    </section>
+
+    <details class="installation" id="installation"><summary>Installation & checksums <span aria-hidden="true">+</span></summary><div>
+      <p><strong>macOS 11+:</strong> Universal DMG, 47.0 MiB. Drag the app to Applications. This release is not notarized; see the <a href="https://download.samutcheck.pro/macos/">installation guide</a>. <a href="https://download.samutcheck.pro/files/Sam-Hysteria2-macOS-0.2.9-universal.dmg.sha256">SHA-256</a></p>
+      <p><strong>Windows 10 / 11:</strong> x64 installer, 14.2 MiB. Quit the previous client from the system tray before updating. Unsigned builds may trigger SmartScreen. <a href="https://download.samutcheck.pro/files/Sam-Hysteria2-Windows-0.2.9-x64-setup.exe.sha256">SHA-256</a></p>
+      <p><strong>Android 7.0+:</strong> arm64 APK, 72.7 MiB. Allow installation from your browser if prompted. Install over the existing app to update.</p>
+      <p>Android SHA-256:</p><code>a45ea62f10f9855f611bab89a1bf024058a177a435c620304ccdc6392e99730a</code>
+      <p>Desktop v0.2.9 · Android v0.2.10.</p>
+      <p>TAURI is a trademark of The Tauri Programme within the Commons Conservancy. <a href="https://tauri.app/">tauri.app</a>. Rust and the Rust logo are trademarks of the Rust Foundation.</p>
+    </div></details>
+  </main>
+  <footer><a href="https://download.samutcheck.pro/files/Sam-Hysteria-0.2.10-source.zip">Source code ↗</a><a href="https://download.samutcheck.pro/ios/">iOS guide ↗</a><a href="https://samutcheck.pro/">Service status ↗</a><a href="https://download.samutcheck.pro/download/">Privacy & installation</a><span>© 2026 SAM’S HY2</span></footer>
+  <script>
+    const comparison = document.querySelector('.comparison-range');
+    comparison.addEventListener('input', () => {
+      comparison.parentElement.style.setProperty('--split', comparison.value + '%');
+      comparison.setAttribute('aria-valuetext', `${comparison.value}% Gen3, ${100 - comparison.value}% previous client`);
+    });
+  </script>
+</body>
+</html>

@@ -37,6 +37,7 @@
       "resources/licenses/sing-geosite-LICENSE.txt": "licenses/sing-geosite-LICENSE.txt",
       "resources/licenses/sing-geoip-LICENSE.txt": "licenses/sing-geoip-LICENSE.txt",
       "resources/licenses/Manrope-OFL.txt": "licenses/Manrope-OFL.txt",
+      "../src/assets/Geist-OFL.txt": "licenses/Geist-OFL.txt",
       "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
     },
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],

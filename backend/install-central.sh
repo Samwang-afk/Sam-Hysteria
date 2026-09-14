@@ -232,7 +232,8 @@ valid_host "$DOWNLOAD_HOST" || fail "invalid DOWNLOAD_HOST"
 [ "$API_HOST" != "$ADMIN_HOST" ] && [ "$API_HOST" != "$DOWNLOAD_HOST" ] && \
   [ "$ADMIN_HOST" != "$DOWNLOAD_HOST" ] || fail "the three hosts must be distinct"
 
-for file in control.py probe.py backup-control.sh THIRD-PARTY-NOTICES.md \
+for file in control.py portal.py probe.py backup-control.sh THIRD-PARTY-NOTICES.md \
+  static/portal/index.html static/portal/portal.js static/portal/Geist-Variable.woff2 static/portal/Geist-OFL.txt \
   static/admin/tabler.min.css static/admin/manrope-latin.woff2 \
   deploy/nginx.conf deploy/sam-control.service deploy/sam-probe.service \
   deploy/sam-probe.timer deploy/sam-control-backup.service \
@@ -290,7 +291,7 @@ if ! id samutcheck-monitor >/dev/null 2>&1; then
   useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin samutcheck-monitor
 fi
 
-install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/static/admin" "$DOWNLOAD_DIR"
+install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/static/admin" "$APP_DIR/static/portal" "$DOWNLOAD_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$CONFIG_DIR/node-keys" "$STATE_DIR"
 install -d -m 0700 -o root -g root /var/backups/sam-control
@@ -312,6 +313,10 @@ install_atomic() {
 }
 
 install_atomic "$SOURCE_DIR/control.py" "$APP_DIR/control.py" 0755 root root
+install_atomic "$SOURCE_DIR/portal.py" "$APP_DIR/portal.py" 0644 root root
+for file in index.html portal.js Geist-Variable.woff2 Geist-OFL.txt; do
+  install_atomic "$SOURCE_DIR/static/portal/$file" "$APP_DIR/static/portal/$file" 0644 root root
+done
 install_atomic "$SOURCE_DIR/probe.py" "$APP_DIR/probe.py" 0755 root root
 install_atomic "$SOURCE_DIR/static/admin/tabler.min.css" "$APP_DIR/static/admin/tabler.min.css" 0644 root root
 install_atomic "$SOURCE_DIR/static/admin/manrope-latin.woff2" "$APP_DIR/static/admin/manrope-latin.woff2" 0644 root root

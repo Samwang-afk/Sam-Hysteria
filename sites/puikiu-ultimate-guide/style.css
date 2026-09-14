@@ -1,0 +1,53 @@
+@font-face {
+  font-family: Geist;
+  src: url('./assets/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  font-family: Geist, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang TC', 'Microsoft JhengHei', sans-serif;
+  color: #171717;
+  background: #fff;
+  font-synthesis: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: inherit; text-decoration: none; }
+a:focus-visible { outline: 2px solid #006bdf; outline-offset: 4px; }
+.skip-link { position: fixed; top: -80px; left: 12px; background: #171717; color: #fff; padding: 12px; z-index: 2; }
+.skip-link:focus { top: 8px; }
+.site-header { height: 72px; display: flex; align-items: center; padding: 0 36px; border-bottom: 1px solid #eaeaea; }
+.brand { display: flex; align-items: center; gap: 15px; white-space: nowrap; }
+.brand-name { font-size: 20px; font-weight: 650; letter-spacing: -.7px; }
+.brand-divider { font-size: 24px; font-weight: 250; color: #ccc; margin: 0 2px; }
+.brand-guide { font-size: 14px; color: #555; }
+.layout { display: grid; grid-template-columns: 224px minmax(0, 740px); gap: 52px; max-width: 1440px; margin: auto; padding: 0 36px; }
+.sidebar { padding: 33px 16px 0 0; }
+.nav-home { display: block; padding: 9px 12px; border-radius: 5px; background: #f2f2f2; font-size: 13px; font-weight: 550; }
+main { min-width: 0; padding-top: 39px; }
+h1 { font-size: 42px; font-weight: 500; line-height: 1.18; letter-spacing: -1.8px; margin: 0 0 20px; text-wrap: balance; }
+.breadcrumb { display: flex; gap: 10px; margin-bottom: 30px; font-size: 12px; color: #666; }
+.breadcrumb span { color: #aaa; }
+.overview-hero { padding-bottom: 33px; border-bottom: 1px solid #eaeaea; }
+.lead { margin: 0 0 12px; font-size: 19px; line-height: 1.6; color: #333; }
+.intro { margin: 0; font-size: 14px; line-height: 1.9; color: #666; }
+.about-guide { margin-top: 25px; }
+.about-guide h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+.about-guide p { margin: 0; font-size: 12px; line-height: 1.9; color: #666; }
+@media (max-width: 1199px) {
+  .layout { grid-template-columns: 204px minmax(0, 1fr); gap: 38px; padding: 0 28px; }
+  .site-header { padding: 0 28px; }
+}
+@media (max-width: 767px) {
+  .site-header { height: 64px; padding: 0 20px; }
+  .brand { gap: 9px; }
+  .brand-name { font-size: 18px; }
+  .brand-divider { font-size: 20px; margin: 0 1px; }
+  .brand-guide { font-size: 12px; }
+  .layout { display: block; padding: 0 24px; }
+  .sidebar { display: none; }
+  main { padding-top: 25px; }
+  h1 { font-size: 35px; letter-spacing: -1.5px; }
+  .lead { font-size: 17px; }
+  .intro { font-size: 13px; }
+}
