@@ -45,7 +45,7 @@ The detailed reproducible-source and toolchain instructions are in [`android-cli
 - `backend/install.sh` deploys the app code and service configuration.
 - `server/install-node-agent.sh` and `server/update-active-node-agent.sh` manage node agents.
 - `backend/check_deployment.py`, `backend/check_portal.py`, `backend/check_documentation.py`, and `backend/check_support.py` are the focused validation entry points.
-- Public status-site source lives under `sites/sams-system-status`; it has its own package manifest and build tooling.
+- Public status-site source is a separate repository at `Sam‘s Private Shadowsocks/sites/sams-system-status`; it has its own package manifest and build tooling. Its configured remote is not GitHub, so it is not represented by either SAM GitHub branch below.
 
 ## Released desktop baseline
 
